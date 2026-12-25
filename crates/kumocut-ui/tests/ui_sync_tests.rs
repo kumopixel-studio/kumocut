@@ -359,3 +359,66 @@ fn ensure_project_exists_creates_missing_project_and_preserves_existing() {
     let reloaded = load_project(&project_path).unwrap();
     assert_eq!(reloaded.name, "custom_existing_name");
 }
+
+#[test]
+fn import_media_paths_and_undo_redo_and_empty_play_guard() {
+    use kumocut_assets::synthesize_starter_sfx;
+
+    let dir = TempDir::new().unwrap();
+    let project_path = dir.path().join("import_demo.timeline.json");
+    ensure_project_exists(&project_path).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+
+    // Empty timeline must refuse to start playback (prevents infinite frame-0 loop)
+    let play_err = session.toggle_play();
+    assert!(play_err.is_err(), "toggle_play on empty timeline must fail");
+    assert!(!session.snapshot().preview_state.is_playing);
+
+    // Prepare synthetic MP4, procedural WAV SFX, and starter LUT
+    let video_path = dir.path().join("scene_cc0.mp4");
+    create_synthetic_video(&video_path);
+    let sfx_files = synthesize_starter_sfx(&dir.path().join("sfx")).unwrap();
+    let slap_wav = sfx_files[1].clone();
+    let lut_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packs/starter-cc0/luts/warm_memory.cube")
+        .canonicalize()
+        .unwrap();
+
+    let report = session
+        .import_media_paths(&[video_path, slap_wav, lut_path], None, false)
+        .unwrap();
+    assert!(report.errors.is_empty(), "errors: {:?}", report.errors);
+    assert_eq!(report.imported.len(), 3);
+    assert_eq!(report.snapshot.inspection.video_clip_count, 1);
+    assert_eq!(report.snapshot.inspection.sfx_count, 1);
+    assert!(report.snapshot.project.lut.is_some());
+
+    // Now playback toggle succeeds on non-empty timeline
+    let playing = session.toggle_play().unwrap();
+    assert!(playing.preview_state.is_playing);
+    let paused = session.toggle_play().unwrap();
+    assert!(!paused.preview_state.is_playing);
+
+    // Remove the imported video clip, verify undo/redo restore and clear it
+    let vid_id = report.snapshot.inspection.video_clips[0].id.clone();
+    let after_rm = session.remove_item(&vid_id).unwrap();
+    assert_eq!(after_rm.inspection.video_clip_count, 0);
+
+    let after_undo = session.undo().unwrap();
+    assert_eq!(after_undo.inspection.video_clip_count, 1);
+
+    let after_redo = session.redo().unwrap();
+    assert_eq!(after_redo.inspection.video_clip_count, 0);
+
+    // One-click demo clip populates video, SFX, and punch subtitle
+    let demo_report = session.add_demo_clip().unwrap();
+    assert!(demo_report.errors.is_empty());
+    assert!(demo_report.snapshot.inspection.video_clip_count >= 1);
+    assert!(demo_report.snapshot.inspection.subtitle_count >= 1);
+    assert!(
+        session
+            .preview_png_bytes()
+            .starts_with(&[0x89, b'P', b'N', b'G'])
+    );
+}

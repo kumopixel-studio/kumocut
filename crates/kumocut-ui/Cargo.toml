@@ -14,6 +14,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
+kumocut-assets = { workspace = true }
 kumocut-timeline = { workspace = true }
 kumocut-render = { workspace = true }
 kumocut-render-gpu = { workspace = true }

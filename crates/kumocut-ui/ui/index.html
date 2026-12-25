@@ -1,12 +1,19 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>kumocut — Collaborative Preview</title>
+  <title>kumocut — 人机协同预览</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
+  <div id="drop-overlay" class="drop-overlay hidden">
+    <div class="drop-card">
+      <div class="drop-title">松开鼠标导入素材</div>
+      <div id="drop-subtitle" class="drop-sub">支持 MP4 / MOV / MKV / WAV / MP3 / LUT(.cube) / SRT</div>
+    </div>
+  </div>
+
   <div class="shell">
     <header class="topbar">
       <div class="brand">
@@ -15,6 +22,9 @@
         <span id="project-name" class="project-name">Loading project…</span>
       </div>
       <div class="sync-bar">
+        <button id="btn-undo" class="btn btn-sm" title="撤销 Undo">撤销</button>
+        <button id="btn-redo" class="btn btn-sm" title="重做 Redo">重做</button>
+        <button id="btn-export" class="btn btn-sm btn-accent" title="导出 MP4 成片">导出 MP4</button>
         <span id="sync-actor-badge" class="badge badge-neutral">actor: -</span>
         <span id="sync-rev-badge" class="badge badge-rev">rev 0</span>
         <span id="sync-play-badge" class="badge badge-paused">PAUSED</span>
@@ -23,10 +33,17 @@
       </div>
     </header>
 
+    <div id="toast-banner" class="toast hidden"></div>
+
     <main class="workspace">
       <section class="viewport-pane">
         <div class="canvas-stage">
           <img id="preview-frame" alt="Rendered video preview frame" />
+          <div id="empty-hint" class="empty-hint hidden">
+            <div class="empty-hint-title">时间线还是空的</div>
+            <div class="empty-hint-sub">直接从资源管理器拖入视频 / 音频 / LUT(.cube) / SRT 文件</div>
+            <button id="btn-empty-demo" class="btn btn-accent">一键生成 3s 演示素材</button>
+          </div>
           <div id="render-error-banner" class="render-error hidden"></div>
         </div>
 
@@ -50,6 +67,41 @@
       </section>
 
       <aside class="sidebar">
+        <section class="panel">
+          <div class="panel-header">
+            <h2>导入素材</h2>
+            <span class="pill">支持拖拽</span>
+          </div>
+          <div class="import-tip">直接把本地文件拖进窗口即可自动识别入轨</div>
+          <form id="import-form" class="marker-form">
+            <label>
+              本地文件路径
+              <input id="import-path" type="text" placeholder="C:\path\to\video.mp4 或 sfx.wav" />
+            </label>
+            <div class="import-row">
+              <select id="import-target">
+                <option value="auto">自动识别</option>
+                <option value="video">视频轨</option>
+                <option value="overlay">画中画叠加</option>
+                <option value="sfx">音效 SFX</option>
+                <option value="bgm">背景音乐 BGM</option>
+                <option value="lut">调色 LUT (.cube)</option>
+                <option value="subtitle">字幕 (.srt/.vtt/.txt)</option>
+              </select>
+              <button type="submit" class="btn btn-primary">导入</button>
+            </div>
+          </form>
+          <button id="btn-demo-clip" class="btn btn-accent">一键生成 3s 演示素材</button>
+        </section>
+
+        <section class="panel">
+          <div class="panel-header">
+            <h2>素材与轨道列表</h2>
+            <span id="item-count" class="pill">0</span>
+          </div>
+          <ul id="item-list" class="item-list"></ul>
+        </section>
+
         <section class="panel">
           <div class="panel-header">
             <h2>Timeline Markers</h2>

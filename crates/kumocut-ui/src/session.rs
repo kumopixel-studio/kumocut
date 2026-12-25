@@ -1,23 +1,32 @@
 use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use image::{ImageFormat, Rgba, RgbaImage};
-use kumocut_render::{RenderError, render_frame_rgba};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
+use kumocut_assets::{analyze_wav, synthesize_starter_sfx};
+use kumocut_render::{
+    AsrOptions, RenderError, RenderOptions, RenderResult, TranscriptImportBackend,
+    apply_transcript_to_project, probe_media, render_frame_rgba, render_project, transcribe_media,
+};
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
 use kumocut_timeline::{
-    PreviewState, TimelineError, TimelineInspection, TimelineProject, load_or_init_preview_state,
-    load_preview_state, load_project, mutate_preview_state_locked, save_preview_state,
-    update_project_locked, with_project_lock,
+    FitMode, LutConfig, OverlayKind, OverlayParams, PreviewState, SubtitlePosition, SubtitleStyle,
+    TimelineError, TimelineInspection, TimelineProject, load_or_init_preview_state,
+    load_preview_state, load_project, mutate_preview_state_locked, redo as redo_timeline,
+    save_preview_state, undo as undo_timeline, update_project_locked, with_project_lock,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
+
+const MAX_PREVIEW_DIM: u32 = 640;
 
 #[derive(Debug, Error)]
 pub enum UiError {
@@ -29,6 +38,8 @@ pub enum UiError {
     Gpu(#[from] GpuRenderError),
     #[error("text render error: {0}")]
     Text(#[from] TextRenderError),
+    #[error("asset error: {0}")]
+    Asset(#[from] kumocut_assets::AssetError),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]
@@ -49,6 +60,21 @@ pub struct SessionSnapshot {
     pub total_frames: u64,
     pub has_rendered_frame: bool,
     pub last_render_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportedItem {
+    pub id: String,
+    pub kind: String,
+    pub path: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImportReport {
+    pub imported: Vec<ImportedItem>,
+    pub errors: Vec<String>,
+    pub snapshot: SessionSnapshot,
 }
 
 type UpdateCallback = Arc<dyn Fn(&SessionSnapshot) + Send + Sync>;
@@ -105,6 +131,10 @@ impl SharedPreviewSession {
                 }
                 ps.ui_control_url = Some(control_url.clone());
                 ps.render_dirty = false;
+                // Avoid booting into an auto-play loop on an empty timeline.
+                if project.total_duration_sec() <= 0.0 {
+                    ps.is_playing = false;
+                }
                 Ok(())
             })?;
             Ok((project, hash, ps))
@@ -197,20 +227,21 @@ impl SharedPreviewSession {
     }
 
     /// Human seek by frame index: updates `PreviewState` (`last_updated_by = "ui"`),
-    /// renders the new frame immediately, and atomically persists `<project>.preview.json`.
+    /// renders the new frame when changed, and atomically persists `<project>.preview.json`.
     pub fn seek_frame(&self, frame: u64) -> Result<SessionSnapshot, UiError> {
-        self.core.seek_frame(frame)
+        self.core.seek_frame(frame, false)
     }
 
     /// Human seek by timestamp in seconds: updates `PreviewState` (`last_updated_by = "ui"`),
-    /// renders the new frame immediately, and atomically persists `<project>.preview.json`.
+    /// renders the new frame when changed, and atomically persists `<project>.preview.json`.
     pub fn seek_time(&self, time_sec: f64) -> Result<SessionSnapshot, UiError> {
-        self.core.seek_time(time_sec)
+        self.core.seek_time(time_sec, false)
     }
 
     /// Toggles `is_playing` in `PreviewState` (`last_updated_by = "ui"`) and persists atomically.
+    /// Refuses to start playback on an empty timeline so the UI never spins on frame 0.
     pub fn toggle_play(&self) -> Result<SessionSnapshot, UiError> {
-        self.core.toggle_play()
+        self.core.toggle_play(false)
     }
 
     /// Adds a human-authored `TimelineMarker` using `update_project_locked` under `<project>.lock`.
@@ -221,12 +252,51 @@ impl SharedPreviewSession {
         color: Option<String>,
         note: Option<String>,
     ) -> Result<String, UiError> {
-        self.core.add_marker(time_sec, label.into(), color, note)
+        self.core
+            .add_marker(time_sec, label.into(), color, note, false)
     }
 
     /// Removes a marker by ID using `update_project_locked` under `<project>.lock`.
     pub fn remove_marker(&self, id: &str) -> Result<bool, UiError> {
-        self.core.remove_marker(id)
+        self.core.remove_marker(id, false)
+    }
+
+    /// Imports local video, audio, LUT (`.cube`), or subtitle (`.srt`/`.vtt`/`.txt`) files
+    /// into the shared project under `<project>.lock` and refreshes the preview frame.
+    pub fn import_media_paths(
+        &self,
+        paths: &[PathBuf],
+        target_override: Option<&str>,
+        emit_event: bool,
+    ) -> Result<ImportReport, UiError> {
+        self.core
+            .import_media_paths(paths, target_override, emit_event)
+    }
+
+    /// Removes any clip, overlay, SFX, BGM, subtitle, effect, or marker by short ID.
+    pub fn remove_item(&self, id: &str) -> Result<SessionSnapshot, UiError> {
+        self.core.remove_item(id, false)
+    }
+
+    /// Undoes the last timeline mutation and refreshes the preview frame.
+    pub fn undo(&self) -> Result<SessionSnapshot, UiError> {
+        self.core.undo(false)
+    }
+
+    /// Redoes the next timeline mutation and refreshes the preview frame.
+    pub fn redo(&self) -> Result<SessionSnapshot, UiError> {
+        self.core.redo(false)
+    }
+
+    /// Generates a 3-second synthetic CC0 demo clip + starter SFX locally under
+    /// `<project_dir>/demo_assets/` and imports them with a sample subtitle.
+    pub fn add_demo_clip(&self) -> Result<ImportReport, UiError> {
+        self.core.add_demo_clip()
+    }
+
+    /// Renders the current project timeline to an MP4 file via FFmpeg.
+    pub fn export_mp4(&self, output_path: Option<PathBuf>) -> Result<RenderResult, UiError> {
+        self.core.export_mp4(output_path)
     }
 }
 
@@ -279,6 +349,55 @@ impl SessionCore {
         {
             cb(snapshot);
         }
+    }
+
+    fn reload_and_render(&self, emit_event: bool) -> Result<SessionSnapshot, UiError> {
+        let (project, inspection, ps, hash) = with_project_lock(&self.project_path, || {
+            let project = load_project(&self.project_path)?;
+            let inspection = project.inspect();
+            let hash = hash_file_bytes(&self.project_path);
+            let fps = if project.canvas.fps > 0.0 {
+                project.canvas.fps
+            } else {
+                30.0
+            };
+            let max_dur = inspection.total_duration_sec.max(0.0);
+            let ps = mutate_preview_state_locked(&self.project_path, "ui", |ps| {
+                ps.fps = fps;
+                ps.ui_control_url = Some(self.control_url.clone());
+                ps.render_dirty = false;
+                if max_dur <= 0.0 {
+                    ps.is_playing = false;
+                    ps.playhead_sec = 0.0;
+                    ps.playhead_frame = 0;
+                } else if ps.playhead_sec > max_dur {
+                    ps.playhead_sec = max_dur;
+                    ps.playhead_frame = (max_dur * fps).round() as u64;
+                }
+                Ok(())
+            })?;
+            Ok((project, inspection, ps, hash))
+        })?;
+
+        let (png, render_err) = {
+            let mut engines = self.engines.lock().expect("engines lock poisoned");
+            render_project_png_or_fallback(&project, ps.playhead_sec, &mut engines)
+        };
+
+        let snapshot = {
+            let mut c = self.cached.write().expect("cached lock poisoned");
+            c.project = project;
+            c.inspection = inspection;
+            c.preview_state = ps;
+            c.latest_png = png;
+            c.last_render_error = render_err;
+            c.last_timeline_hash = hash;
+            Self::snapshot_from_cached(&c)
+        };
+        if emit_event {
+            self.emit_update(&snapshot);
+        }
+        Ok(snapshot)
     }
 
     fn poll_external_changes(&self) -> Result<bool, UiError> {
@@ -398,8 +517,17 @@ impl SessionCore {
         Ok(true)
     }
 
-    fn seek_frame(&self, frame: u64) -> Result<SessionSnapshot, UiError> {
+    fn seek_frame(&self, frame: u64, emit_event: bool) -> Result<SessionSnapshot, UiError> {
         let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let (cached_frame, cached_hash, has_png) = {
+            let c = self.cached.read().expect("cached lock poisoned");
+            (
+                c.preview_state.playhead_frame,
+                c.last_timeline_hash,
+                !c.latest_png.is_empty(),
+            )
+        };
+
         let (project, inspection, ps, hash) = with_project_lock(&self.project_path, || {
             let project = load_project(&self.project_path)?;
             let inspection = project.inspect();
@@ -438,9 +566,17 @@ impl SessionCore {
             Ok((project, inspection, ps, hash))
         })?;
 
-        let (png, render_err) = {
+        let need_render = !(has_png && ps.playhead_frame == cached_frame && hash == cached_hash);
+
+        let rendered = if need_render {
             let mut engines = self.engines.lock().expect("engines lock poisoned");
-            render_project_png_or_fallback(&project, ps.playhead_sec, &mut engines)
+            Some(render_project_png_or_fallback(
+                &project,
+                ps.playhead_sec,
+                &mut engines,
+            ))
+        } else {
+            None
         };
 
         let snapshot = {
@@ -448,17 +584,30 @@ impl SessionCore {
             c.project = project;
             c.inspection = inspection;
             c.preview_state = ps;
-            c.latest_png = png;
-            c.last_render_error = render_err;
+            if let Some((png, render_err)) = rendered {
+                c.latest_png = png;
+                c.last_render_error = render_err;
+            }
             c.last_timeline_hash = hash;
             Self::snapshot_from_cached(&c)
         };
-        self.emit_update(&snapshot);
+        if emit_event {
+            self.emit_update(&snapshot);
+        }
         Ok(snapshot)
     }
 
-    fn seek_time(&self, time_sec: f64) -> Result<SessionSnapshot, UiError> {
+    fn seek_time(&self, time_sec: f64, emit_event: bool) -> Result<SessionSnapshot, UiError> {
         let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let (cached_frame, cached_hash, has_png) = {
+            let c = self.cached.read().expect("cached lock poisoned");
+            (
+                c.preview_state.playhead_frame,
+                c.last_timeline_hash,
+                !c.latest_png.is_empty(),
+            )
+        };
+
         let (project, inspection, ps, hash) = with_project_lock(&self.project_path, || {
             let project = load_project(&self.project_path)?;
             let inspection = project.inspect();
@@ -478,7 +627,7 @@ impl SessionCore {
             } else if max_dur > 0.0 {
                 time_sec.clamp(0.0, max_dur)
             } else {
-                time_sec.max(0.0)
+                0.0
             };
             let frame = (clamped_sec * fps).round().max(0.0) as u64;
 
@@ -494,9 +643,17 @@ impl SessionCore {
             Ok((project, inspection, ps, hash))
         })?;
 
-        let (png, render_err) = {
+        let need_render = !(has_png && ps.playhead_frame == cached_frame && hash == cached_hash);
+
+        let rendered = if need_render {
             let mut engines = self.engines.lock().expect("engines lock poisoned");
-            render_project_png_or_fallback(&project, ps.playhead_sec, &mut engines)
+            Some(render_project_png_or_fallback(
+                &project,
+                ps.playhead_sec,
+                &mut engines,
+            ))
+        } else {
+            None
         };
 
         let snapshot = {
@@ -504,21 +661,32 @@ impl SessionCore {
             c.project = project;
             c.inspection = inspection;
             c.preview_state = ps;
-            c.latest_png = png;
-            c.last_render_error = render_err;
+            if let Some((png, render_err)) = rendered {
+                c.latest_png = png;
+                c.last_render_error = render_err;
+            }
             c.last_timeline_hash = hash;
             Self::snapshot_from_cached(&c)
         };
-        self.emit_update(&snapshot);
+        if emit_event {
+            self.emit_update(&snapshot);
+        }
         Ok(snapshot)
     }
 
-    fn toggle_play(&self) -> Result<SessionSnapshot, UiError> {
+    fn toggle_play(&self, emit_event: bool) -> Result<SessionSnapshot, UiError> {
         let _op = self.op_mutex.lock().expect("op_mutex poisoned");
         let snapshot = with_project_lock(&self.project_path, || {
             let project = load_project(&self.project_path)?;
             let inspection = project.inspect();
             let hash = hash_file_bytes(&self.project_path);
+
+            let current_ps = load_or_init_preview_state(&self.project_path, project.canvas.fps)?;
+            if !current_ps.is_playing && inspection.total_duration_sec <= 0.0 {
+                return Err(TimelineError::InvalidParam(
+                    "timeline has no video clips yet; drop a video file first".to_string(),
+                ));
+            }
 
             let ps = mutate_preview_state_locked(&self.project_path, "ui", |ps| {
                 ps.is_playing = !ps.is_playing;
@@ -533,7 +701,9 @@ impl SessionCore {
             c.last_timeline_hash = hash;
             Ok(Self::snapshot_from_cached(&c))
         })?;
-        self.emit_update(&snapshot);
+        if emit_event {
+            self.emit_update(&snapshot);
+        }
         Ok(snapshot)
     }
 
@@ -543,6 +713,7 @@ impl SessionCore {
         label: String,
         color: Option<String>,
         note: Option<String>,
+        emit_event: bool,
     ) -> Result<String, UiError> {
         let _op = self.op_mutex.lock().expect("op_mutex poisoned");
         let (marker_id, snapshot) = with_project_lock(&self.project_path, || {
@@ -567,11 +738,13 @@ impl SessionCore {
             c.last_timeline_hash = hash;
             Ok((marker_id, Self::snapshot_from_cached(&c)))
         })?;
-        self.emit_update(&snapshot);
+        if emit_event {
+            self.emit_update(&snapshot);
+        }
         Ok(marker_id)
     }
 
-    fn remove_marker(&self, id: &str) -> Result<bool, UiError> {
+    fn remove_marker(&self, id: &str, emit_event: bool) -> Result<bool, UiError> {
         let _op = self.op_mutex.lock().expect("op_mutex poisoned");
         let (removed, snapshot_opt) = with_project_lock(&self.project_path, || {
             let (project, _touched_ps, removed) =
@@ -603,10 +776,416 @@ impl SessionCore {
             c.last_timeline_hash = hash;
             Ok((true, Some(Self::snapshot_from_cached(&c))))
         })?;
-        if let Some(snapshot) = snapshot_opt {
+        if emit_event && let Some(snapshot) = snapshot_opt {
             self.emit_update(&snapshot);
         }
         Ok(removed)
+    }
+
+    fn import_media_paths(
+        &self,
+        paths: &[PathBuf],
+        target_override: Option<&str>,
+        emit_event: bool,
+    ) -> Result<ImportReport, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+
+        let playhead_sec = self
+            .cached
+            .read()
+            .expect("cached lock poisoned")
+            .preview_state
+            .playhead_sec;
+
+        enum PreparedImport {
+            Video {
+                path: String,
+                duration_sec: f64,
+                as_overlay: bool,
+            },
+            Sfx {
+                path: String,
+                at_sec: f64,
+                hit_point_sec: f64,
+                duration_sec: f64,
+            },
+            Bgm {
+                path: String,
+                duration_sec: f64,
+            },
+            Lut {
+                path: String,
+            },
+            Transcript {
+                path: String,
+                transcript: kumocut_render::AsrTranscript,
+            },
+        }
+
+        let mut prepared = Vec::new();
+        let mut errors = Vec::new();
+
+        for raw_path in paths {
+            let trimmed = raw_path
+                .to_string_lossy()
+                .trim()
+                .trim_matches('"')
+                .to_string();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p = PathBuf::from(&trimmed);
+            if !p.exists() {
+                errors.push(format!("File not found: {}", p.display()));
+                continue;
+            }
+            let abs = p.canonicalize().unwrap_or(p);
+            let abs_str = abs.to_string_lossy().to_string();
+            let ext = abs
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let target = target_override.unwrap_or("auto");
+
+            match (target, ext.as_str()) {
+                ("lut", _) | ("auto", "cube") => {
+                    prepared.push(PreparedImport::Lut { path: abs_str });
+                }
+                ("subtitle", _) | ("auto", "srt" | "vtt" | "txt") => {
+                    let backend = TranscriptImportBackend::from_path(&abs);
+                    match transcribe_media(&abs, &backend, &AsrOptions::default()) {
+                        Ok(transcript) => {
+                            prepared.push(PreparedImport::Transcript {
+                                path: abs_str,
+                                transcript,
+                            });
+                        }
+                        Err(err) => {
+                            errors.push(format!(
+                                "Failed to import subtitle {}: {err}",
+                                abs.display()
+                            ));
+                        }
+                    }
+                }
+                ("overlay", _)
+                | ("video", _)
+                | ("auto", "mp4" | "mov" | "mkv" | "webm" | "avi" | "m4v") => {
+                    match probe_media(&abs) {
+                        Ok(info) => {
+                            let dur = info.duration_sec.max(0.1);
+                            prepared.push(PreparedImport::Video {
+                                path: abs_str,
+                                duration_sec: dur,
+                                as_overlay: target == "overlay",
+                            });
+                        }
+                        Err(err) => {
+                            errors.push(format!("Failed to probe video {}: {err}", abs.display()));
+                        }
+                    }
+                }
+                ("sfx", _)
+                | ("bgm", _)
+                | ("auto", "wav" | "mp3" | "flac" | "aac" | "m4a" | "ogg") => {
+                    let (dur, hit_point) = if ext == "wav" {
+                        match analyze_wav(&abs) {
+                            Ok(a) => (a.duration_sec.max(0.05), a.hit_point_sec.max(0.0)),
+                            Err(_) => match probe_media(&abs) {
+                                Ok(info) => (info.duration_sec.max(0.05), 0.0),
+                                Err(err) => {
+                                    errors.push(format!(
+                                        "Failed to analyze audio {}: {err}",
+                                        abs.display()
+                                    ));
+                                    continue;
+                                }
+                            },
+                        }
+                    } else {
+                        match probe_media(&abs) {
+                            Ok(info) => (info.duration_sec.max(0.05), 0.0),
+                            Err(err) => {
+                                errors.push(format!(
+                                    "Failed to probe audio {}: {err}",
+                                    abs.display()
+                                ));
+                                continue;
+                            }
+                        }
+                    };
+
+                    let as_sfx = match target {
+                        "sfx" => true,
+                        "bgm" => false,
+                        _ => dur <= 10.0,
+                    };
+                    if as_sfx {
+                        prepared.push(PreparedImport::Sfx {
+                            path: abs_str,
+                            at_sec: playhead_sec,
+                            hit_point_sec: hit_point,
+                            duration_sec: dur,
+                        });
+                    } else {
+                        prepared.push(PreparedImport::Bgm {
+                            path: abs_str,
+                            duration_sec: dur,
+                        });
+                    }
+                }
+                _ => {
+                    errors.push(format!("Unsupported file type '.{ext}': {}", abs.display()));
+                }
+            }
+        }
+
+        let mut imported = Vec::new();
+        if !prepared.is_empty() {
+            update_project_locked(&self.project_path, "ui", |project| {
+                for item in prepared {
+                    match item {
+                        PreparedImport::Video {
+                            path,
+                            duration_sec,
+                            as_overlay,
+                        } => {
+                            if as_overlay {
+                                let id = project.add_overlay(OverlayParams {
+                                    source: path.clone(),
+                                    kind: OverlayKind::Pip,
+                                    in_sec: 0.0,
+                                    out_sec: duration_sec,
+                                    timeline_start_sec: playhead_sec,
+                                    x: 0.58,
+                                    y: 0.08,
+                                    width: 0.36,
+                                    height: 0.36,
+                                    opacity: 1.0,
+                                    ..Default::default()
+                                })?;
+                                imported.push(ImportedItem {
+                                    id,
+                                    kind: "overlay".to_string(),
+                                    path,
+                                    detail: format!("{duration_sec:.2}s PiP overlay"),
+                                });
+                            } else {
+                                let id = project.add_video_clip(
+                                    path.clone(),
+                                    0.0,
+                                    duration_sec,
+                                    1.0,
+                                    false,
+                                    FitMode::Cover,
+                                )?;
+                                imported.push(ImportedItem {
+                                    id,
+                                    kind: "video".to_string(),
+                                    path,
+                                    detail: format!("{duration_sec:.2}s video clip"),
+                                });
+                            }
+                        }
+                        PreparedImport::Sfx {
+                            path,
+                            at_sec,
+                            hit_point_sec,
+                            duration_sec,
+                        } => {
+                            let id = project.add_sfx(
+                                path.clone(),
+                                at_sec,
+                                hit_point_sec,
+                                0.0,
+                                None,
+                                -6.0,
+                                None,
+                            )?;
+                            imported.push(ImportedItem {
+                                id,
+                                kind: "sfx".to_string(),
+                                path,
+                                detail: format!(
+                                    "{duration_sec:.2}s SFX @ {at_sec:.2}s (hit {hit_point_sec:.3}s)"
+                                ),
+                            });
+                        }
+                        PreparedImport::Bgm { path, duration_sec } => {
+                            let id = project.add_bgm(
+                                path.clone(),
+                                0.0,
+                                None,
+                                -18.0,
+                                true,
+                                0.3,
+                                0.5,
+                                None,
+                            )?;
+                            imported.push(ImportedItem {
+                                id,
+                                kind: "bgm".to_string(),
+                                path,
+                                detail: format!("{duration_sec:.2}s looping BGM"),
+                            });
+                        }
+                        PreparedImport::Lut { path } => {
+                            project.set_lut(Some(LutConfig {
+                                path: path.clone(),
+                                intensity: 1.0,
+                            }))?;
+                            imported.push(ImportedItem {
+                                id: "lut".to_string(),
+                                kind: "lut".to_string(),
+                                path,
+                                detail: "3D LUT applied".to_string(),
+                            });
+                        }
+                        PreparedImport::Transcript { path, transcript } => {
+                            let ids = apply_transcript_to_project(
+                                project,
+                                &transcript,
+                                SubtitleStyle::Default,
+                                SubtitlePosition::Bottom,
+                            )
+                            .map_err(|e| TimelineError::InvalidParam(e.to_string()))?;
+                            imported.push(ImportedItem {
+                                id: format!("{} subs", ids.len()),
+                                kind: "subtitle".to_string(),
+                                path,
+                                detail: format!("Imported {} subtitle segment(s)", ids.len()),
+                            });
+                        }
+                    }
+                }
+                Ok(())
+            })?;
+        }
+
+        let snapshot = self.reload_and_render(emit_event)?;
+        Ok(ImportReport {
+            imported,
+            errors,
+            snapshot,
+        })
+    }
+
+    fn remove_item(&self, id: &str, emit_event: bool) -> Result<SessionSnapshot, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        update_project_locked(&self.project_path, "ui", |project| {
+            project.remove_by_id(id)?;
+            Ok(())
+        })?;
+        self.reload_and_render(emit_event)
+    }
+
+    fn undo(&self, emit_event: bool) -> Result<SessionSnapshot, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        with_project_lock(&self.project_path, || {
+            undo_timeline(&self.project_path)?;
+            Ok(())
+        })?;
+        self.reload_and_render(emit_event)
+    }
+
+    fn redo(&self, emit_event: bool) -> Result<SessionSnapshot, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        with_project_lock(&self.project_path, || {
+            redo_timeline(&self.project_path)?;
+            Ok(())
+        })?;
+        self.reload_and_render(emit_event)
+    }
+
+    fn add_demo_clip(&self) -> Result<ImportReport, UiError> {
+        let base_dir = self
+            .project_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let demo_dir = base_dir.join("demo_assets");
+        fs::create_dir_all(&demo_dir)?;
+
+        let demo_mp4 = demo_dir.join("demo_short_drama_9x16.mp4");
+        if !demo_mp4.exists() {
+            let status = Command::new("ffmpeg")
+                .args([
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "testsrc2=duration=3:size=360x640:rate=30",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=330:duration=3",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-shortest",
+                ])
+                .arg(&demo_mp4)
+                .status()?;
+            if !status.success() {
+                return Err(UiError::Render(RenderError::CommandFailed {
+                    program: "ffmpeg".to_string(),
+                    code: status.code(),
+                    stderr: "failed to generate synthetic demo clip".to_string(),
+                }));
+            }
+        }
+
+        let sfx_files = synthesize_starter_sfx(&demo_dir)?;
+        let slap_wav = sfx_files[1].clone();
+
+        let mut report = self.import_media_paths(&[demo_mp4, slap_wav], None, false)?;
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        update_project_locked(&self.project_path, "ui", |project| {
+            let sub_id = project.add_subtitle(
+                0.2,
+                2.5,
+                "Demo clip **ready** — drop your own MP4/WAV!",
+                SubtitleStyle::Punch,
+                SubtitlePosition::Bottom,
+            )?;
+            report.imported.push(ImportedItem {
+                id: sub_id,
+                kind: "subtitle".to_string(),
+                path: String::new(),
+                detail: "Added starter punch subtitle".to_string(),
+            });
+            Ok(())
+        })?;
+        drop(_op);
+
+        report.snapshot = self.reload_and_render(false)?;
+        Ok(report)
+    }
+
+    fn export_mp4(&self, output_path: Option<PathBuf>) -> Result<RenderResult, UiError> {
+        let project = with_project_lock(&self.project_path, || load_project(&self.project_path))?;
+        let out_path = output_path.unwrap_or_else(|| {
+            let stem = self
+                .project_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("kumocut-output");
+            let clean = stem.strip_suffix(".timeline").unwrap_or(stem);
+            let parent = self
+                .project_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            parent.join(format!("{clean}.out.mp4"))
+        });
+        let result = render_project(&project, &RenderOptions::new(out_path))?;
+        Ok(result)
     }
 }
 
@@ -655,9 +1234,9 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                         match serde_json::from_str::<SeekReq>(&body) {
                             Ok(req) => {
                                 let res = if let Some(frame) = req.frame {
-                                    core.seek_frame(frame)
+                                    core.seek_frame(frame, true)
                                 } else if let Some(t) = req.time_sec {
-                                    core.seek_time(t)
+                                    core.seek_time(t, true)
                                 } else {
                                     Err(UiError::Http(
                                         "expected 'frame' or 'time_sec' in /seek body".to_string(),
@@ -690,8 +1269,13 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                         }
                         match serde_json::from_str::<MarkerReq>(&body) {
                             Ok(req) => {
-                                match core.add_marker(req.time_sec, req.label, req.color, req.note)
-                                {
+                                match core.add_marker(
+                                    req.time_sec,
+                                    req.label,
+                                    req.color,
+                                    req.note,
+                                    true,
+                                ) {
                                     Ok(id) => (
                                         StatusCode(200),
                                         serde_json::json!({ "ok": true, "added_id": id }),
@@ -737,31 +1321,47 @@ fn run_external_poller(core: Arc<SessionCore>, stop_flag: Arc<AtomicBool>) {
     }
 }
 
+fn preview_scaled_project(project: &TimelineProject) -> TimelineProject {
+    let mut scaled = project.clone();
+    let w = scaled.canvas.width.max(16);
+    let h = scaled.canvas.height.max(16);
+    let max_side = w.max(h);
+    if max_side > MAX_PREVIEW_DIM {
+        let ratio = MAX_PREVIEW_DIM as f64 / max_side as f64;
+        let nw = (((w as f64 * ratio).round() as u32) / 2 * 2).max(16);
+        let nh = (((h as f64 * ratio).round() as u32) / 2 * 2).max(16);
+        scaled.canvas.width = nw;
+        scaled.canvas.height = nh;
+    }
+    scaled
+}
+
 fn render_project_png_or_fallback(
     project: &TimelineProject,
     time_sec: f64,
     engines: &mut RenderEngines,
 ) -> (Vec<u8>, Option<String>) {
-    let w = project.canvas.width.max(16);
-    let h = project.canvas.height.max(16);
+    let preview_proj = preview_scaled_project(project);
+    let w = preview_proj.canvas.width.max(16);
+    let h = preview_proj.canvas.height.max(16);
 
     if let Some(gpu) = engines.gpu.as_mut() {
-        match render_frame_rgba(project, time_sec, gpu, &mut engines.text) {
+        match render_frame_rgba(&preview_proj, time_sec, gpu, &mut engines.text) {
             Ok((rgba, rw, rh)) => match encode_rgba_png(&rgba, rw, rh) {
                 Ok(png) => return (png, None),
                 Err(err) => {
-                    let fallback = encode_fallback_png(w, h, &project.canvas.background_color);
+                    let fallback = encode_fallback_png(w, h, &preview_proj.canvas.background_color);
                     return (fallback, Some(err.to_string()));
                 }
             },
             Err(err) => {
-                let fallback = encode_fallback_png(w, h, &project.canvas.background_color);
+                let fallback = encode_fallback_png(w, h, &preview_proj.canvas.background_color);
                 return (fallback, Some(err.to_string()));
             }
         }
     }
 
-    let fallback = encode_fallback_png(w, h, &project.canvas.background_color);
+    let fallback = encode_fallback_png(w, h, &preview_proj.canvas.background_color);
     (
         fallback,
         Some("GPU renderer unavailable; showing canvas placeholder".to_string()),
@@ -769,10 +1369,17 @@ fn render_project_png_or_fallback(
 }
 
 fn encode_rgba_png(rgba: &[u8], width: u32, height: u32) -> Result<Vec<u8>, UiError> {
-    let img: RgbaImage = image::ImageBuffer::from_raw(width, height, rgba.to_vec())
-        .ok_or_else(|| UiError::Http(format!("invalid RGBA buffer size for {width}x{height}")))?;
-    let mut buf = Cursor::new(Vec::new());
-    img.write_to(&mut buf, ImageFormat::Png)?;
+    let expected = (width as usize) * (height as usize) * 4;
+    if rgba.len() != expected {
+        return Err(UiError::Http(format!(
+            "invalid RGBA buffer size for {width}x{height} (expected {expected}, got {})",
+            rgba.len()
+        )));
+    }
+    let mut buf = Cursor::new(Vec::with_capacity(expected / 4));
+    let encoder =
+        PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::NoFilter);
+    encoder.write_image(rgba, width, height, ExtendedColorType::Rgba8)?;
     Ok(buf.into_inner())
 }
 
@@ -780,7 +1387,9 @@ fn encode_fallback_png(width: u32, height: u32, hex_bg: &str) -> Vec<u8> {
     let [r, g, b, a] = parse_hex_rgba(hex_bg).unwrap_or([16, 20, 28, 255]);
     let img = RgbaImage::from_pixel(width, height, Rgba([r, g, b, a]));
     let mut buf = Cursor::new(Vec::new());
-    let _ = img.write_to(&mut buf, ImageFormat::Png);
+    let encoder =
+        PngEncoder::new_with_quality(&mut buf, CompressionType::Fast, FilterType::NoFilter);
+    let _ = encoder.write_image(img.as_raw(), width, height, ExtendedColorType::Rgba8);
     buf.into_inner()
 }
 
