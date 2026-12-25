@@ -1119,6 +1119,7 @@ impl SessionCore {
                                     y: 0.08,
                                     width: 0.36,
                                     height: 0.36,
+                                    fit_mode: None,
                                     opacity: 1.0,
                                     ..Default::default()
                                 })?;

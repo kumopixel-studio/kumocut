@@ -611,6 +611,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             } else {
                 (in_sec, out_sec)
             };
+            let crop_x = opt_f64(args, "crop_x").map(|v| v as f32);
+            let crop_y = opt_f64(args, "crop_y").map(|v| v as f32);
             let (id, inspection) = mutate_project(project_path, |p| {
                 let id = p.add_video_clip(source, eff_in, eff_out, volume, mute, fit_mode)?;
                 if (speed - 1.0).abs() > 1e-6 || audio_lead_sec > 0.0 || audio_lag_sec > 0.0 {
@@ -627,6 +629,9 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 }
                 if speed_end.is_some() {
                     p.set_clip_speed_end(&id, speed_end)?;
+                }
+                if crop_x.is_some() || crop_y.is_some() {
+                    p.set_clip_crop(&id, crop_x, crop_y)?;
                 }
                 Ok(id)
             })?;
@@ -657,6 +662,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let saturation = opt_f64(args, "saturation").map(|v| v as f32);
             let audio_lead_sec = opt_f64(args, "audio_lead_sec");
             let audio_lag_sec = opt_f64(args, "audio_lag_sec");
+            let crop_x = opt_f64(args, "crop_x").map(|v| v as f32);
+            let crop_y = opt_f64(args, "crop_y").map(|v| v as f32);
             let (_, inspection) = mutate_project(project_path, |p| {
                 p.update_video_clip(
                     id,
@@ -679,6 +686,9 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                     || saturation.is_some()
                 {
                     p.update_video_clip_style(id, motion, brightness, contrast, saturation)?;
+                }
+                if crop_x.is_some() || crop_y.is_some() {
+                    p.set_clip_crop(id, crop_x, crop_y)?;
                 }
                 Ok(())
             })?;
@@ -917,6 +927,15 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                         .or_else(|| opt_f64(args, "opacity"))
                         .unwrap_or(0.75) as f32,
                 },
+                "light_sweep" | "light-sweep" => EffectKind::LightSweep {
+                    duration_sec,
+                    intensity: opt_f64(args, "intensity").unwrap_or(0.42) as f32,
+                    angle_deg: opt_f64(args, "angle_deg").unwrap_or(25.0) as f32,
+                },
+                "film_halation" | "film-halation" => EffectKind::FilmHalation {
+                    duration_sec,
+                    intensity: opt_f64(args, "intensity").unwrap_or(0.38) as f32,
+                },
                 other => return Err(anyhow!("unknown effect kind: {other}")),
             };
             let (id, inspection) =
@@ -978,6 +997,9 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let y = opt_f64(args, "y").unwrap_or(0.0);
             let width = opt_f64(args, "width").unwrap_or(1.0);
             let height = opt_f64(args, "height").unwrap_or(1.0);
+            let fit_mode = opt_str(args, "fit_mode")
+                .map(|s| parse_fit_mode(Some(s)))
+                .transpose()?;
             let opacity = opt_f64(args, "opacity").unwrap_or(1.0) as f32;
             let fade_in_sec = opt_f64(args, "fade_in_sec").unwrap_or(0.0);
             let fade_out_sec = opt_f64(args, "fade_out_sec").unwrap_or(0.0);
@@ -1014,6 +1036,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 y,
                 width,
                 height,
+                fit_mode,
                 opacity,
                 fade_in_sec,
                 fade_out_sec,
@@ -1694,6 +1717,8 @@ fn tool_definitions() -> Value {
                     "fit_mode": { "type": "string", "enum": ["cover", "contain", "blur_fill"] },
                     "speed": { "type": "number" },
                     "speed_end": { "type": "number" },
+                    "crop_x": { "type": "number" },
+                    "crop_y": { "type": "number" },
                     "audio_lead_sec": { "type": "number" },
                     "audio_lag_sec": { "type": "number" },
                     "snap_cuts": { "type": "boolean" },
@@ -1722,6 +1747,8 @@ fn tool_definitions() -> Value {
                     "brightness": { "type": "number" },
                     "contrast": { "type": "number" },
                     "saturation": { "type": "number" },
+                    "crop_x": { "type": "number" },
+                    "crop_y": { "type": "number" },
                     "audio_lead_sec": { "type": "number" },
                     "audio_lag_sec": { "type": "number" }
                 },
@@ -1876,6 +1903,8 @@ fn tool_definitions() -> Value {
                             "flash_white",
                             "flash_red",
                             "flash_exposure",
+                            "light_sweep",
+                            "film_halation",
                             "glow_bloom",
                             "whip_blur",
                             "shake",
@@ -1894,7 +1923,8 @@ fn tool_definitions() -> Value {
                     "intensity": { "type": "number" },
                     "strength": { "type": "number" },
                     "scale": { "type": "number" },
-                    "radius": { "type": "number" }
+                    "radius": { "type": "number" },
+                    "angle_deg": { "type": "number" }
                 },
                 "required": ["project", "kind", "start_sec", "duration_sec"]
             }
@@ -1959,6 +1989,7 @@ fn tool_definitions() -> Value {
                     "y": { "type": "number" },
                     "width": { "type": "number" },
                     "height": { "type": "number" },
+                    "fit_mode": { "type": "string", "enum": ["cover", "contain", "blur_fill"] },
                     "opacity": { "type": "number" },
                     "fade_in_sec": { "type": "number" },
                     "fade_out_sec": { "type": "number" },

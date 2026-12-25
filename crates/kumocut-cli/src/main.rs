@@ -261,6 +261,8 @@ enum CliEffectKind {
     GlowBloom,
     WhipBlur,
     FlashExposure,
+    LightSweep,
+    FilmHalation,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -785,6 +787,10 @@ struct AddClipArgs {
     contrast: f32,
     #[arg(long, default_value_t = 1.0)]
     saturation: f32,
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    crop_x: f32,
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    crop_y: f32,
     #[arg(long)]
     snap_cuts: bool,
     #[arg(long, default_value_t = 0.25)]
@@ -820,6 +826,10 @@ struct SetClipArgs {
     contrast: Option<f32>,
     #[arg(long)]
     saturation: Option<f32>,
+    #[arg(long, allow_hyphen_values = true)]
+    crop_x: Option<f32>,
+    #[arg(long, allow_hyphen_values = true)]
+    crop_y: Option<f32>,
     #[arg(long)]
     audio_lead: Option<f64>,
     #[arg(long)]
@@ -991,6 +1001,8 @@ struct AddFxArgs {
     scale: f32,
     #[arg(long, default_value_t = 6.0)]
     radius: f32,
+    #[arg(long, default_value_t = 25.0, allow_hyphen_values = true)]
+    angle_deg: f32,
 }
 
 #[derive(Debug, Args)]
@@ -1016,6 +1028,8 @@ struct AddOverlayArgs {
     width: f64,
     #[arg(long, default_value_t = 1.0)]
     height: f64,
+    #[arg(long, value_enum)]
+    fit_mode: Option<CliFitMode>,
     #[arg(long, default_value_t = 1.0)]
     opacity: f32,
     #[arg(long, default_value_t = 0.0)]
@@ -1861,6 +1875,8 @@ fn handle_tl_add_clip(json_mode: bool, args: AddClipArgs) -> Result<()> {
         brightness,
         contrast,
         saturation,
+        crop_x,
+        crop_y,
         snap_cuts,
         snap_threshold,
         snap_tolerance,
@@ -1902,6 +1918,9 @@ fn handle_tl_add_clip(json_mode: bool, args: AddClipArgs) -> Result<()> {
                 Some(saturation),
             )?;
         }
+        if crop_x.abs() > 1e-6 || crop_y.abs() > 1e-6 {
+            p.set_clip_crop(&id, Some(crop_x), Some(crop_y))?;
+        }
         Ok(id)
     })?;
     let payload = json!({
@@ -1933,6 +1952,8 @@ fn handle_tl_set_clip(json_mode: bool, args: SetClipArgs) -> Result<()> {
         brightness,
         contrast,
         saturation,
+        crop_x,
+        crop_y,
         audio_lead,
         audio_lag,
     } = args;
@@ -1953,6 +1974,9 @@ fn handle_tl_set_clip(json_mode: bool, args: SetClipArgs) -> Result<()> {
                 contrast,
                 saturation,
             )?;
+        }
+        if crop_x.is_some() || crop_y.is_some() {
+            p.set_clip_crop(&id, crop_x, crop_y)?;
         }
         Ok(())
     })?;
@@ -2183,6 +2207,7 @@ fn handle_tl_add_fx(json_mode: bool, args: AddFxArgs) -> Result<()> {
         intensity,
         scale,
         radius,
+        angle_deg,
     } = args;
     let eff = match kind {
         CliEffectKind::FlashWhite => EffectKind::FlashWhite {
@@ -2234,6 +2259,15 @@ fn handle_tl_add_fx(json_mode: bool, args: AddFxArgs) -> Result<()> {
             duration_sec: duration,
             intensity: intensity.unwrap_or(0.75),
         },
+        CliEffectKind::LightSweep => EffectKind::LightSweep {
+            duration_sec: duration,
+            intensity: intensity.unwrap_or(0.42),
+            angle_deg,
+        },
+        CliEffectKind::FilmHalation => EffectKind::FilmHalation {
+            duration_sec: duration,
+            intensity: intensity.unwrap_or(0.38),
+        },
     };
     let (id, p) = mutate_and_save(&project, |p| Ok(p.add_effect(eff, start)?))?;
     let payload = json!({ "added_id": id, "timeline": p.inspect() });
@@ -2254,6 +2288,7 @@ fn handle_tl_add_overlay(json_mode: bool, args: AddOverlayArgs) -> Result<()> {
         y,
         width,
         height,
+        fit_mode,
         opacity,
         fade_in,
         fade_out,
@@ -2291,6 +2326,7 @@ fn handle_tl_add_overlay(json_mode: bool, args: AddOverlayArgs) -> Result<()> {
         y,
         width,
         height,
+        fit_mode: fit_mode.map(Into::into),
         opacity,
         fade_in_sec: fade_in,
         fade_out_sec: fade_out,

@@ -89,6 +89,20 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
                 ),
             });
         }
+        if !clip.crop_x.is_finite()
+            || !(-1.0..=1.0).contains(&clip.crop_x)
+            || !clip.crop_y.is_finite()
+            || !(-1.0..=1.0).contains(&clip.crop_y)
+        {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(clip.id.clone()),
+                message: format!(
+                    "invalid crop center ({}, {}); must be within -1.0..=1.0",
+                    clip.crop_x, clip.crop_y
+                ),
+            });
+        }
         if !clip.audio_lead_sec.is_finite()
             || clip.audio_lead_sec < 0.0
             || !clip.audio_lag_sec.is_finite()

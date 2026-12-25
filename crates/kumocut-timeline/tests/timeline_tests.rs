@@ -380,6 +380,7 @@ fn all_new_tracks_add_validate_and_remove_by_id() {
             y: 0.1,
             width: 0.4,
             height: 0.4,
+            fit_mode: None,
             opacity: 0.9,
             blend_mode: BlendMode::Screen,
             chroma_key: Some(ChromaKeyConfig {

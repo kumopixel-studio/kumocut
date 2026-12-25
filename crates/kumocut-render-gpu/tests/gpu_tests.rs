@@ -357,6 +357,7 @@ fn test_render_project_frame_rgba_with_transitions_overlays_fx_and_vectors() {
             y: 0.1,
             width: 0.35,
             height: 0.35,
+            fit_mode: None,
             opacity: 0.9,
             blend_mode: BlendMode::Normal,
             chroma_key: Some(ChromaKeyConfig {

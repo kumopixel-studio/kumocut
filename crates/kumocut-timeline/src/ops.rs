@@ -476,6 +476,7 @@ pub struct OverlayParams {
     pub y: f64,
     pub width: f64,
     pub height: f64,
+    pub fit_mode: Option<FitMode>,
     pub opacity: f32,
     pub fade_in_sec: f64,
     pub fade_out_sec: f64,
@@ -498,6 +499,7 @@ impl Default for OverlayParams {
             y: 0.0,
             width: 1.0,
             height: 1.0,
+            fit_mode: None,
             opacity: 1.0,
             fade_in_sec: 0.0,
             fade_out_sec: 0.0,
@@ -680,6 +682,8 @@ impl TimelineProject {
             brightness: 0.0,
             contrast: 1.0,
             saturation: 1.0,
+            crop_x: 0.0,
+            crop_y: 0.0,
             audio_lead_sec: 0.0,
             audio_lag_sec: 0.0,
             keyframes: Vec::new(),
@@ -804,6 +808,7 @@ impl TimelineProject {
             y: params.y,
             width: params.width,
             height: params.height,
+            fit_mode: params.fit_mode,
             opacity: params.opacity,
             fade_in_sec: params.fade_in_sec,
             fade_out_sec: params.fade_out_sec,
@@ -1335,6 +1340,36 @@ impl TimelineProject {
                 ));
             }
             clip.saturation = s;
+        }
+        Ok(())
+    }
+
+    pub fn set_clip_crop(
+        &mut self,
+        clip_id: &str,
+        crop_x: Option<f32>,
+        crop_y: Option<f32>,
+    ) -> Result<(), TimelineError> {
+        let clip = self
+            .video_track
+            .iter_mut()
+            .find(|c| c.id == clip_id)
+            .ok_or_else(|| TimelineError::ItemNotFound(clip_id.to_string()))?;
+        if let Some(cx) = crop_x {
+            if !cx.is_finite() || !(-1.0..=1.0).contains(&cx) {
+                return Err(TimelineError::InvalidParam(
+                    "crop_x must be within -1.0..=1.0".to_string(),
+                ));
+            }
+            clip.crop_x = cx;
+        }
+        if let Some(cy) = crop_y {
+            if !cy.is_finite() || !(-1.0..=1.0).contains(&cy) {
+                return Err(TimelineError::InvalidParam(
+                    "crop_y must be within -1.0..=1.0".to_string(),
+                ));
+            }
+            clip.crop_y = cy;
         }
         Ok(())
     }
@@ -1914,6 +1949,7 @@ impl TimelineProject {
                         y: *y,
                         width: *width,
                         height: *height,
+                        fit_mode: None,
                         opacity: *opacity,
                         fade_in_sec: *fade_in_sec,
                         fade_out_sec: *fade_out_sec,

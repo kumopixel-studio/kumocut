@@ -491,6 +491,7 @@ fn short_drama_full_render_overlays_keyframes_transitions_effects_macros_and_sid
             y: 0.05,
             width: 0.35,
             height: 0.25,
+            fit_mode: None,
             opacity: 0.9,
             blend_mode: BlendMode::Normal,
             chroma_key: None,
@@ -555,6 +556,7 @@ fn short_drama_full_render_overlays_keyframes_transitions_effects_macros_and_sid
             y: 0.0,
             width: 1.0,
             height: 1.0,
+            fit_mode: None,
             opacity: 0.4,
             blend_mode: BlendMode::Screen,
             chroma_key: None,
@@ -575,6 +577,7 @@ fn short_drama_full_render_overlays_keyframes_transitions_effects_macros_and_sid
             y: 0.0,
             width: 1.0,
             height: 1.0,
+            fit_mode: None,
             opacity: 0.35,
             blend_mode: BlendMode::Add,
             chroma_key: None,
@@ -595,6 +598,7 @@ fn short_drama_full_render_overlays_keyframes_transitions_effects_macros_and_sid
             y: 0.6,
             width: 0.35,
             height: 0.2,
+            fit_mode: None,
             opacity: 1.0,
             blend_mode: BlendMode::Normal,
             chroma_key: Some(ChromaKeyConfig {
@@ -1496,6 +1500,7 @@ fn all_18_transitions_and_track_id_ducking_and_rotation_keyframes() {
             y: 0.25,
             width: 0.5,
             height: 0.5,
+            fit_mode: None,
             opacity: 0.85,
             blend_mode: BlendMode::Overlay,
             chroma_key: None,
@@ -3107,5 +3112,152 @@ fn v08_onsets_bpm_color_probe_cut_continuity_and_handheld_zoom_punch() {
     assert!(
         !cut_report.subtitle_warnings.is_empty(),
         "expected subtitle density warning"
+    );
+}
+
+#[test]
+fn v09_crop_reframe_overlay_fit_cjk_wrap_and_procedural_light_sweep_halation_no_magenta() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Verify CJK-aware balanced auto-wrapping preserves **highlight** spans
+    let wrapped_v = kumocut_timeline::subtitle_ass::wrap_subtitle_text(
+        "少夫人，祠堂到了，今晚千万不要回头看那口棺材",
+        13.0,
+    );
+    assert!(wrapped_v.contains('\n'), "expected wrap: {wrapped_v}");
+    let wrapped_hl = kumocut_timeline::subtitle_ass::wrap_subtitle_text(
+        "这是一句包含**非常重要高亮关键词**并且足够长的竖屏字幕",
+        13.0,
+    );
+    assert!(wrapped_hl.contains('\n'), "expected wrap: {wrapped_hl}");
+    assert_eq!(
+        wrapped_hl.matches("**").count() % 2,
+        0,
+        "highlight delimiters must stay balanced: {wrapped_hl}"
+    );
+
+    // 2. Render a neutral dark-gray frame + bright center highlight with LightSweep + FilmHalation
+    let src_mp4 = dir.path().join("src_gray.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x28323C:s=320x180:r=30:d=1.5,drawbox=x=130:y=60:w=60:h=60:color=0xFFFFFF:t=fill",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo:d=1.5",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            src_mp4.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    let mut proj = TimelineProject::new_with_preset("v09-test", ProjectPreset::ShortDrama9x16);
+    proj.canvas.width = 270;
+    proj.canvas.height = 480;
+    let vid = proj
+        .add_video_clip(
+            src_mp4.to_string_lossy().as_ref(),
+            0.0,
+            1.4,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    proj.set_clip_crop(&vid, Some(-0.6), Some(0.0)).unwrap();
+
+    proj.add_overlay(OverlayParams {
+        source: src_mp4.to_string_lossy().into_owned(),
+        kind: OverlayKind::Pip,
+        layer: kumocut_timeline::OverlayLayer::UnderCinema,
+        in_sec: 0.0,
+        out_sec: 1.0,
+        timeline_start_sec: 0.1,
+        x: 0.05,
+        y: 0.05,
+        width: 0.3,
+        height: 0.2,
+        fit_mode: Some(FitMode::Cover),
+        opacity: 0.85,
+        fade_in_sec: 0.1,
+        fade_out_sec: 0.1,
+        blend_mode: BlendMode::Normal,
+        chroma_key: None,
+        volume: 0.0,
+        mute: true,
+    })
+    .unwrap();
+
+    proj.add_effect(
+        EffectKind::LightSweep {
+            duration_sec: 1.2,
+            intensity: 0.45,
+            angle_deg: 25.0,
+        },
+        0.1,
+    )
+    .unwrap();
+    proj.add_effect(
+        EffectKind::FilmHalation {
+            duration_sec: 1.2,
+            intensity: 0.40,
+        },
+        0.1,
+    )
+    .unwrap();
+    proj.add_subtitle(
+        0.1,
+        1.3,
+        "少夫人，祠堂到了，今晚千万不要回头看",
+        SubtitleStyle::Default,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+
+    let out_mp4 = dir.path().join("v09_out.mp4");
+    let res = render_project(
+        &proj,
+        &RenderOptions {
+            output_path: out_mp4.clone(),
+            backend: RenderBackend::Ffmpeg,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((res.duration_sec - 1.4).abs() < 0.08);
+
+    // Check midpoint frame has NO magenta cast (U/V or R-G / B-G check in RGB)
+    let mid_png = dir.path().join("v09_mid.png");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-ss",
+            "0.7",
+            "-i",
+            out_mp4.to_str().unwrap(),
+            "-frames:v",
+            "1",
+            mid_png.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let img = image::open(&mid_png).unwrap().to_rgb8();
+    let px = img.get_pixel(20, 400); // lower-left background pixel (neutral blue-gray + warm sweep)
+    assert!(
+        !(px[0] > 160 && px[2] > 160 && px[1] < 90),
+        "unexpected magenta cast at (20,400): {:?}",
+        px.0
     );
 }

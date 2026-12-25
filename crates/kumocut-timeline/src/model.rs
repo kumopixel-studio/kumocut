@@ -219,6 +219,12 @@ pub struct VideoClip {
     /// Per-clip saturation multiplier (`0.0..=2.0`, default `1.0`).
     #[serde(default = "default_one_f32")]
     pub saturation: f32,
+    /// Horizontal focal-point crop center for Cover reframing (`-1.0` left .. `0.0` center .. `1.0` right).
+    #[serde(default)]
+    pub crop_x: f32,
+    /// Vertical focal-point crop center for Cover reframing (`-1.0` top .. `0.0` center .. `1.0` bottom).
+    #[serde(default)]
+    pub crop_y: f32,
     /// J-Cut: start this clip's audio before its visual cut (in seconds, >= 0).
     #[serde(default)]
     pub audio_lead_sec: f64,
@@ -364,6 +370,8 @@ pub struct OverlayClip {
     pub width: f64,
     #[serde(default = "default_one_f64")]
     pub height: f64,
+    #[serde(default)]
+    pub fit_mode: Option<FitMode>,
     #[serde(default = "default_one_f32")]
     pub opacity: f32,
     #[serde(default)]
@@ -710,6 +718,18 @@ pub enum EffectKind {
         #[serde(default = "default_exposure_intensity")]
         intensity: f32,
     },
+    LightSweep {
+        duration_sec: f64,
+        #[serde(default = "default_sweep_intensity")]
+        intensity: f32,
+        #[serde(default = "default_sweep_angle")]
+        angle_deg: f32,
+    },
+    FilmHalation {
+        duration_sec: f64,
+        #[serde(default = "default_halation_intensity")]
+        intensity: f32,
+    },
 }
 
 fn default_flash_opacity() -> f32 {
@@ -748,6 +768,18 @@ fn default_exposure_intensity() -> f32 {
     0.75
 }
 
+fn default_sweep_intensity() -> f32 {
+    0.42
+}
+
+fn default_sweep_angle() -> f32 {
+    25.0
+}
+
+fn default_halation_intensity() -> f32 {
+    0.38
+}
+
 impl EffectKind {
     pub fn duration_sec(&self) -> f64 {
         match *self {
@@ -763,7 +795,9 @@ impl EffectKind {
             | Self::FlashRed { duration_sec, .. }
             | Self::GlowBloom { duration_sec, .. }
             | Self::WhipBlur { duration_sec, .. }
-            | Self::FlashExposure { duration_sec, .. } => duration_sec,
+            | Self::FlashExposure { duration_sec, .. }
+            | Self::LightSweep { duration_sec, .. }
+            | Self::FilmHalation { duration_sec, .. } => duration_sec,
         }
     }
 }

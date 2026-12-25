@@ -143,7 +143,16 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
         let t_in = 650_u32.min((dur_ms / 2).max(40));
         let out_dur = fade_out.max(300).min((dur_ms / 2).max(40));
         let out_start = dur_ms.saturating_sub(out_dur);
-        let formatted_text = convert_highlights(&item.text, style);
+        let max_line_units = if h > w { 13.0 } else { 21.0 };
+        let wrapped_text = if matches!(
+            item.style,
+            SubtitleStyle::TitleCard | SubtitleStyle::ChapterTitle | SubtitleStyle::KineticBig
+        ) {
+            item.text.clone()
+        } else {
+            wrap_subtitle_text(&item.text, max_line_units)
+        };
+        let formatted_text = convert_highlights(&wrapped_text, style);
 
         match item.animation {
             SubtitleAnimation::None => {
@@ -192,7 +201,7 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
                 );
             }
             SubtitleAnimation::Typewriter => {
-                let tw_text = build_typewriter_text(&item.text, style, dur_ms);
+                let tw_text = build_typewriter_text(&wrapped_text, style, dur_ms);
                 let _ = writeln!(
                     out,
                     "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}}}{tw_text}"
@@ -325,4 +334,127 @@ pub fn convert_highlights(input: &str, style_name: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// CJK-aware balanced line wrapping for subtitles without explicit `\n` breaks.
+/// Preserves `**highlight**` markers intact across wrap boundaries.
+pub fn wrap_subtitle_text(input: &str, max_units: f64) -> String {
+    let cleaned = input.replace('\r', "");
+    if cleaned.contains('\n') || max_units <= 2.0 {
+        return cleaned;
+    }
+
+    // Tokenize into visible units while remembering `**` highlight state.
+    let mut chars: Vec<(char, bool)> = Vec::new();
+    let mut in_hl = false;
+    let mut rest = cleaned.as_str();
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("**") {
+            in_hl = !in_hl;
+            rest = after;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        chars.push((ch, in_hl));
+        rest = &rest[ch.len_utf8()..];
+    }
+
+    let total_units: f64 = chars.iter().map(|(c, _)| char_unit_weight(*c)).sum();
+    if total_units <= max_units || chars.len() <= 3 {
+        return cleaned;
+    }
+
+    // Target balanced line count (avoid leaving a 1-2 char orphan on the last line).
+    let lines = (total_units / max_units).ceil().max(2.0) as usize;
+    let target_per_line = (total_units / lines as f64).min(max_units);
+    let break_chars = ['，', '。', '！', '？', '、', '；', '：', ' ', ',', ';', ':'];
+
+    let mut result = String::with_capacity(cleaned.len() + 16);
+    let mut start = 0_usize;
+    let mut hl_open = false;
+
+    for line_idx in 0..lines {
+        if start >= chars.len() {
+            break;
+        }
+        let is_last = line_idx + 1 == lines;
+        let end = if is_last {
+            chars.len()
+        } else {
+            let mut acc = 0.0_f64;
+            let mut hard_end = chars.len();
+            let mut ideal_end = chars.len();
+            for (i, (c, _)) in chars.iter().enumerate().skip(start) {
+                let w = char_unit_weight(*c);
+                if acc + w > target_per_line && ideal_end == chars.len() {
+                    ideal_end = i;
+                }
+                if acc + w > max_units {
+                    hard_end = i;
+                    break;
+                }
+                acc += w;
+            }
+            let raw_end = ideal_end.min(hard_end).max(start + 1);
+            // Search nearby window for a natural punctuation/space break.
+            let win_lo = raw_end.saturating_sub(4).max(start + 2);
+            let win_hi = (raw_end + 3)
+                .min(hard_end)
+                .min(chars.len().saturating_sub(2));
+            let mut chosen = raw_end;
+            let mut best_dist = usize::MAX;
+            for k in win_lo..=win_hi {
+                if k > 0 && k <= chars.len() && break_chars.contains(&chars[k - 1].0) {
+                    let dist = k.abs_diff(raw_end);
+                    if dist < best_dist {
+                        best_dist = dist;
+                        chosen = k;
+                    }
+                }
+            }
+            // Avoid leaving a 1-2 char orphan on the next line.
+            if chars.len().saturating_sub(chosen) <= 2 && chars.len() > start + 4 {
+                chosen = chars.len().saturating_sub(3);
+            }
+            chosen.clamp(start + 1, chars.len())
+        };
+
+        if line_idx > 0 {
+            if hl_open {
+                result.push_str("**");
+                hl_open = false;
+            }
+            result.push('\n');
+        }
+        let slice = &chars[start..end];
+        let trimmed_end = slice
+            .iter()
+            .rposition(|(c, _)| *c != ' ')
+            .map(|p| p + 1)
+            .unwrap_or(0);
+        let trimmed_start = if line_idx > 0 {
+            slice
+                .iter()
+                .position(|(c, _)| *c != ' ')
+                .unwrap_or(trimmed_end)
+        } else {
+            0
+        };
+        for &(ch, hl) in &slice[trimmed_start..trimmed_end.max(trimmed_start)] {
+            if hl != hl_open {
+                result.push_str("**");
+                hl_open = hl;
+            }
+            result.push(ch);
+        }
+        start = end;
+    }
+    if hl_open {
+        result.push_str("**");
+    }
+    result
+}
+
+fn char_unit_weight(c: char) -> f64 {
+    if c.is_ascii() { 0.55 } else { 1.0 }
 }

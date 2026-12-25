@@ -579,6 +579,10 @@ impl GpuRenderer {
             EffectKind::FlashExposure { intensity, .. } => {
                 (0u32, (intensity * 0.85).clamp(0.05, 1.0))
             }
+            EffectKind::LightSweep { intensity, .. } => (0u32, (intensity * 0.45).clamp(0.05, 0.8)),
+            EffectKind::FilmHalation { intensity, .. } => {
+                (0u32, (intensity * 0.4).clamp(0.05, 0.7))
+            }
         };
 
         let frame_tex = self.upload_rgba_texture(frame_rgba, width, height, "kumocut_fx_src_tex");

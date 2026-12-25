@@ -511,7 +511,15 @@ fn render_project_ffmpeg(
         } else {
             let scale_chain = match clip.fit_mode {
                 FitMode::Cover => {
-                    format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
+                    let cx = clip.crop_x.clamp(-1.0, 1.0);
+                    let cy = clip.crop_y.clamp(-1.0, 1.0);
+                    if cx.abs() > 1e-4 || cy.abs() > 1e-4 {
+                        format!(
+                            "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}:x='(iw-{w})*0.5*(1+{cx:.4})':y='(ih-{h})*0.5*(1+{cy:.4})'"
+                        )
+                    } else {
+                        format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
+                    }
                 }
                 FitMode::Contain | FitMode::BlurFill => format!(
                     "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black"
@@ -695,6 +703,42 @@ fn render_project_ffmpeg(
                 ));
                 filter_parts.push(format!(
                     "[{v_cur}][{flash_lbl}]overlay=eof_action=pass:shortest=0:enable='between(t\\,{start:.4}\\,{end:.4})'[{next_lbl}]"
+                ));
+            }
+            EffectKind::LightSweep {
+                intensity,
+                angle_deg,
+                ..
+            } => {
+                let amt = intensity.clamp(0.05, 1.0);
+                let slope = (angle_deg.clamp(-75.0, 75.0) * std::f32::consts::PI / 180.0).tan();
+                let sw = ((w / 4).max(32)) & !1;
+                let sh = ((h / 4).max(18)) & !1;
+                let bg_dur = total_dur + 0.5;
+                let sweep_raw = format!("ls_raw{i}");
+                let sweep_base = format!("ls_base{i}");
+                let sweep_expr =
+                    format!("((X/W)+((Y/H)-0.5)*{slope:.3})-(((T-{start:.4})/{dur:.4})*1.7-0.35)");
+                filter_parts.push(format!(
+                    "color=c=black:s={sw}x{sh}:r={fps:.4}:d={bg_dur:.4},format=rgb24,geq=r='clip(255*exp(-pow({sweep_expr}\\,2)/0.024)\\,0\\,255)':g='clip(236*exp(-pow({sweep_expr}\\,2)/0.024)\\,0\\,255)':b='clip(198*exp(-pow({sweep_expr}\\,2)/0.024)\\,0\\,255)':enable='between(t\\,{start:.4}\\,{end:.4})',scale={w}:{h}:flags=bilinear,format=gbrp[{sweep_raw}]"
+                ));
+                filter_parts.push(format!("[{v_cur}]format=gbrp[{sweep_base}]"));
+                filter_parts.push(format!(
+                    "[{sweep_base}][{sweep_raw}]blend=all_mode=screen:all_opacity={amt:.3}:shortest=1:enable='between(t\\,{start:.4}\\,{end:.4})',format=yuv420p[{next_lbl}]"
+                ));
+            }
+            EffectKind::FilmHalation { intensity, .. } => {
+                let amt = intensity.clamp(0.05, 1.0);
+                let ha = format!("fh_a{i}");
+                let hb = format!("fh_b{i}");
+                let hblur = format!("fh_blur{i}");
+                filter_parts.push(format!("[{v_cur}]split=2[{ha}][{hb}]"));
+                filter_parts.push(format!(
+                    "[{hb}]eq=brightness=-0.38:contrast=2.2,format=gbrp,colorchannelmixer=rr=1.0:gg=0.38:bb=0.08,gblur=sigma=12:enable='between(t\\,{start:.4}\\,{end:.4})'[{hblur}]"
+                ));
+                filter_parts.push(format!("[{ha}]format=gbrp[{ha}_rgb]"));
+                filter_parts.push(format!(
+                    "[{ha}_rgb][{hblur}]blend=all_mode=screen:all_opacity={amt:.3}:enable='between(t\\,{start:.4}\\,{end:.4})',format=yuv420p[{next_lbl}]"
                 ));
             }
             EffectKind::GlowBloom { intensity, .. } => {
@@ -1618,8 +1662,19 @@ fn apply_overlay_layer_pass(
         let base_h = base_h.max(2);
 
         let ov_pre = format!("ov_pre{i}");
+        let ov_scale_chain = match ov.fit_mode {
+            Some(FitMode::Cover) => {
+                format!(
+                    "scale={base_w}:{base_h}:force_original_aspect_ratio=increase,crop={base_w}:{base_h}"
+                )
+            }
+            Some(FitMode::Contain | FitMode::BlurFill) => format!(
+                "scale={base_w}:{base_h}:force_original_aspect_ratio=decrease,pad={base_w}:{base_h}:(ow-iw)/2:(oh-ih)/2:color=black@0"
+            ),
+            None => format!("scale={base_w}:{base_h}"),
+        };
         let mut chain = format!(
-            "[{idx}:v]trim=start={:.4}:end={:.4},setpts=PTS-STARTPTS,scale={base_w}:{base_h},setsar=1,fps={fps:.4}",
+            "[{idx}:v]trim=start={:.4}:end={:.4},setpts=PTS-STARTPTS,{ov_scale_chain},setsar=1,fps={fps:.4}",
             ov.in_sec, ov.out_sec
         );
 
