@@ -138,3 +138,186 @@ pub fn synthesize_starter_sfx(out_dir: &Path) -> Result<Vec<PathBuf>, AssetError
 
     Ok(created)
 }
+
+/// Generates 6 original, CC0-1.0 theatrical cinema sound-design WAV files (48kHz, 16-bit stereo):
+/// riser, deep sub-drop, soft air whoosh, heavy transition whoosh, heartbeat, and camera shutter.
+pub fn synthesize_cinema_sfx(out_dir: &Path) -> Result<Vec<PathBuf>, AssetError> {
+    fs::create_dir_all(out_dir)?;
+    let mut created = Vec::with_capacity(6);
+
+    // 1. Tension Riser (2.2s smooth exponential sweep peaking at ~2.05s)
+    let riser_path = out_dir.join("sfx_cinema_riser_2s.wav");
+    {
+        let dur = 2.20;
+        let n = (dur * SAMPLE_RATE as f64) as usize;
+        let mut rng = XorShift64(0xA3C5_9AC3_21B7_5F19);
+        let mut lp_l = 0.0_f64;
+        let mut lp_r = 0.0_f64;
+        let mut phase = 0.0_f64;
+        let mut buf = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64 / SAMPLE_RATE as f64;
+            let norm = (t / dur).clamp(0.0, 1.0);
+            let env = if norm < 0.93 {
+                (norm / 0.93).powi(3)
+            } else {
+                ((1.0 - norm) / 0.07).max(0.0)
+            };
+            let freq = 65.0 * (12.0_f64).powf(norm);
+            phase += 2.0 * PI * freq / SAMPLE_RATE as f64;
+            let tone = (phase.sin() * 0.55 + (phase * 1.5).sin() * 0.25) * env * 0.55;
+            let cutoff = 0.01 + 0.35 * norm * norm;
+            lp_l += cutoff * (rng.next_f64() - lp_l);
+            lp_r += cutoff * (rng.next_f64() - lp_r);
+            let air_l = lp_l * env * 0.72;
+            let air_r = lp_r * env * 0.72;
+            buf.push((tone + air_l, tone + air_r));
+        }
+        write_stereo_wav(&riser_path, &buf)?;
+        created.push(riser_path);
+    }
+
+    // 2. Theatrical Sub Drop (2.0s deep 95Hz -> 30Hz chest-thump impact)
+    let drop_path = out_dir.join("sfx_cinema_sub_drop_01.wav");
+    {
+        let dur = 2.00;
+        let n = (dur * SAMPLE_RATE as f64) as usize;
+        let mut rng = XorShift64(0x5B2E_114F_88C1_0A37);
+        let mut lp = 0.0_f64;
+        let mut phase = 0.0_f64;
+        let mut buf = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64 / SAMPLE_RATE as f64;
+            let freq = 30.0 + 65.0 * (-t * 3.1).exp();
+            phase += 2.0 * PI * freq / SAMPLE_RATE as f64;
+            let attack = (t / 0.018).min(1.0);
+            let decay = (-t * 1.75).exp();
+            let sub = (phase.sin() * 0.88 + (phase * 2.0).sin() * 0.14) * attack * decay;
+            lp += 0.08 * (rng.next_f64() - lp);
+            let boom_air = lp * (-t * 9.0).exp() * 0.55;
+            let s = (sub + boom_air) * 0.92;
+            buf.push((s, s));
+        }
+        write_stereo_wav(&drop_path, &buf)?;
+        created.push(drop_path);
+    }
+
+    // 3. Soft Air Whoosh (0.55s silky gentle cut whoosh peaking near 0.26s)
+    let soft_path = out_dir.join("sfx_cinema_whoosh_soft.wav");
+    {
+        let dur = 0.55;
+        let n = (dur * SAMPLE_RATE as f64) as usize;
+        let mut rng = XorShift64(0x741E_2C89_DF03_64A1);
+        let mut lp_l = 0.0_f64;
+        let mut lp_r = 0.0_f64;
+        let mut buf = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64 / SAMPLE_RATE as f64;
+            let norm = t / dur;
+            let env = (PI * norm).sin().powi(2);
+            let cutoff = 0.018 + 0.16 * env;
+            lp_l += cutoff * (rng.next_f64() - lp_l);
+            lp_r += cutoff * (rng.next_f64() - lp_r);
+            let pan = 0.25 + 0.50 * norm;
+            buf.push((lp_l * env * 1.1 * (1.0 - pan), lp_r * env * 1.1 * pan));
+        }
+        write_stereo_wav(&soft_path, &buf)?;
+        created.push(soft_path);
+    }
+
+    // 4. Heavy Dramatic Whoosh (0.85s wide cinematic transition sweep)
+    let heavy_path = out_dir.join("sfx_cinema_whoosh_heavy.wav");
+    {
+        let dur = 0.85;
+        let n = (dur * SAMPLE_RATE as f64) as usize;
+        let mut rng = XorShift64(0x2F88_41C7_90DE_B531);
+        let mut lp_l = 0.0_f64;
+        let mut lp_r = 0.0_f64;
+        let mut phase = 0.0_f64;
+        let mut buf = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64 / SAMPLE_RATE as f64;
+            let norm = t / dur;
+            let env = (PI * norm).sin().powf(1.6);
+            let cutoff = 0.015 + 0.28 * env;
+            lp_l += cutoff * (rng.next_f64() - lp_l);
+            lp_r += cutoff * (rng.next_f64() - lp_r);
+            let freq = 48.0 + 42.0 * env;
+            phase += 2.0 * PI * freq / SAMPLE_RATE as f64;
+            let body = phase.sin() * env * 0.35;
+            let pan = 0.15 + 0.70 * norm;
+            buf.push((
+                lp_l * env * 1.45 * (1.15 - pan) + body,
+                lp_r * env * 1.45 * pan + body,
+            ));
+        }
+        write_stereo_wav(&heavy_path, &buf)?;
+        created.push(heavy_path);
+    }
+
+    // 5. Warm Heartbeat (1.10s intimate lub-dub pulse for silence vacuums)
+    let hb_path = out_dir.join("sfx_cinema_heartbeat.wav");
+    {
+        let dur = 1.10;
+        let n = (dur * SAMPLE_RATE as f64) as usize;
+        let mut phase1 = 0.0_f64;
+        let mut phase2 = 0.0_f64;
+        let mut buf = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64 / SAMPLE_RATE as f64;
+            let mut s = 0.0_f64;
+            // Lub at 0.08s
+            if t >= 0.08 {
+                let dt = t - 0.08;
+                let f = 44.0 + 26.0 * (-dt * 12.0).exp();
+                phase1 += 2.0 * PI * f / SAMPLE_RATE as f64;
+                let env = (dt / 0.012).min(1.0) * (-dt * 10.5).exp();
+                s += phase1.sin() * env * 0.85;
+            }
+            // Dub at 0.36s
+            if t >= 0.36 {
+                let dt = t - 0.36;
+                let f = 38.0 + 22.0 * (-dt * 14.0).exp();
+                phase2 += 2.0 * PI * f / SAMPLE_RATE as f64;
+                let env = (dt / 0.010).min(1.0) * (-dt * 13.0).exp();
+                s += phase2.sin() * env * 0.62;
+            }
+            buf.push((s, s));
+        }
+        write_stereo_wav(&hb_path, &buf)?;
+        created.push(hb_path);
+    }
+
+    // 6. Camera Shutter (0.18s crisp memory flash click peaking near 0.03s)
+    let shutter_path = out_dir.join("sfx_cinema_shutter.wav");
+    {
+        let dur = 0.18;
+        let n = (dur * SAMPLE_RATE as f64) as usize;
+        let mut rng = XorShift64(0xE671_883B_402A_C19D);
+        let mut buf = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f64 / SAMPLE_RATE as f64;
+            let mut s = 0.0_f64;
+            if t >= 0.025 {
+                let dt = t - 0.025;
+                s += rng.next_f64() * (-dt * 95.0).exp() * 0.65;
+            }
+            if t >= 0.072 {
+                let dt = t - 0.072;
+                s += rng.next_f64() * (-dt * 110.0).exp() * 0.45;
+            }
+            let click_body = if t >= 0.025 {
+                let dt = t - 0.025;
+                (2.0 * PI * 920.0 * dt).sin() * (-dt * 80.0).exp() * 0.25
+            } else {
+                0.0
+            };
+            let v = (s + click_body).clamp(-1.0, 1.0);
+            buf.push((v, v));
+        }
+        write_stereo_wav(&shutter_path, &buf)?;
+        created.push(shutter_path);
+    }
+
+    Ok(created)
+}

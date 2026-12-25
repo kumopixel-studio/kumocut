@@ -137,6 +137,55 @@ pub fn evaluate_keyframes(
     last.value
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipMotion {
+    #[default]
+    None,
+    SlowZoomIn,
+    SlowZoomOut,
+    PanLeft,
+    PanRight,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CinemaLook {
+    #[default]
+    None,
+    CinematicWarm,
+    TealOrange,
+    Filmic,
+    Nostalgic,
+    CoolNight,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CinemaStyleConfig {
+    #[serde(default)]
+    pub look: CinemaLook,
+    /// Optional aspect ratio matte (e.g. `2.35` for Cinemascope bars on 16:9).
+    #[serde(default)]
+    pub letterbox_ratio: Option<f64>,
+    /// Optical corner darkening (`0.0..=1.0`).
+    #[serde(default)]
+    pub vignette_strength: f32,
+    /// Subtle film grain intensity (`0.0..=1.0`).
+    #[serde(default)]
+    pub film_grain: f32,
+}
+
+impl Default for CinemaStyleConfig {
+    fn default() -> Self {
+        Self {
+            look: CinemaLook::None,
+            letterbox_ratio: None,
+            vignette_strength: 0.0,
+            film_grain: 0.0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoClip {
     pub id: String,
@@ -152,6 +201,18 @@ pub struct VideoClip {
     /// Playback speed multiplier (`0.25..=4.0`, default `1.0`).
     #[serde(default = "default_clip_speed")]
     pub speed: f64,
+    /// Subtle Ken Burns camera motion for calm shots.
+    #[serde(default)]
+    pub motion: ClipMotion,
+    /// Per-clip brightness offset (`-0.5..=0.5`, default `0.0`).
+    #[serde(default)]
+    pub brightness: f32,
+    /// Per-clip contrast multiplier (`0.5..=2.0`, default `1.0`).
+    #[serde(default = "default_one_f32")]
+    pub contrast: f32,
+    /// Per-clip saturation multiplier (`0.0..=2.0`, default `1.0`).
+    #[serde(default = "default_one_f32")]
+    pub saturation: f32,
     /// J-Cut: start this clip's audio before its visual cut (in seconds, >= 0).
     #[serde(default)]
     pub audio_lead_sec: f64,
@@ -356,6 +417,9 @@ impl SfxClip {
 pub struct BgmClip {
     pub id: String,
     pub source: String,
+    /// Source file trim offset in seconds (lets multi-cue edits jump straight to a chorus or bridge).
+    #[serde(default)]
+    pub source_in_sec: f64,
     #[serde(default)]
     pub start_sec: f64,
     #[serde(default)]
@@ -436,6 +500,9 @@ pub enum SubtitleStyle {
     Default,
     Punch,
     TitleCard,
+    Cinema,
+    Quote,
+    CornerMeta,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -445,6 +512,10 @@ pub enum SubtitlePosition {
     Bottom,
     Center,
     Top,
+    BottomLeft,
+    BottomRight,
+    TopLeft,
+    TopRight,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -457,6 +528,10 @@ pub struct SubtitleItem {
     pub style: SubtitleStyle,
     #[serde(default)]
     pub position: SubtitlePosition,
+    #[serde(default)]
+    pub fade_in_ms: Option<u32>,
+    #[serde(default)]
+    pub fade_out_ms: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -693,6 +768,8 @@ pub struct TimelineProject {
     pub effects: Vec<VideoEffect>,
     #[serde(default)]
     pub lut: Option<LutConfig>,
+    #[serde(default)]
+    pub cinema: Option<CinemaStyleConfig>,
     #[serde(default)]
     pub overlay_track: Vec<OverlayClip>,
     #[serde(default)]

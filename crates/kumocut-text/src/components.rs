@@ -53,9 +53,13 @@ pub(crate) fn rasterize_item(
     let base_y = match &item.kind {
         VectorOverlayKind::FancyCaption { position, .. } if (item.y - 0.5).abs() < 1e-6 => {
             match position {
-                SubtitlePosition::Top => 0.16,
+                SubtitlePosition::Top | SubtitlePosition::TopLeft | SubtitlePosition::TopRight => {
+                    0.16
+                }
                 SubtitlePosition::Center => 0.50,
-                SubtitlePosition::Bottom => 0.80,
+                SubtitlePosition::Bottom
+                | SubtitlePosition::BottomLeft
+                | SubtitlePosition::BottomRight => 0.80,
             }
         }
         _ => item.y,

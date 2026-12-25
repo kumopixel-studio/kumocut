@@ -10,8 +10,9 @@ use tempfile::TempDir;
 use kumocut_render_gpu::GpuRenderer;
 use kumocut_text::{TextRenderer, save_overlay_png};
 use kumocut_timeline::{
-    BlendMode, EffectKind, FitMode, Keyframe, KeyframeProperty, SidechainSource, TimelineProject,
-    TransitionKind, effective_transition_overlap_sec, generate_ass,
+    BlendMode, CinemaLook, ClipMotion, EffectKind, FitMode, Keyframe, KeyframeProperty,
+    SidechainSource, TimelineProject, TransitionKind, effective_transition_overlap_sec,
+    generate_ass,
 };
 
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, escape_ffmpeg_filter_path, run_command};
@@ -402,16 +403,31 @@ fn render_project_ffmpeg(
             || y_kf.is_some()
             || op_kf.is_some();
 
+        let eq_seg = if clip.brightness.abs() > 1e-4
+            || (clip.contrast - 1.0).abs() > 1e-4
+            || (clip.saturation - 1.0).abs() > 1e-4
+        {
+            format!(
+                ",eq=brightness={:.3}:contrast={:.3}:saturation={:.3}",
+                clip.brightness.clamp(-0.5, 0.5),
+                clip.contrast.clamp(0.5, 2.0),
+                clip.saturation.clamp(0.0, 2.0)
+            )
+        } else {
+            String::new()
+        };
+        let motion_seg = build_clip_motion_filter(clip.motion, w, h, fps, clip_dur);
+
         if !has_spatial_or_opacity_kf {
             filter_parts.push(format!(
-                "[{idx}:v]trim=start={:.4}:end={:.4},{setpts_expr},{scale_chain},setsar=1,fps={fps:.4},format=yuv420p[{v_lbl}]",
+                "[{idx}:v]trim=start={:.4}:end={:.4},{setpts_expr},{scale_chain},setsar=1,fps={fps:.4}{motion_seg}{eq_seg},format=yuv420p[{v_lbl}]",
                 clip.in_sec, clip.out_sec
             ));
         } else {
             let fg_lbl = format!("vfg{i}");
             let bg_lbl = format!("vbg{i}");
             let mut fg_chain = format!(
-                "[{idx}:v]trim=start={:.4}:end={:.4},{setpts_expr},{scale_chain},setsar=1,fps={fps:.4}",
+                "[{idx}:v]trim=start={:.4}:end={:.4},{setpts_expr},{scale_chain},setsar=1,fps={fps:.4}{motion_seg}{eq_seg}",
                 clip.in_sec, clip.out_sec
             );
             if let Some(r_expr) = rot_kf {
@@ -733,6 +749,56 @@ fn render_project_ffmpeg(
         let next_lbl = "vlut".to_string();
         filter_parts.push(format!("[{v_cur}]lut3d=file='{escaped_lut}'[{next_lbl}]"));
         v_cur = next_lbl;
+    }
+
+    // 10b. Optional Cinema grade, vignette, grain, and letterbox matte (BEFORE subtitles!)
+    if let Some(cinema) = &project.cinema {
+        let mut c_filters: Vec<String> = Vec::new();
+        match cinema.look {
+            CinemaLook::None => {}
+            CinemaLook::CinematicWarm => c_filters.push(
+                "colorbalance=rs=0.05:gs=0.01:bs=-0.04:rm=0.04:gm=0.01:bm=-0.03:rh=0.05:gh=0.02:bh=-0.04,eq=contrast=1.06:saturation=1.06".to_string(),
+            ),
+            CinemaLook::TealOrange => c_filters.push(
+                "colorbalance=rs=-0.06:gs=0.01:bs=0.07:rm=0.03:gm=0.0:bm=-0.02:rh=0.08:gh=0.02:bh=-0.05,eq=contrast=1.08:saturation=1.08".to_string(),
+            ),
+            CinemaLook::Filmic => c_filters.push(
+                "colorbalance=rs=-0.02:gs=0.0:bs=0.03:rm=0.02:gm=0.01:bm=-0.01:rh=0.04:gh=0.02:bh=-0.03,eq=contrast=1.07:saturation=0.95:gamma=0.98".to_string(),
+            ),
+            CinemaLook::Nostalgic => c_filters.push(
+                "colorbalance=rs=0.06:gs=0.03:bs=-0.05:rm=0.05:gm=0.02:bm=-0.04,eq=contrast=1.03:saturation=0.86".to_string(),
+            ),
+            CinemaLook::CoolNight => c_filters.push(
+                "colorbalance=rs=-0.05:gs=0.0:bs=0.08:rm=-0.03:gm=0.01:bm=0.05,eq=contrast=1.08:saturation=0.96".to_string(),
+            ),
+        }
+        if cinema.vignette_strength > 0.005 {
+            let s = cinema.vignette_strength.clamp(0.0, 1.0);
+            let denom = 5.5 - 2.6 * s;
+            c_filters.push(format!("vignette=angle=PI/{denom:.2}"));
+        }
+        if cinema.film_grain > 0.005 {
+            let g = (cinema.film_grain.clamp(0.0, 1.0) * 14.0).round().max(1.0) as u32;
+            c_filters.push(format!("noise=alls={g}:allf=t"));
+        }
+        if let Some(ratio) = cinema.letterbox_ratio {
+            let canvas_ratio = w as f64 / h as f64;
+            if ratio.is_finite() && ratio > canvas_ratio + 0.02 {
+                let active_h = ((w as f64 / ratio).round() as u32).clamp(2, h);
+                let bar_h = ((h.saturating_sub(active_h)) / 2) & !1;
+                if bar_h >= 2 {
+                    let bottom_y = h.saturating_sub(bar_h);
+                    c_filters.push(format!(
+                        "drawbox=x=0:y=0:w={w}:h={bar_h}:color=black:t=fill,drawbox=x=0:y={bottom_y}:w={w}:h={bar_h}:color=black:t=fill"
+                    ));
+                }
+            }
+        }
+        if !c_filters.is_empty() {
+            let next_lbl = "vcinema".to_string();
+            filter_parts.push(format!("[{v_cur}]{}[{next_lbl}]", c_filters.join(",")));
+            v_cur = next_lbl;
+        }
     }
 
     // 11. Vector overlays (rasterized via `kumocut-text` PNGs)
@@ -1689,8 +1755,9 @@ fn append_audio_mix_and_ducking(
         let delay_ms = (start * 1000.0).round() as u64;
         let lbl = format!("bgm{i}_pre");
 
+        let source_in = bgm.source_in_sec.max(0.0);
         let mut chain = vec![
-            format!("atrim=start=0:duration={span:.4}"),
+            format!("atrim=start={source_in:.4}:duration={span:.4}"),
             "asetpts=PTS-STARTPTS".to_string(),
         ];
         if bgm.fade_in_sec > 0.0 {
@@ -1906,6 +1973,35 @@ fn build_keyframe_expr(
         "if(lt({time_var}\\,{:.4})\\,{:.4}\\,{expr})",
         first.time_sec, first.value
     ))
+}
+
+fn build_clip_motion_filter(motion: ClipMotion, w: u32, h: u32, fps: f64, clip_dur: f64) -> String {
+    let total_frames = (clip_dur * fps).round().max(2.0);
+    let up_w = (((w as f64) * 1.08).round() as u32).max(w + 2) & !1;
+    let up_h = (((h as f64) * 1.08).round() as u32).max(h + 2) & !1;
+    match motion {
+        ClipMotion::None => String::new(),
+        ClipMotion::SlowZoomIn => {
+            let ss_w = w.saturating_mul(2);
+            let ss_h = h.saturating_mul(2);
+            format!(
+                ",scale={ss_w}:{ss_h}:flags=bilinear,zoompan=z='1+0.065*min(on/{total_frames:.1}\\,1)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={w}x{h}:fps={fps:.4},setsar=1,setpts=PTS-STARTPTS"
+            )
+        }
+        ClipMotion::SlowZoomOut => {
+            let ss_w = w.saturating_mul(2);
+            let ss_h = h.saturating_mul(2);
+            format!(
+                ",scale={ss_w}:{ss_h}:flags=bilinear,zoompan=z='1.065-0.065*min(on/{total_frames:.1}\\,1)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={w}x{h}:fps={fps:.4},setsar=1,setpts=PTS-STARTPTS"
+            )
+        }
+        ClipMotion::PanLeft => format!(
+            ",scale={up_w}:{up_h}:flags=bilinear,crop={w}:{h}:x='(iw-{w})*(1-min(t/{clip_dur:.4}\\,1))':y='(ih-{h})/2',setsar=1"
+        ),
+        ClipMotion::PanRight => format!(
+            ",scale={up_w}:{up_h}:flags=bilinear,crop={w}:{h}:x='(iw-{w})*min(t/{clip_dur:.4}\\,1)':y='(ih-{h})/2',setsar=1"
+        ),
+    }
 }
 
 fn map_transition_to_xfade(kind: TransitionKind) -> &'static str {

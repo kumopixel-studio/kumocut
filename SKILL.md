@@ -19,7 +19,7 @@ Editing is **narrative structure, emotional pacing, and audio-visual continuity*
   - Actual plot, micro-expressions, and peak action beats.
   - Existing audio design (cinema score, SFX, dialogue quality) and packaging (baked-in subtitles, vertical nameplates, title cards).
 - Use `kumocut analyze` (storyboard + offline GPU Whisper ASR) **only** for multi-hour footage indexing or text/image-only agents.
-- Use `kumocut --json audit beats <bgm>` (MCP: `audit_beats`) to automatically detect the music **climax timestamp**, spaced **beat/drop peaks**, and **recommended gain dB**.
+- Use `kumocut --json audit beats <bgm> [--window 0.25] [--min-spacing 0.8] [--top 24]` (MCP: `audit_beats`) to automatically detect the music **climax timestamp**, fine-grained **beat/drop peaks**, and **recommended gain dB**.
 
 ### 3. Classify the source: Scenario A vs. Scenario B
 - **Scenario A — Raw unedited footage** (no subtitles, no BGM, pauses/retakes):
@@ -35,14 +35,19 @@ Editing is **narrative structure, emotional pacing, and audio-visual continuity*
   - CLI: `kumocut --json timeline batch <project> --ops-file ops.json` (or `--ops '[...]'`)
   - MCP: `timeline_batch`
 - Make targeted non-destructive tweaks in place without rebuilding the project:
-  - `timeline set-clip` (`timeline_update_clip`): adjust `in_sec`, `out_sec`, `volume`, `mute`, `speed` (`0.25..=4.0`), `audio_lead_sec`, `audio_lag_sec`.
-  - `timeline set-bgm` (`timeline_update_bgm`): adjust `start_sec`, `end_sec`, `volume_db`, `fade_in_sec`, `fade_out_sec`, `loop_audio`.
-  - `timeline set-subtitle` (`timeline_update_subtitle`): adjust `text`, `start_sec`, `end_sec`, `style`, `position`.
-- **Pro short-drama & recap pacing**:
-  - Golden 3s hook + causal micro-arc + abrupt cliffhanger or soaring climax close.
-  - 80%+ hard cuts; reserve transitions (`crossfade`, `burn-black`) strictly for major act/mood shifts.
-  - Use `--audio-lead` (J-Cut) and `--audio-lag` (L-Cut) for smooth audio-visual flow.
-  - Use `--speed 0.5–0.75` for dramatic slow-motion hero moments or `--speed 1.5–4.0` for energetic timelapses.
+  - `timeline set-clip` (`timeline_update_clip`): adjust `in_sec`, `out_sec`, `volume`, `mute`, `speed` (`0.25..=4.0`), `motion` (`none`, `slow-zoom-in`, `slow-zoom-out`, `pan-left`, `pan-right`), per-clip color (`brightness`, `contrast`, `saturation`), `audio_lead_sec`, `audio_lag_sec`.
+  - `timeline set-bgm` (`timeline_update_bgm`): adjust `source_in_sec`, `start_sec`, `end_sec`, `volume_db`, `fade_in_sec`, `fade_out_sec`, `loop_audio`.
+  - `timeline set-subtitle` (`timeline_update_subtitle`): adjust `text`, `start_sec`, `end_sec`, `style` (`default`, `punch`, `title-card`, `cinema`, `quote`, `corner-meta`), `position` (`bottom`, `center`, `top`, `bottom-left`, `bottom-right`, `top-left`, `top-right`), `fade_in_ms`, `fade_out_ms`.
+  - `timeline set-cinema` (`timeline_set_cinema`): apply unified film look (`cinematic-warm`, `teal-orange`, `filmic`, `nostalgic`, `cool-night`), letterbox matte (`--letterbox 2.35`), `--vignette`, and `--grain`.
+- **Cinema & emotional montage grammar (v0.5)**:
+  - **4-Act Emotional Arc**: quiet human opening -> rising wonder & effort -> beat-synced acceleration + **0.5–0.7s silence vacuum (heartbeat)** + drop -> warm resolution & subtitle-free breathing.
+  - **3-Layer Subtitle Craft**: `corner-meta` (`top-right` date/place tag) + `cinema` (bottom letterbox poetic line with wide spacing, `Noto Serif SC`, `\fad` fade, warm champagne-gold `#FFD468` highlights) + `quote`/`title-card` (opening/climax/finale only). Simultaneous subtitles on different positions produce zero overlap warnings.
+  - **Multi-Cue Score & Sound Design**: jump straight into a song's bridge or drop via `source_in_sec`; generate 6 CC0 theatrical SFX (`kumocut asset synth-cinema <dir>` / MCP `asset_synth_cinema`: riser, sub-drop, soft/heavy whoosh, heartbeat, shutter) and align each by `hit_point_sec`.
+  - **Pro short-drama & recap pacing**:
+    - Golden 3s hook + causal micro-arc + contrast slow breathing shots (`3.5–5.5s` with `slow-zoom-in`) against beat-synced bursts (`0.7–1.6s`).
+    - 80%+ hard cuts; reserve transitions (`crossfade`, `burn-black`) strictly for major act/mood shifts.
+    - Use `--audio-lead` (J-Cut) and `--audio-lag` (L-Cut) for smooth audio-visual flow.
+    - Use `--speed 0.5–0.75` for dramatic slow-motion hero moments or `--speed 1.5–4.0` for energetic timelapses.
 
 ### 5. Render with master loudness normalization, audit audio, AND natively watch your cut
 - Render: `kumocut --json render <project> --out <output.mp4> --target-lufs -14.0` (`render_video` with `target_lufs: -14.0`).

@@ -13,25 +13,26 @@ use tempfile::TempDir;
 use kumocut_assets::{
     AssetCatalog, AssetQuery, AssetTier, AssetType, LicenseKind, SplitVariationsOptions,
     analyze_wav, fetch_bigsoundbank_cc0_starter, install_pack_from_source, split_audio_variations,
-    synthesize_starter_sfx,
+    synthesize_cinema_sfx, synthesize_starter_sfx,
 };
 use kumocut_mcp::run_stdio_server;
 use kumocut_render::{
     AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions, FfmpegWhisperBackend,
     IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
-    TranscriptImportBackend, WhisperCliBackend, analyze_audio_energy, analyze_video,
+    TranscriptImportBackend, WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_video,
     apply_transcript_to_project, audit_audio, auto_cut_into_project, detect_scene_cuts,
     detect_silence_gaps, download_whisper_model, ensure_ffmpeg, generate_contact_sheet,
     ingest_media, probe_media, render_project, snap_range_to_cuts, transcribe_media,
     whisper_model_path,
 };
 use kumocut_timeline::{
-    BlendMode, ChromaKeyConfig, DuckingParams, EasingKind, EffectKind, FancyCaptionPreset, FitMode,
-    Keyframe, KeyframeProperty, LutConfig, MacroParams, NameplateAlign, OverlayKind, OverlayParams,
-    ProjectPreset, SidechainSource, SubtitlePosition, SubtitleStyle, TimelineBatchOp,
-    TimelineProject, TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro,
-    load_or_init_preview_state, load_project, mutate_preview_state_locked, push_undo_snapshot,
-    redo, save_project, touch_preview_state, undo, validate_project, with_project_lock,
+    BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig, ClipMotion, DuckingParams,
+    EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty, LutConfig,
+    MacroParams, NameplateAlign, OverlayKind, OverlayParams, ProjectPreset, SidechainSource,
+    SubtitlePosition, SubtitleStyle, TimelineBatchOp, TimelineProject, TransitionKind,
+    VectorOverlayKind, WeChatTheme, apply_macro, load_or_init_preview_state, load_project,
+    mutate_preview_state_locked, push_undo_snapshot, redo, save_project, touch_preview_state, undo,
+    validate_project, with_project_lock,
 };
 
 #[derive(Debug, Parser)]
@@ -89,6 +90,9 @@ enum CliSubtitleStyle {
     Default,
     Punch,
     TitleCard,
+    Cinema,
+    Quote,
+    CornerMeta,
 }
 
 impl From<CliSubtitleStyle> for SubtitleStyle {
@@ -97,6 +101,9 @@ impl From<CliSubtitleStyle> for SubtitleStyle {
             CliSubtitleStyle::Default => Self::Default,
             CliSubtitleStyle::Punch => Self::Punch,
             CliSubtitleStyle::TitleCard => Self::TitleCard,
+            CliSubtitleStyle::Cinema => Self::Cinema,
+            CliSubtitleStyle::Quote => Self::Quote,
+            CliSubtitleStyle::CornerMeta => Self::CornerMeta,
         }
     }
 }
@@ -106,6 +113,10 @@ enum CliSubtitlePosition {
     Bottom,
     Center,
     Top,
+    BottomLeft,
+    BottomRight,
+    TopLeft,
+    TopRight,
 }
 
 impl From<CliSubtitlePosition> for SubtitlePosition {
@@ -114,6 +125,54 @@ impl From<CliSubtitlePosition> for SubtitlePosition {
             CliSubtitlePosition::Bottom => Self::Bottom,
             CliSubtitlePosition::Center => Self::Center,
             CliSubtitlePosition::Top => Self::Top,
+            CliSubtitlePosition::BottomLeft => Self::BottomLeft,
+            CliSubtitlePosition::BottomRight => Self::BottomRight,
+            CliSubtitlePosition::TopLeft => Self::TopLeft,
+            CliSubtitlePosition::TopRight => Self::TopRight,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliClipMotion {
+    None,
+    SlowZoomIn,
+    SlowZoomOut,
+    PanLeft,
+    PanRight,
+}
+
+impl From<CliClipMotion> for ClipMotion {
+    fn from(v: CliClipMotion) -> Self {
+        match v {
+            CliClipMotion::None => Self::None,
+            CliClipMotion::SlowZoomIn => Self::SlowZoomIn,
+            CliClipMotion::SlowZoomOut => Self::SlowZoomOut,
+            CliClipMotion::PanLeft => Self::PanLeft,
+            CliClipMotion::PanRight => Self::PanRight,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliCinemaLook {
+    None,
+    CinematicWarm,
+    TealOrange,
+    Filmic,
+    Nostalgic,
+    CoolNight,
+}
+
+impl From<CliCinemaLook> for CinemaLook {
+    fn from(v: CliCinemaLook) -> Self {
+        match v {
+            CliCinemaLook::None => Self::None,
+            CliCinemaLook::CinematicWarm => Self::CinematicWarm,
+            CliCinemaLook::TealOrange => Self::TealOrange,
+            CliCinemaLook::Filmic => Self::Filmic,
+            CliCinemaLook::Nostalgic => Self::Nostalgic,
+            CliCinemaLook::CoolNight => Self::CoolNight,
         }
     }
 }
@@ -582,6 +641,7 @@ enum TimelineCommands {
         #[arg(long, default_value_t = 1.0)]
         intensity: f32,
     },
+    SetCinema(Box<SetCinemaArgs>),
     Remove {
         project: PathBuf,
         #[arg(long)]
@@ -596,6 +656,21 @@ enum TimelineCommands {
     Validate {
         project: PathBuf,
     },
+}
+
+#[derive(Debug, Args)]
+struct SetCinemaArgs {
+    project: PathBuf,
+    #[arg(long, value_enum, default_value_t = CliCinemaLook::None)]
+    look: CliCinemaLook,
+    #[arg(long)]
+    letterbox: Option<f64>,
+    #[arg(long, default_value_t = 0.0)]
+    vignette: f32,
+    #[arg(long, default_value_t = 0.0)]
+    grain: f32,
+    #[arg(long)]
+    clear: bool,
 }
 
 #[derive(Debug, Args)]
@@ -619,6 +694,14 @@ struct AddClipArgs {
     audio_lag: f64,
     #[arg(long, default_value_t = 1.0)]
     speed: f64,
+    #[arg(long, value_enum, default_value_t = CliClipMotion::None)]
+    motion: CliClipMotion,
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    brightness: f32,
+    #[arg(long, default_value_t = 1.0)]
+    contrast: f32,
+    #[arg(long, default_value_t = 1.0)]
+    saturation: f32,
     #[arg(long)]
     snap_cuts: bool,
     #[arg(long, default_value_t = 0.25)]
@@ -642,6 +725,14 @@ struct SetClipArgs {
     mute: Option<bool>,
     #[arg(long)]
     speed: Option<f64>,
+    #[arg(long, value_enum)]
+    motion: Option<CliClipMotion>,
+    #[arg(long, allow_hyphen_values = true)]
+    brightness: Option<f32>,
+    #[arg(long)]
+    contrast: Option<f32>,
+    #[arg(long)]
+    saturation: Option<f32>,
     #[arg(long)]
     audio_lead: Option<f64>,
     #[arg(long)]
@@ -653,6 +744,8 @@ struct SetBgmArgs {
     project: PathBuf,
     #[arg(long)]
     id: String,
+    #[arg(long)]
+    source_in: Option<f64>,
     #[arg(long)]
     start: Option<f64>,
     #[arg(long)]
@@ -684,6 +777,10 @@ struct SetSubtitleArgs {
     style: Option<CliSubtitleStyle>,
     #[arg(long, value_enum)]
     position: Option<CliSubtitlePosition>,
+    #[arg(long)]
+    fade_in_ms: Option<u32>,
+    #[arg(long)]
+    fade_out_ms: Option<u32>,
 }
 
 #[derive(Debug, Args)]
@@ -708,6 +805,10 @@ struct AddSubtitleArgs {
     style: CliSubtitleStyle,
     #[arg(long, value_enum, default_value_t = CliSubtitlePosition::Bottom)]
     position: CliSubtitlePosition,
+    #[arg(long)]
+    fade_in_ms: Option<u32>,
+    #[arg(long)]
+    fade_out_ms: Option<u32>,
 }
 
 #[derive(Debug, Args)]
@@ -764,6 +865,8 @@ struct AddBgmArgs {
     project: PathBuf,
     #[arg(long)]
     source: String,
+    #[arg(long, default_value_t = 0.0)]
+    source_in: f64,
     #[arg(long, default_value_t = 0.0)]
     start: f64,
     #[arg(long)]
@@ -945,6 +1048,8 @@ struct AddVectorArgs {
 enum AssetCommands {
     /// Synthesize 4 original CC0 starter SFX WAV files (whoosh, slap, sub boom, ui ping).
     SynthStarter { dir: PathBuf },
+    /// Synthesize 6 original CC0 theatrical cinema SFX WAV files (riser, sub-drop, soft/heavy whoosh, heartbeat, shutter).
+    SynthCinema { dir: PathBuf },
     /// Download real curated BigSoundBank CC0-1.0 SFX, normalize to -14 LUFS, extract hit points, and build catalog.json.
     FetchCc0Starter {
         dir: PathBuf,
@@ -1180,6 +1285,8 @@ enum AuditCommands {
         window: f64,
         #[arg(long, default_value_t = 8)]
         top: usize,
+        #[arg(long, default_value_t = 2.0)]
+        min_spacing: f64,
     },
 }
 
@@ -1571,6 +1678,10 @@ fn handle_tl_add_clip(json_mode: bool, args: AddClipArgs) -> Result<()> {
         audio_lead,
         audio_lag,
         speed,
+        motion,
+        brightness,
+        contrast,
+        saturation,
         snap_cuts,
         snap_threshold,
         snap_tolerance,
@@ -1581,6 +1692,7 @@ fn handle_tl_add_clip(json_mode: bool, args: AddClipArgs) -> Result<()> {
     } else {
         (in_sec, out_sec)
     };
+    let m: ClipMotion = motion.into();
     let (id, p) = mutate_and_save(&project, |p| {
         let id = p.add_video_clip(source, eff_in, eff_out, volume, mute, fit_mode.into())?;
         if (speed - 1.0).abs() > 1e-6 || audio_lead > 0.0 || audio_lag > 0.0 {
@@ -1593,6 +1705,19 @@ fn handle_tl_add_clip(json_mode: bool, args: AddClipArgs) -> Result<()> {
                 Some(speed),
                 Some(audio_lead),
                 Some(audio_lag),
+            )?;
+        }
+        if m != ClipMotion::None
+            || brightness.abs() > 1e-6
+            || (contrast - 1.0).abs() > 1e-6
+            || (saturation - 1.0).abs() > 1e-6
+        {
+            p.update_video_clip_style(
+                &id,
+                Some(m),
+                Some(brightness),
+                Some(contrast),
+                Some(saturation),
             )?;
         }
         Ok(id)
@@ -1620,6 +1745,10 @@ fn handle_tl_set_clip(json_mode: bool, args: SetClipArgs) -> Result<()> {
         volume,
         mute,
         speed,
+        motion,
+        brightness,
+        contrast,
+        saturation,
         audio_lead,
         audio_lag,
     } = args;
@@ -1627,6 +1756,15 @@ fn handle_tl_set_clip(json_mode: bool, args: SetClipArgs) -> Result<()> {
         p.update_video_clip(
             &id, in_sec, out_sec, volume, mute, speed, audio_lead, audio_lag,
         )?;
+        if motion.is_some() || brightness.is_some() || contrast.is_some() || saturation.is_some() {
+            p.update_video_clip_style(
+                &id,
+                motion.map(Into::into),
+                brightness,
+                contrast,
+                saturation,
+            )?;
+        }
         Ok(())
     })?;
     let payload = json!({ "updated_id": id, "timeline": p.inspect() });
@@ -1704,6 +1842,7 @@ fn handle_tl_add_bgm(json_mode: bool, args: AddBgmArgs) -> Result<()> {
     let AddBgmArgs {
         project,
         source,
+        source_in,
         start,
         end,
         volume_db,
@@ -1713,9 +1852,13 @@ fn handle_tl_add_bgm(json_mode: bool, args: AddBgmArgs) -> Result<()> {
         asset_id,
     } = args;
     let (id, p) = mutate_and_save(&project, |p| {
-        Ok(p.add_bgm(
+        let id = p.add_bgm(
             source, start, end, volume_db, loop_audio, fade_in, fade_out, asset_id,
-        )?)
+        )?;
+        if source_in > 0.0 {
+            p.set_bgm_source_in(&id, source_in)?;
+        }
+        Ok(id)
     })?;
     let payload = json!({ "added_id": id, "timeline": p.inspect() });
     emit(json_mode, &payload, &format!("Added BGM {id}"))
@@ -1726,6 +1869,7 @@ fn handle_tl_set_bgm(json_mode: bool, args: SetBgmArgs) -> Result<()> {
     let SetBgmArgs {
         project,
         id,
+        source_in,
         start,
         end,
         clear_end,
@@ -1739,6 +1883,9 @@ fn handle_tl_set_bgm(json_mode: bool, args: SetBgmArgs) -> Result<()> {
         p.update_bgm(
             &id, start, end_opt, volume_db, fade_in, fade_out, loop_audio,
         )?;
+        if let Some(si) = source_in {
+            p.set_bgm_source_in(&id, si)?;
+        }
         Ok(())
     })?;
     let payload = json!({ "updated_id": id, "timeline": p.inspect() });
@@ -1781,9 +1928,15 @@ fn handle_tl_add_subtitle(json_mode: bool, args: AddSubtitleArgs) -> Result<()> 
         text,
         style,
         position,
+        fade_in_ms,
+        fade_out_ms,
     } = args;
     let (id, p) = mutate_and_save(&project, |p| {
-        Ok(p.add_subtitle(start, end, text, style.into(), position.into())?)
+        let id = p.add_subtitle(start, end, text, style.into(), position.into())?;
+        if fade_in_ms.is_some() || fade_out_ms.is_some() {
+            p.set_subtitle_fade(&id, fade_in_ms, fade_out_ms)?;
+        }
+        Ok(id)
     })?;
     let payload = json!({ "added_id": id, "timeline": p.inspect() });
     emit(json_mode, &payload, &format!("Added subtitle {id}"))
@@ -1799,6 +1952,8 @@ fn handle_tl_set_subtitle(json_mode: bool, args: SetSubtitleArgs) -> Result<()> 
         end,
         style,
         position,
+        fade_in_ms,
+        fade_out_ms,
     } = args;
     let (_, p) = mutate_and_save(&project, |p| {
         p.update_subtitle(
@@ -1809,6 +1964,9 @@ fn handle_tl_set_subtitle(json_mode: bool, args: SetSubtitleArgs) -> Result<()> 
             style.map(Into::into),
             position.map(Into::into),
         )?;
+        if fade_in_ms.is_some() || fade_out_ms.is_some() {
+            p.set_subtitle_fade(&id, fade_in_ms, fade_out_ms)?;
+        }
         Ok(())
     })?;
     let payload = json!({ "updated_id": id, "timeline": p.inspect() });
@@ -1965,6 +2123,29 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
             let (_, p) = mutate_and_save(&project, |p| Ok(p.set_lut(cfg)?))?;
             let payload = json!({ "timeline": p.inspect() });
             emit(json_mode, &payload, "Updated LUT configuration")
+        }
+        TimelineCommands::SetCinema(args) => {
+            let SetCinemaArgs {
+                project,
+                look,
+                letterbox,
+                vignette,
+                grain,
+                clear,
+            } = *args;
+            let cfg = if clear {
+                None
+            } else {
+                Some(CinemaStyleConfig {
+                    look: look.into(),
+                    letterbox_ratio: letterbox,
+                    vignette_strength: vignette,
+                    film_grain: grain,
+                })
+            };
+            let (_, p) = mutate_and_save(&project, |p| Ok(p.set_cinema(cfg)?))?;
+            let payload = json!({ "timeline": p.inspect() });
+            emit(json_mode, &payload, "Updated cinema style configuration")
         }
         TimelineCommands::Remove { project, id } => {
             let (removed, p) = mutate_and_save(&project, |p| Ok(p.remove_by_id(&id)?))?;
@@ -2164,6 +2345,19 @@ fn handle_asset(json_mode: bool, action: AssetCommands) -> Result<()> {
                 json_mode,
                 &payload,
                 &format!("Synthesized {} starter CC0 SFX files", paths.len()),
+            )
+        }
+        AssetCommands::SynthCinema { dir } => {
+            let files = synthesize_cinema_sfx(&dir)?;
+            let paths: Vec<String> = files
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            let payload = json!({ "created": paths });
+            emit(
+                json_mode,
+                &payload,
+                &format!("Synthesized {} cinema CC0 SFX files", paths.len()),
             )
         }
         AssetCommands::FetchCc0Starter { dir, catalog } => {
@@ -2634,8 +2828,13 @@ fn handle_audit(json_mode: bool, action: AuditCommands) -> Result<()> {
             );
             emit(json_mode, &report, &msg)
         }
-        AuditCommands::Beats { media, window, top } => {
-            let report = analyze_audio_energy(&media, window, top)?;
+        AuditCommands::Beats {
+            media,
+            window,
+            top,
+            min_spacing,
+        } => {
+            let report = analyze_audio_energy_with_spacing(&media, window, top, min_spacing)?;
             let msg = format!(
                 "{} | dur={:.2}s mean_rms={:.2}dB rec_gain={:+.2}dB climax={:.2}s peaks={:?}",
                 report.path,

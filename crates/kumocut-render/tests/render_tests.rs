@@ -2227,3 +2227,231 @@ fn adelay_sfx_speed_loudnorm_ingest_and_beats_analysis() {
     );
     assert!(!energy.peaks_sec.is_empty());
 }
+
+#[test]
+fn cinema_grade_letterbox_motion_bgm_source_in_and_fade_subtitles_render() {
+    use kumocut_timeline::{CinemaLook, CinemaStyleConfig, ClipMotion};
+
+    let dir = TempDir::new().unwrap();
+    let clip_mp4 = dir.path().join("src.mp4");
+    let bgm_wav = dir.path().join("score_two_tones.wav");
+
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=2.5:size=320x180:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=48000:cl=stereo:d=2.5",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        clip_mp4.to_str().unwrap(),
+    ]);
+    // 0..2s quiet 220Hz tone, 2..4.5s loud 880Hz tone
+    write_sine_wav(
+        &bgm_wav,
+        48000,
+        4.5,
+        &[(0.0, 2.0, 220.0, 0.05), (2.0, 4.5, 880.0, 0.75)],
+    );
+
+    let mut proj = TimelineProject::new_with_preset("cinema_render", ProjectPreset::Landscape16x9);
+    proj.canvas.width = 320;
+    proj.canvas.height = 180;
+    proj.canvas.fps = 24.0;
+    proj.set_cinema(Some(CinemaStyleConfig {
+        look: CinemaLook::Filmic,
+        letterbox_ratio: Some(2.35),
+        vignette_strength: 0.25,
+        film_grain: 0.12,
+    }))
+    .unwrap();
+
+    let v1 = proj
+        .add_video_clip(
+            clip_mp4.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            1.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    proj.update_video_clip_style(
+        &v1,
+        Some(ClipMotion::SlowZoomIn),
+        Some(0.02),
+        Some(1.08),
+        Some(0.92),
+    )
+    .unwrap();
+
+    // Jump straight into the loud second half (source_in_sec = 2.0)!
+    let b1 = proj
+        .add_bgm(
+            bgm_wav.to_string_lossy().to_string(),
+            0.0,
+            None,
+            -3.0,
+            false,
+            0.1,
+            0.2,
+            None,
+        )
+        .unwrap();
+    proj.set_bgm_source_in(&b1, 2.0).unwrap();
+
+    proj.add_subtitle(
+        0.2,
+        1.8,
+        "2026 **终章**",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    proj.add_subtitle(
+        0.2,
+        1.8,
+        "2026.12 · 地球",
+        SubtitleStyle::CornerMeta,
+        SubtitlePosition::TopRight,
+    )
+    .unwrap();
+
+    let out_mp4 = dir.path().join("cinema_out.mp4");
+    let res = render_project(
+        &proj,
+        &RenderOptions {
+            output_path: out_mp4.clone(),
+            backend: RenderBackend::Ffmpeg,
+            font_name: Some("Noto Serif SC".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((res.duration_sec - 2.0).abs() < 0.05);
+    let probed = probe_media(&out_mp4).unwrap();
+    assert_eq!(probed.width, Some(320));
+    assert_eq!(probed.height, Some(180));
+
+    // Confirm BGM really started at source_in_sec=2.0 (loud > -18 dB instead of quiet ~ -32 dB)!
+    let audit = audit_audio(&out_mp4, -40.0, 0.5).unwrap();
+    let mean_db = audit.mean_volume_db.unwrap();
+    assert!(
+        mean_db > -18.0,
+        "expected loud audio from source_in_sec=2.0, got mean_db={mean_db}"
+    );
+}
+
+#[test]
+fn probe_skips_attached_cover_art_and_pan_right_concat_keeps_sar_1_1() {
+    use kumocut_render::{IngestOptions, ingest_media};
+    use kumocut_timeline::ClipMotion;
+
+    let dir = TempDir::new().unwrap();
+    // 1. Create MP3 with embedded cover art (attached_pic) and verify ingest treats it as audio!
+    let cover_png = dir.path().join("cover.png");
+    let tone_wav = dir.path().join("tone.wav");
+    let mp3_with_art = dir.path().join("song_with_art.mp3");
+    write_sine_wav(&tone_wav, 44100, 1.0, &[(0.0, 1.0, 440.0, 0.3)]);
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=navy:size=64x64:d=1",
+        "-frames:v",
+        "1",
+        "-y",
+        cover_png.to_str().unwrap(),
+    ]);
+    run_ffmpeg_ok(&[
+        "-i",
+        tone_wav.to_str().unwrap(),
+        "-i",
+        cover_png.to_str().unwrap(),
+        "-map",
+        "0:a",
+        "-map",
+        "1:v",
+        "-c:a",
+        "libmp3lame",
+        "-c:v",
+        "mjpeg",
+        "-disposition:v:0",
+        "attached_pic",
+        "-y",
+        mp3_with_art.to_str().unwrap(),
+    ]);
+    let info = probe_media(&mp3_with_art).unwrap();
+    assert!(info.video_codec.is_none(), "attached_pic must be skipped");
+    assert!(info.has_audio);
+    let ing = ingest_media(
+        &mp3_with_art,
+        &dir.path().join("ingested_art"),
+        &IngestOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(ing.kind, "audio");
+
+    // 2. Verify PanRight clip concatenated with static clip keeps exact SAR 1:1
+    let src_mp4 = dir.path().join("pan_src.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=2.0:size=320x180:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=48000:cl=stereo:d=2.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        src_mp4.to_str().unwrap(),
+    ]);
+    let mut proj = TimelineProject::new_with_preset("sar_check", ProjectPreset::Landscape16x9);
+    proj.canvas.width = 320;
+    proj.canvas.height = 180;
+    proj.canvas.fps = 24.0;
+    let v1 = proj
+        .add_video_clip(
+            src_mp4.to_string_lossy().to_string(),
+            0.0,
+            1.0,
+            1.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    proj.update_video_clip_style(&v1, Some(ClipMotion::PanRight), None, None, None)
+        .unwrap();
+    proj.add_video_clip(
+        src_mp4.to_string_lossy().to_string(),
+        0.5,
+        1.5,
+        1.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let out_mp4 = dir.path().join("sar_out.mp4");
+    let res = render_project(&proj, &RenderOptions::new(&out_mp4)).unwrap();
+    assert!((res.duration_sec - 2.0).abs() < 0.05);
+}

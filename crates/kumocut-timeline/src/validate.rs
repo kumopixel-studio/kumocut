@@ -91,13 +91,44 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
                     clip.audio_lead_sec, clip.audio_lag_sec
                 ),
             });
-        } else if clip.audio_lead_sec > clip.in_sec + 1e-6 {
+        } else if clip.audio_lead_sec > clip.in_sec / clip.effective_speed() + 1e-6 {
             issues.push(ValidationIssue {
                 severity: IssueSeverity::Warning,
                 item_id: Some(clip.id.clone()),
                 message: format!(
-                    "audio_lead_sec ({:.3}s) exceeds clip in_sec ({:.3}s); will clamp to in_sec during render",
-                    clip.audio_lead_sec, clip.in_sec
+                    "audio_lead_sec ({:.3}s) exceeds speed-adjusted clip in_sec ({:.3}s); will clamp during render",
+                    clip.audio_lead_sec,
+                    clip.in_sec / clip.effective_speed()
+                ),
+            });
+        }
+        if !clip.brightness.is_finite() || !(-0.5..=0.5).contains(&clip.brightness) {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(clip.id.clone()),
+                message: format!(
+                    "invalid clip brightness ({}); must be within -0.5..=0.5",
+                    clip.brightness
+                ),
+            });
+        }
+        if !clip.contrast.is_finite() || !(0.5..=2.0).contains(&clip.contrast) {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(clip.id.clone()),
+                message: format!(
+                    "invalid clip contrast ({}); must be within 0.5..=2.0",
+                    clip.contrast
+                ),
+            });
+        }
+        if !clip.saturation.is_finite() || !(0.0..=2.0).contains(&clip.saturation) {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(clip.id.clone()),
+                message: format!(
+                    "invalid clip saturation ({}); must be within 0.0..=2.0",
+                    clip.saturation
                 ),
             });
         }
@@ -205,6 +236,16 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
     }
 
     for bgm in &project.bgm_track {
+        if !bgm.source_in_sec.is_finite() || bgm.source_in_sec < 0.0 {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(bgm.id.clone()),
+                message: format!(
+                    "invalid BGM source_in_sec ({}); must be finite and >= 0",
+                    bgm.source_in_sec
+                ),
+            });
+        }
         if !Path::new(&bgm.source).exists() {
             issues.push(ValidationIssue {
                 severity: IssueSeverity::Warning,
@@ -294,16 +335,21 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
             });
         }
     }
-    for pair in subs.windows(2) {
-        if pair[0].end_sec > pair[1].start_sec + 1e-3 {
-            issues.push(ValidationIssue {
-                severity: IssueSeverity::Warning,
-                item_id: Some(pair[1].id.clone()),
-                message: format!(
-                    "subtitle overlaps with '{}' ({:.2}s > {:.2}s)",
-                    pair[0].id, pair[0].end_sec, pair[1].start_sec
-                ),
-            });
+    for i in 0..subs.len() {
+        for j in (i + 1)..subs.len() {
+            if subs[j].start_sec >= subs[i].end_sec - 1e-3 {
+                break;
+            }
+            if subs[i].position == subs[j].position {
+                issues.push(ValidationIssue {
+                    severity: IssueSeverity::Warning,
+                    item_id: Some(subs[j].id.clone()),
+                    message: format!(
+                        "subtitle overlaps with '{}' at {:?} ({:.2}s > {:.2}s)",
+                        subs[i].id, subs[i].position, subs[i].end_sec, subs[j].start_sec
+                    ),
+                });
+            }
         }
     }
 
@@ -387,6 +433,41 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
             item_id: None,
             message: format!("LUT file not found on disk: {}", lut.path),
         });
+    }
+
+    if let Some(cinema) = &project.cinema {
+        if let Some(ratio) = cinema.letterbox_ratio
+            && (!ratio.is_finite() || !(1.0..=4.0).contains(&ratio))
+        {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: None,
+                message: format!(
+                    "invalid cinema letterbox_ratio ({ratio}); must be within 1.0..=4.0"
+                ),
+            });
+        }
+        if !cinema.vignette_strength.is_finite() || !(0.0..=1.0).contains(&cinema.vignette_strength)
+        {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: None,
+                message: format!(
+                    "invalid cinema vignette_strength ({}); must be within 0.0..=1.0",
+                    cinema.vignette_strength
+                ),
+            });
+        }
+        if !cinema.film_grain.is_finite() || !(0.0..=1.0).contains(&cinema.film_grain) {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: None,
+                message: format!(
+                    "invalid cinema film_grain ({}); must be within 0.0..=1.0",
+                    cinema.film_grain
+                ),
+            });
+        }
     }
 
     issues

@@ -732,3 +732,19 @@ fn fetch_cc0_starter_from_mock_server_normalizes_and_writes_catalog() {
             .all(|e| e.license == LicenseKind::Cc0 && e.redistribute_allowed)
     );
 }
+
+#[test]
+fn synthesize_and_analyze_cinema_sfx_pack() {
+    use kumocut_assets::synthesize_cinema_sfx;
+
+    let dir = TempDir::new().unwrap();
+    let files = synthesize_cinema_sfx(dir.path()).unwrap();
+    assert_eq!(files.len(), 6);
+    for f in &files {
+        assert!(f.exists());
+        let a = analyze_wav(f).unwrap();
+        assert!(a.duration_sec > 0.1);
+        assert!(a.peak_dbfs > -20.0);
+        assert!(a.hit_point_sec >= 0.0 && a.hit_point_sec <= a.duration_sec);
+    }
+}

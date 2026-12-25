@@ -70,7 +70,12 @@ pub fn probe_media(path: &Path) -> Result<MediaProbeInfo, RenderError> {
     if let Some(streams) = root.get("streams").and_then(Value::as_array) {
         for s in streams {
             let codec_type = s.get("codec_type").and_then(Value::as_str).unwrap_or("");
-            if codec_type == "video" && video_codec.is_none() {
+            let is_attached_pic = s
+                .get("disposition")
+                .and_then(|d| d.get("attached_pic"))
+                .and_then(Value::as_u64)
+                == Some(1);
+            if codec_type == "video" && !is_attached_pic && video_codec.is_none() {
                 width = s.get("width").and_then(Value::as_u64).map(|v| v as u32);
                 height = s.get("height").and_then(Value::as_u64).map(|v| v as u32);
                 video_codec = s

@@ -18,4 +18,4 @@ pub use splitter::{
     SplitVariationItem, SplitVariationsOptions, SplitVariationsResult, measure_lufs_f32,
     measure_wav_lufs, split_audio_variations,
 };
-pub use synth::synthesize_starter_sfx;
+pub use synth::{synthesize_cinema_sfx, synthesize_starter_sfx};

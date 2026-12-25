@@ -15,7 +15,8 @@ pub use asr::{
     download_whisper_model, download_whisper_model_from_url, transcribe_media, whisper_model_path,
 };
 pub use audit::{
-    AudioAuditReport, AudioEnergyReport, EnergyPoint, SilentSpan, analyze_audio_energy, audit_audio,
+    AudioAuditReport, AudioEnergyReport, EnergyPoint, SilentSpan, analyze_audio_energy,
+    analyze_audio_energy_with_spacing, audit_audio,
 };
 pub use autocut::{
     AutoCutMode, SceneCutReport, SilenceCutReport, TimeRange, auto_cut_into_project,

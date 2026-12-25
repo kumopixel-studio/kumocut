@@ -326,6 +326,7 @@ fn test_render_project_frame_rgba_with_transitions_overlays_fx_and_vectors() {
         subtitle_track: Vec::new(),
         effects: Vec::new(),
         lut: None,
+        cinema: None,
         overlay_track: Vec::new(),
         transitions: Vec::new(),
         ducking: Vec::new(),

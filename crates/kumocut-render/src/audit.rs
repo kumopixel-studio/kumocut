@@ -128,6 +128,17 @@ pub fn analyze_audio_energy(
     window_sec: f64,
     top_peaks: usize,
 ) -> Result<AudioEnergyReport, RenderError> {
+    analyze_audio_energy_with_spacing(path, window_sec, top_peaks, 2.0)
+}
+
+/// Same as `analyze_audio_energy`, with configurable minimum spacing between detected peaks
+/// so beat-synced fast montages (e.g. `0.5s–1.2s` cuts) can extract fine-grained hits.
+pub fn analyze_audio_energy_with_spacing(
+    path: &Path,
+    window_sec: f64,
+    top_peaks: usize,
+    min_spacing_sec: f64,
+) -> Result<AudioEnergyReport, RenderError> {
     ensure_ffmpeg()?;
     if !path.exists() {
         return Err(RenderError::Probe(format!(
@@ -225,14 +236,15 @@ pub fn analyze_audio_energy(
     scored.sort_by(|a, b| b.1.total_cmp(&a.1));
 
     let mut peaks_sec: Vec<f64> = Vec::new();
-    let max_peaks = top_peaks.clamp(1, 32);
+    let max_peaks = top_peaks.clamp(1, 48);
+    let spacing = min_spacing_sec.clamp(0.25, 10.0);
     for (t, _) in scored {
         if peaks_sec.len() >= max_peaks {
             break;
         }
         if peaks_sec
             .iter()
-            .all(|&existing| (existing - t).abs() >= 2.0)
+            .all(|&existing| (existing - t).abs() >= spacing)
         {
             peaks_sec.push(round3(t));
         }

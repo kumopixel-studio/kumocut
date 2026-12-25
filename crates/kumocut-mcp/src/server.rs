@@ -11,23 +11,25 @@ use tempfile::TempDir;
 use kumocut_assets::{
     AssetCatalog, AssetQuery, AssetTier, AssetType, SplitVariationsOptions, analyze_wav,
     fetch_bigsoundbank_cc0_starter, install_pack_from_source, split_audio_variations,
+    synthesize_cinema_sfx,
 };
 use kumocut_render::{
     AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions, FfmpegWhisperBackend,
     IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
-    TranscriptImportBackend, WhisperCliBackend, analyze_audio_energy, analyze_video,
+    TranscriptImportBackend, WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_video,
     apply_transcript_to_project, audit_audio, auto_cut_into_project, detect_scene_cuts,
     detect_silence_gaps, download_whisper_model, ensure_ffmpeg, generate_contact_sheet,
     ingest_media, probe_media, render_project, snap_range_to_cuts, transcribe_media,
     whisper_model_path,
 };
 use kumocut_timeline::{
-    BlendMode, ChromaKeyConfig, DuckingParams, EasingKind, EffectKind, FancyCaptionPreset, FitMode,
-    Keyframe, KeyframeProperty, LutConfig, MacroParams, NameplateAlign, OverlayKind, OverlayParams,
-    ProjectPreset, SidechainSource, SubtitlePosition, SubtitleStyle, TimelineBatchOp,
-    TimelineError, TimelineProject, TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro,
-    load_or_init_preview_state, load_project, mutate_preview_state_locked, push_undo_snapshot,
-    redo, save_project, touch_preview_state, undo, with_project_lock,
+    BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig, ClipMotion, DuckingParams,
+    EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty, LutConfig,
+    MacroParams, NameplateAlign, OverlayKind, OverlayParams, ProjectPreset, SidechainSource,
+    SubtitlePosition, SubtitleStyle, TimelineBatchOp, TimelineError, TimelineProject,
+    TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro, load_or_init_preview_state,
+    load_project, mutate_preview_state_locked, push_undo_snapshot, redo, save_project,
+    touch_preview_state, undo, with_project_lock,
 };
 
 pub fn run_stdio_server() -> Result<()> {
@@ -274,6 +276,9 @@ fn parse_subtitle_style(raw: Option<&str>) -> Result<SubtitleStyle> {
         "default" => Ok(SubtitleStyle::Default),
         "punch" => Ok(SubtitleStyle::Punch),
         "title_card" | "title-card" => Ok(SubtitleStyle::TitleCard),
+        "cinema" => Ok(SubtitleStyle::Cinema),
+        "quote" => Ok(SubtitleStyle::Quote),
+        "corner_meta" | "corner-meta" => Ok(SubtitleStyle::CornerMeta),
         other => Err(anyhow!("unknown subtitle style: {other}")),
     }
 }
@@ -283,7 +288,34 @@ fn parse_subtitle_position(raw: Option<&str>) -> Result<SubtitlePosition> {
         "bottom" => Ok(SubtitlePosition::Bottom),
         "center" => Ok(SubtitlePosition::Center),
         "top" => Ok(SubtitlePosition::Top),
+        "bottom_left" | "bottom-left" => Ok(SubtitlePosition::BottomLeft),
+        "bottom_right" | "bottom-right" => Ok(SubtitlePosition::BottomRight),
+        "top_left" | "top-left" => Ok(SubtitlePosition::TopLeft),
+        "top_right" | "top-right" => Ok(SubtitlePosition::TopRight),
         other => Err(anyhow!("unknown subtitle position: {other}")),
+    }
+}
+
+fn parse_clip_motion(raw: &str) -> Result<ClipMotion> {
+    match raw {
+        "none" => Ok(ClipMotion::None),
+        "slow_zoom_in" | "slow-zoom-in" => Ok(ClipMotion::SlowZoomIn),
+        "slow_zoom_out" | "slow-zoom-out" => Ok(ClipMotion::SlowZoomOut),
+        "pan_left" | "pan-left" => Ok(ClipMotion::PanLeft),
+        "pan_right" | "pan-right" => Ok(ClipMotion::PanRight),
+        other => Err(anyhow!("unknown clip motion: {other}")),
+    }
+}
+
+fn parse_cinema_look(raw: Option<&str>) -> Result<CinemaLook> {
+    match raw.unwrap_or("none") {
+        "none" => Ok(CinemaLook::None),
+        "cinematic_warm" | "cinematic-warm" => Ok(CinemaLook::CinematicWarm),
+        "teal_orange" | "teal-orange" => Ok(CinemaLook::TealOrange),
+        "filmic" => Ok(CinemaLook::Filmic),
+        "nostalgic" => Ok(CinemaLook::Nostalgic),
+        "cool_night" | "cool-night" => Ok(CinemaLook::CoolNight),
+        other => Err(anyhow!("unknown cinema look: {other}")),
     }
 }
 
@@ -576,6 +608,10 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let volume = opt_f64(args, "volume").map(|v| v as f32);
             let mute = args.get("mute").and_then(Value::as_bool);
             let speed = opt_f64(args, "speed");
+            let motion = opt_str(args, "motion").map(parse_clip_motion).transpose()?;
+            let brightness = opt_f64(args, "brightness").map(|v| v as f32);
+            let contrast = opt_f64(args, "contrast").map(|v| v as f32);
+            let saturation = opt_f64(args, "saturation").map(|v| v as f32);
             let audio_lead_sec = opt_f64(args, "audio_lead_sec");
             let audio_lag_sec = opt_f64(args, "audio_lag_sec");
             let (_, inspection) = mutate_project(project_path, |p| {
@@ -589,6 +625,13 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                     audio_lead_sec,
                     audio_lag_sec,
                 )?;
+                if motion.is_some()
+                    || brightness.is_some()
+                    || contrast.is_some()
+                    || saturation.is_some()
+                {
+                    p.update_video_clip_style(id, motion, brightness, contrast, saturation)?;
+                }
                 Ok(())
             })?;
             Ok(json!({ "updated_id": id, "timeline": inspection }))
@@ -596,6 +639,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
         "timeline_update_bgm" => {
             let project_path = Path::new(req_str(args, "project")?);
             let id = req_str(args, "id")?;
+            let source_in_sec = opt_f64(args, "source_in_sec");
             let start_sec = opt_f64(args, "start_sec");
             let clear_end = opt_bool(args, "clear_end", false);
             let end_sec = if clear_end {
@@ -617,6 +661,9 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                     fade_out_sec,
                     loop_audio,
                 )?;
+                if let Some(si) = source_in_sec {
+                    p.set_bgm_source_in(id, si)?;
+                }
                 Ok(())
             })?;
             Ok(json!({ "updated_id": id, "timeline": inspection }))
@@ -635,8 +682,19 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 Some(s) => Some(parse_subtitle_position(Some(s))?),
                 None => None,
             };
+            let fade_in_ms = args
+                .get("fade_in_ms")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let fade_out_ms = args
+                .get("fade_out_ms")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
             let (_, inspection) = mutate_project(project_path, |p| {
                 p.update_subtitle(id, text, start_sec, end_sec, style, position)?;
+                if fade_in_ms.is_some() || fade_out_ms.is_some() {
+                    p.set_subtitle_fade(id, fade_in_ms, fade_out_ms)?;
+                }
                 Ok(())
             })?;
             Ok(json!({ "updated_id": id, "timeline": inspection }))
@@ -1343,12 +1401,44 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             };
             Ok(serde_json::to_value(ingest_media(input, out_dir, &opts)?)?)
         }
+        "timeline_set_cinema" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let clear = opt_bool(args, "clear", false);
+            let cfg = if clear {
+                None
+            } else {
+                Some(CinemaStyleConfig {
+                    look: parse_cinema_look(opt_str(args, "look"))?,
+                    letterbox_ratio: opt_f64(args, "letterbox_ratio"),
+                    vignette_strength: opt_f64(args, "vignette_strength").unwrap_or(0.0) as f32,
+                    film_grain: opt_f64(args, "film_grain").unwrap_or(0.0) as f32,
+                })
+            };
+            let (_, inspection) = mutate_project(project_path, |p| {
+                p.set_cinema(cfg)?;
+                Ok(())
+            })?;
+            Ok(json!({ "timeline": inspection }))
+        }
+        "asset_synth_cinema" => {
+            let out_dir = Path::new(req_str(args, "dir")?);
+            let files = synthesize_cinema_sfx(out_dir)?;
+            let paths: Vec<String> = files
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            Ok(json!({ "created": paths }))
+        }
         "audit_beats" => {
             let media = Path::new(req_str(args, "media")?);
             let window_sec = opt_f64(args, "window_sec").unwrap_or(0.5);
             let top_peaks = opt_u32(args, "top_peaks", 8) as usize;
-            Ok(serde_json::to_value(analyze_audio_energy(
-                media, window_sec, top_peaks,
+            let min_spacing_sec = opt_f64(args, "min_spacing_sec").unwrap_or(2.0);
+            Ok(serde_json::to_value(analyze_audio_energy_with_spacing(
+                media,
+                window_sec,
+                top_peaks,
+                min_spacing_sec,
             )?)?)
         }
         "video_analyze" => {
@@ -1434,7 +1524,7 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "timeline_update_clip",
-            "description": "Update an existing video clip in place (trim, volume, mute, speed 0.25-4.0, J/L-Cut audio overlap).",
+            "description": "Update an existing video clip in place (trim, volume, mute, speed 0.25-4.0, motion, brightness/contrast/saturation, J/L-Cut audio overlap).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1445,6 +1535,10 @@ fn tool_definitions() -> Value {
                     "volume": { "type": "number" },
                     "mute": { "type": "boolean" },
                     "speed": { "type": "number" },
+                    "motion": { "type": "string", "enum": ["none", "slow_zoom_in", "slow_zoom_out", "pan_left", "pan_right"] },
+                    "brightness": { "type": "number" },
+                    "contrast": { "type": "number" },
+                    "saturation": { "type": "number" },
                     "audio_lead_sec": { "type": "number" },
                     "audio_lag_sec": { "type": "number" }
                 },
@@ -1453,12 +1547,13 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "timeline_update_bgm",
-            "description": "Update an existing BGM clip in place (timing, gain dB, fades, loop).",
+            "description": "Update an existing BGM clip in place (source_in trim, timing, gain dB, fades, loop).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" },
                     "id": { "type": "string" },
+                    "source_in_sec": { "type": "number" },
                     "start_sec": { "type": "number" },
                     "end_sec": { "type": "number" },
                     "clear_end": { "type": "boolean" },
@@ -1472,7 +1567,7 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "timeline_update_subtitle",
-            "description": "Update an existing subtitle's text, timing, style, or position in place.",
+            "description": "Update an existing subtitle's text, timing, style, position, or fade envelope in place.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1481,8 +1576,10 @@ fn tool_definitions() -> Value {
                     "text": { "type": "string" },
                     "start_sec": { "type": "number" },
                     "end_sec": { "type": "number" },
-                    "style": { "type": "string", "enum": ["default", "punch", "title-card"] },
-                    "position": { "type": "string", "enum": ["bottom", "center", "top"] }
+                    "style": { "type": "string", "enum": ["default", "punch", "title_card", "cinema", "quote", "corner_meta"] },
+                    "position": { "type": "string", "enum": ["bottom", "center", "top", "bottom_left", "bottom_right", "top_left", "top_right"] },
+                    "fade_in_ms": { "type": "integer" },
+                    "fade_out_ms": { "type": "integer" }
                 },
                 "required": ["project", "id"]
             }
@@ -2061,6 +2158,31 @@ fn tool_definitions() -> Value {
             }
         }),
         json!({
+            "name": "timeline_set_cinema",
+            "description": "Configure project-level film look (cinematic_warm, teal_orange, filmic, nostalgic, cool_night), letterbox aspect ratio (e.g. 2.35), vignette_strength, and film_grain.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "look": { "type": "string", "enum": ["none", "cinematic_warm", "teal_orange", "filmic", "nostalgic", "cool_night"] },
+                    "letterbox_ratio": { "type": "number" },
+                    "vignette_strength": { "type": "number" },
+                    "film_grain": { "type": "number" },
+                    "clear": { "type": "boolean" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "asset_synth_cinema",
+            "description": "Synthesize 6 original CC0 theatrical cinema SFX WAV files (riser, sub-drop, soft/heavy whoosh, heartbeat, shutter).",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "dir": { "type": "string" } },
+                "required": ["dir"]
+            }
+        }),
+        json!({
             "name": "audit_beats",
             "description": "Analyze audio/BGM energy curve, climax timestamp, spaced beat/drop peaks, and recommended gain dB.",
             "inputSchema": {
@@ -2068,7 +2190,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "media": { "type": "string" },
                     "window_sec": { "type": "number" },
-                    "top_peaks": { "type": "integer" }
+                    "top_peaks": { "type": "integer" },
+                    "min_spacing_sec": { "type": "number" }
                 },
                 "required": ["media"]
             }

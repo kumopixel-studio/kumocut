@@ -81,7 +81,7 @@ fn ass_generation_and_highlights() {
     assert_eq!(format_ass_time(65.239), "0:01:05.24");
     assert_eq!(
         convert_highlights("Wait **really**?", "Punch"),
-        "Wait {\\c&H00FFFF&\\fscx115\\fscy115}really{\\rPunch}?"
+        "Wait {\\c&H68D4FF&\\fscx108\\fscy108}really{\\c&HFFFFFF&\\fscx100\\fscy100}?"
     );
 
     let mut p = TimelineProject::new_with_preset("subtest", ProjectPreset::ShortDrama9x16);
@@ -96,7 +96,7 @@ fn ass_generation_and_highlights() {
     let ass = generate_ass(&p, Some("Arial"));
     assert!(ass.contains("PlayResX: 1080"));
     assert!(ass.contains("PlayResY: 1920"));
-    assert!(ass.contains("Dialogue: 0,0:00:00.50,0:00:02.50,Punch,,0,0,0,,{\\an5}You {\\c&H00FFFF&\\fscx115\\fscy115}knew{\\rPunch} it!\\NNow run."));
+    assert!(ass.contains("Dialogue: 0,0:00:00.50,0:00:02.50,Punch,,0,0,0,,{\\an5}You {\\c&H68D4FF&\\fscx108\\fscy108}knew{\\c&HFFFFFF&\\fscx100\\fscy100} it!\\NNow run."));
 }
 
 #[test]
@@ -862,6 +862,10 @@ fn speed_update_clip_bgm_and_atomic_batch_ops() {
             mute: false,
             fit_mode: FitMode::Cover,
             speed: 0.5,
+            motion: kumocut_timeline::ClipMotion::SlowZoomIn,
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
             audio_lead_sec: 0.0,
             audio_lag_sec: 0.0,
         },
@@ -873,11 +877,16 @@ fn speed_update_clip_bgm_and_atomic_batch_ops() {
             mute: false,
             fit_mode: FitMode::Cover,
             speed: 2.0,
+            motion: kumocut_timeline::ClipMotion::None,
+            brightness: 0.0,
+            contrast: 1.0,
+            saturation: 1.0,
             audio_lead_sec: 0.2,
             audio_lag_sec: 0.0,
         },
         TimelineBatchOp::AddBgm {
             source: "bgm.wav".into(),
+            source_in_sec: 0.0,
             start_sec: 0.0,
             end_sec: None,
             volume_db: -12.0,
@@ -892,6 +901,8 @@ fn speed_update_clip_bgm_and_atomic_batch_ops() {
             text: "初稿".into(),
             style: SubtitleStyle::Default,
             position: SubtitlePosition::Bottom,
+            fade_in_ms: None,
+            fade_out_ms: None,
         },
     ];
     let created = p.apply_batch(&ops).unwrap();
@@ -946,5 +957,86 @@ fn speed_update_clip_bgm_and_atomic_batch_ops() {
         validate_project(&p)
             .iter()
             .any(|i| i.severity == IssueSeverity::Error && i.message.contains("speed"))
+    );
+}
+
+#[test]
+fn cinema_subtitles_fade_highlights_source_in_and_look_validation() {
+    use kumocut_timeline::{CinemaLook, CinemaStyleConfig, ClipMotion};
+
+    let mut p = TimelineProject::new_with_preset("cinema_v05", ProjectPreset::Landscape16x9);
+    let v1 = p
+        .add_video_clip("a.mp4", 0.0, 4.0, 1.0, false, FitMode::Cover)
+        .unwrap();
+    p.update_video_clip_style(
+        &v1,
+        Some(ClipMotion::SlowZoomIn),
+        Some(0.05),
+        Some(1.1),
+        Some(0.95),
+    )
+    .unwrap();
+    p.set_cinema(Some(CinemaStyleConfig {
+        look: CinemaLook::Filmic,
+        letterbox_ratio: Some(2.35),
+        vignette_strength: 0.25,
+        film_grain: 0.12,
+    }))
+    .unwrap();
+    let b1 = p
+        .add_bgm("score.wav", 0.0, None, -6.0, false, 0.3, 1.0, None)
+        .unwrap();
+    p.set_bgm_source_in(&b1, 12.5).unwrap();
+    assert!((p.bgm_track[0].source_in_sec - 12.5).abs() < 1e-6);
+
+    p.add_subtitle(
+        0.5,
+        3.0,
+        "我们总以为 **很远** 的东西",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    let meta_id = p
+        .add_subtitle(
+            0.5,
+            3.0,
+            "2026.04.01 · 佛罗里达",
+            SubtitleStyle::CornerMeta,
+            SubtitlePosition::TopRight,
+        )
+        .unwrap();
+    p.set_subtitle_fade(&meta_id, Some(200), Some(300)).unwrap();
+
+    let ass = generate_ass(&p, Some("Noto Serif SC"));
+    assert!(ass.contains("Style: Cinema,Noto Serif SC,"));
+    assert!(ass.contains("Style: CornerMeta,Noto Serif SC,"));
+    assert!(ass.contains("{\\an2\\fad(320,280)}"));
+    assert!(ass.contains("{\\an9\\fad(200,300)}"));
+    assert!(
+        ass.contains("{\\c&H68D4FF&\\fscx108\\fscy108}很远{\\c&HF4F2EC&\\fscx100\\fscy100}"),
+        "highlight reset must preserve \\an and \\fad without \\r reset: {ass}"
+    );
+    assert!(!ass.contains("{\\rCinema}"));
+
+    // Simultaneous subtitles at different positions (Bottom + TopRight) must not warn!
+    let overlap_warnings: Vec<_> = validate_project(&p)
+        .into_iter()
+        .filter(|i| i.message.contains("overlap"))
+        .collect();
+    assert!(
+        overlap_warnings.is_empty(),
+        "expected no overlap warning across different positions: {overlap_warnings:?}"
+    );
+
+    assert!(p.set_bgm_source_in(&b1, -1.0).is_err());
+    assert!(
+        p.set_cinema(Some(CinemaStyleConfig {
+            look: CinemaLook::Filmic,
+            letterbox_ratio: Some(6.0),
+            vignette_strength: 0.2,
+            film_grain: 0.1,
+        }))
+        .is_err()
     );
 }
