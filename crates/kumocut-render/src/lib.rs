@@ -16,9 +16,10 @@ pub use asr::{
     download_whisper_model, download_whisper_model_from_url, transcribe_media, whisper_model_path,
 };
 pub use audit::{
-    AudioAuditReport, AudioEnergyReport, ClipColorStats, CutContinuityReport, CutJumpInfo,
-    EnergyPoint, SilentSpan, analyze_audio_energy, analyze_audio_energy_with_spacing, audit_audio,
-    audit_cut_continuity, probe_clip_color_stats,
+    AudioAuditReport, AudioEnergyReport, AudioSection, BeatSnapAdjustment, BeatSnapReport,
+    ClipColorStats, CutContinuityReport, CutJumpInfo, EnergyPoint, SilentSpan,
+    analyze_audio_energy, analyze_audio_energy_with_spacing, audit_audio, audit_cut_continuity,
+    probe_clip_color_stats, snap_timeline_to_beats,
 };
 pub use autocut::{
     AutoCutMode, SceneCutReport, SilenceCutReport, TimeRange, auto_cut_into_project,

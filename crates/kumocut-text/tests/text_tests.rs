@@ -459,3 +459,73 @@ fn error_and_out_of_window_handling() {
         Err(TextRenderError::FontLoad { .. })
     ));
 }
+
+#[test]
+fn v11_creator_cards_chapter_bar_compare_label_and_quote_card() {
+    let mut renderer = TextRenderer::new();
+
+    let chapter_item = VectorOverlayItem {
+        id: "vec_ch".to_string(),
+        start_sec: 0.0,
+        end_sec: 4.0,
+        x: 0.5,
+        y: 0.08,
+        kind: VectorOverlayKind::ChapterBar {
+            chapters: vec![
+                "开场".to_string(),
+                "核心原理".to_string(),
+                "实测对比".to_string(),
+            ],
+            active_index: 1,
+            accent_color: "#38BDF8".to_string(),
+            theme: WeChatTheme::Dark,
+        },
+        keyframes: vec![],
+    };
+    let ch = renderer
+        .rasterize_vector_overlay(&chapter_item, 1920, 1080, 1.0)
+        .unwrap();
+    assert!(ch.width > 1200 && ch.height > 40);
+    assert!(count_opaque_or_visible(&ch) > 10_000);
+
+    let cmp_item = VectorOverlayItem {
+        id: "vec_cmp".to_string(),
+        start_sec: 0.0,
+        end_sec: 4.0,
+        x: 0.5,
+        y: 0.12,
+        kind: VectorOverlayKind::CompareLabel {
+            left_label: "BEFORE".to_string(),
+            right_label: "AFTER".to_string(),
+            accent_color: "#F59E0B".to_string(),
+            theme: WeChatTheme::Dark,
+        },
+        keyframes: vec![],
+    };
+    let cmp = renderer
+        .rasterize_vector_overlay(&cmp_item, 1920, 1080, 1.0)
+        .unwrap();
+    assert!(cmp.width > 1200 && cmp.height > 40);
+    assert!(count_opaque_or_visible(&cmp) > 5_000);
+
+    let quote_item = VectorOverlayItem {
+        id: "vec_q".to_string(),
+        start_sec: 0.0,
+        end_sec: 4.0,
+        x: 0.5,
+        y: 0.5,
+        kind: VectorOverlayKind::QuoteCard {
+            quote: "好剪辑从来不是炫技，而是让观众忘记剪辑的存在。".to_string(),
+            author: "Walter Murch".to_string(),
+            badge: Some("EDITOR QUOTE".to_string()),
+            accent_color: "#38BDF8".to_string(),
+            theme: WeChatTheme::Dark,
+        },
+        keyframes: vec![],
+    };
+    let qt = renderer
+        .rasterize_vector_overlay(&quote_item, 1080, 1920, 1.0)
+        .unwrap();
+    assert!(qt.width > 500 && qt.height > 150);
+    assert!(count_opaque_or_visible(&qt) > 20_000);
+}

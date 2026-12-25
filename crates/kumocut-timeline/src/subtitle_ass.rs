@@ -129,7 +129,7 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
             SubtitlePosition::TopRight => 9,
         };
         let (anim_def_in, anim_def_out) = match item.animation {
-            SubtitleAnimation::KineticPop => (80_u32, 180_u32),
+            SubtitleAnimation::KineticPop | SubtitleAnimation::KaraokePop => (60_u32, 160_u32),
             SubtitleAnimation::Typewriter => (40_u32, 240_u32),
             _ => (def_fade_in, def_fade_out),
         };
@@ -205,6 +205,13 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
                 let _ = writeln!(
                     out,
                     "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}}}{tw_text}"
+                );
+            }
+            SubtitleAnimation::KaraokePop => {
+                let kp_text = build_karaoke_pop_text(&wrapped_text, style, dur_ms);
+                let _ = writeln!(
+                    out,
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}}}{kp_text}"
                 );
             }
         }
@@ -284,6 +291,99 @@ fn build_typewriter_text(input: &str, style_name: &str, dur_ms: u32) -> String {
         let _ = write!(
             out,
             "{{\\c{color}{scale}\\alpha&HFF&\\t({t0},{t1},\\alpha&H00&)}}{ch}"
+        );
+        idx += 1;
+    }
+    out
+}
+
+/// Builds CapCut / OpusClip-style chunk-by-chunk karaoke gold highlight + subtle pop animation.
+/// Splits Latin phrases by whitespace and CJK runs into rhythmic 2–3 character spoken chunks.
+fn build_karaoke_pop_text(input: &str, style_name: &str, dur_ms: u32) -> String {
+    let base_col = style_base_color(style_name);
+    let active_col = "&H38D8FF&";
+    let sanitized = input.replace('\r', "");
+
+    // Split into (chunk_text, is_newline, is_highlighted) tokens.
+    let mut chunks: Vec<(String, bool, bool)> = Vec::new();
+    let mut in_hl = false;
+    for (line_idx, line) in sanitized.split('\n').enumerate() {
+        if line_idx > 0 {
+            chunks.push((String::new(), true, false));
+        }
+        let mut rest = line;
+        let mut segs: Vec<(String, bool)> = Vec::new();
+        while !rest.is_empty() {
+            if let Some(pos) = rest.find("**") {
+                if pos > 0 {
+                    segs.push((rest[..pos].to_string(), in_hl));
+                }
+                in_hl = !in_hl;
+                rest = &rest[pos + 2..];
+            } else {
+                segs.push((rest.to_string(), in_hl));
+                break;
+            }
+        }
+        for (seg, hl) in segs {
+            if seg.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c)) {
+                let chars: Vec<char> = seg.chars().collect();
+                let mut i = 0_usize;
+                while i < chars.len() {
+                    let rem = chars.len() - i;
+                    let take = if rem == 4 {
+                        2
+                    } else if rem >= 3 {
+                        if matches!(
+                            chars[i + 1],
+                            '，' | '。' | '！' | '？' | '、' | '；' | '：' | ' '
+                        ) {
+                            2
+                        } else if chars[i].is_ascii() {
+                            // Keep short ASCII word intact inside CJK string
+                            let mut j = i;
+                            while j < chars.len() && chars[j].is_ascii() && chars[j] != ' ' {
+                                j += 1;
+                            }
+                            (j - i).max(1)
+                        } else {
+                            2
+                        }
+                    } else {
+                        rem
+                    };
+                    let s: String = chars[i..i + take].iter().collect();
+                    chunks.push((s, false, hl));
+                    i += take;
+                }
+            } else {
+                for word in seg.split_inclusive(' ') {
+                    if !word.is_empty() {
+                        chunks.push((word.to_string(), false, hl));
+                    }
+                }
+            }
+        }
+    }
+
+    let spoken_count = chunks.iter().filter(|(_, nl, _)| !*nl).count().max(1);
+    let step_ms = (dur_ms as f64 / spoken_count as f64).max(40.0);
+    let mut out = String::with_capacity(sanitized.len() * 32);
+    let mut idx = 0_usize;
+    for (text, is_nl, is_hl) in chunks {
+        if is_nl {
+            out.push_str("\\N");
+            continue;
+        }
+        let t0 = (idx as f64 * step_ms).round() as u32;
+        let t_peak = (t0 + 45).min(dur_ms);
+        let t1 = ((idx + 1) as f64 * step_ms).round().min(dur_ms as f64) as u32;
+        let rest_col = if is_hl { "&H68D4FF&" } else { base_col };
+        let rest_scale = if is_hl { 108 } else { 100 };
+        let pop_scale = if is_hl { 116 } else { 112 };
+        let _ = write!(
+            out,
+            "{{\\c{rest_col}\\fscx{rest_scale}\\fscy{rest_scale}\\t({t0},{t_peak},\\c{active_col}\\fscx{pop_scale}\\fscy{pop_scale})\\t({t_peak},{t1},\\c{rest_col}\\fscx{rest_scale}\\fscy{rest_scale})}}{text}"
         );
         idx += 1;
     }

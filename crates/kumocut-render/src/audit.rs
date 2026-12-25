@@ -113,6 +113,14 @@ pub struct EnergyPoint {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioSection {
+    pub label: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub mean_rms_db: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioEnergyReport {
     pub path: String,
     pub duration_sec: f64,
@@ -127,6 +135,12 @@ pub struct AudioEnergyReport {
     pub onsets_sec: Vec<f64>,
     #[serde(default)]
     pub beat_grid_sec: Vec<f64>,
+    #[serde(default)]
+    pub bars_sec: Vec<f64>,
+    #[serde(default)]
+    pub phrases_sec: Vec<f64>,
+    #[serde(default)]
+    pub sections: Vec<AudioSection>,
     pub curve: Vec<EnergyPoint>,
 }
 
@@ -261,6 +275,8 @@ pub fn analyze_audio_energy_with_spacing(
     peaks_sec.sort_by(|a, b| a.total_cmp(b));
 
     let (bpm, onsets_sec, beat_grid_sec) = detect_onsets_and_bpm(&samples, sr, duration_sec);
+    let (bars_sec, phrases_sec) = derive_bars_and_phrases(&beat_grid_sec, &onsets_sec);
+    let sections = classify_audio_sections(&curve, duration_sec, climax_sec, mean_rms_db);
 
     Ok(AudioEnergyReport {
         path: path.to_string_lossy().to_string(),
@@ -273,7 +289,204 @@ pub fn analyze_audio_energy_with_spacing(
         bpm,
         onsets_sec,
         beat_grid_sec,
+        bars_sec,
+        phrases_sec,
+        sections,
         curve,
+    })
+}
+
+fn derive_bars_and_phrases(beat_grid_sec: &[f64], onsets_sec: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    if beat_grid_sec.len() >= 4 {
+        // Choose downbeat phase offset 0..4 maximizing alignment with detected onsets.
+        let mut best_off = 0_usize;
+        let mut best_score = 0_usize;
+        for off in 0..4 {
+            let mut hits = 0_usize;
+            for &bt in beat_grid_sec.iter().skip(off).step_by(4) {
+                if onsets_sec.iter().any(|&o| (o - bt).abs() <= 0.045) {
+                    hits += 1;
+                }
+            }
+            if hits > best_score {
+                best_score = hits;
+                best_off = off;
+            }
+        }
+        let bars: Vec<f64> = beat_grid_sec
+            .iter()
+            .skip(best_off)
+            .step_by(4)
+            .copied()
+            .map(round3)
+            .collect();
+        let phrases: Vec<f64> = bars.iter().step_by(2).copied().map(round3).collect();
+        (bars, phrases)
+    } else {
+        // Rubato / orchestral fallback: derive rough phrases from widely spaced onsets (>= 2.8s).
+        let mut phrases = Vec::new();
+        for &o in onsets_sec {
+            if phrases.last().is_none_or(|&prev| o - prev >= 2.8) {
+                phrases.push(round3(o));
+            }
+        }
+        (Vec::new(), phrases)
+    }
+}
+
+fn classify_audio_sections(
+    curve: &[EnergyPoint],
+    duration_sec: f64,
+    climax_sec: f64,
+    mean_rms_db: f64,
+) -> Vec<AudioSection> {
+    if curve.is_empty() || duration_sec <= 1.0 {
+        return Vec::new();
+    }
+    let chunk_dur = (duration_sec / 6.0).clamp(2.0, 10.0);
+    let mut sections = Vec::new();
+    let mut t = 0.0_f64;
+    while t < duration_sec - 0.1 {
+        let end = (t + chunk_dur).min(duration_sec);
+        let pts: Vec<&EnergyPoint> = curve
+            .iter()
+            .filter(|p| p.time_sec >= t && p.time_sec < end)
+            .collect();
+        if !pts.is_empty() {
+            let avg = pts.iter().map(|p| p.rms_db).sum::<f64>() / pts.len() as f64;
+            let label = if climax_sec >= t && climax_sec < end {
+                "climax"
+            } else if t < duration_sec * 0.16 && avg < mean_rms_db + 1.5 {
+                "intro"
+            } else if end >= duration_sec - 0.5 && avg < mean_rms_db + 1.0 {
+                "outro"
+            } else if avg >= mean_rms_db + 2.0 {
+                "drop"
+            } else {
+                "build"
+            };
+            sections.push(AudioSection {
+                label: label.to_string(),
+                start_sec: round3(t),
+                end_sec: round3(end),
+                mean_rms_db: round2(avg),
+            });
+        }
+        t = end;
+    }
+    sections
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BeatSnapAdjustment {
+    pub clip_index: usize,
+    pub clip_id: String,
+    pub old_cut_sec: f64,
+    pub new_cut_sec: f64,
+    pub shift_sec: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BeatSnapReport {
+    pub bgm_path: String,
+    pub source_in_sec: f64,
+    pub bpm: Option<f64>,
+    pub targets_used: String,
+    pub snapped_count: usize,
+    pub adjustments: Vec<BeatSnapAdjustment>,
+}
+
+/// Nudges video clip out-points slightly (within `±max_shift_sec`, keeping duration >= `0.35s`)
+/// so cumulative cut boundaries land cleanly on real 20ms drum onsets or musical bar downbeats.
+pub fn snap_timeline_to_beats(
+    project: &mut TimelineProject,
+    bgm_path: &Path,
+    source_in_sec: f64,
+    max_shift_sec: f64,
+    prefer_bars: bool,
+) -> Result<BeatSnapReport, RenderError> {
+    let report = analyze_audio_energy_with_spacing(bgm_path, 0.25, 36, 0.35)?;
+    let raw_targets = if prefer_bars && !report.bars_sec.is_empty() {
+        &report.bars_sec
+    } else if !report.onsets_sec.is_empty() {
+        &report.onsets_sec
+    } else {
+        &report.peaks_sec
+    };
+    let targets_used = if prefer_bars && !report.bars_sec.is_empty() {
+        "bars".to_string()
+    } else if !report.onsets_sec.is_empty() {
+        "onsets".to_string()
+    } else {
+        "peaks".to_string()
+    };
+
+    let targets: Vec<f64> = raw_targets
+        .iter()
+        .map(|&t| t - source_in_sec)
+        .filter(|&t| t > 0.2)
+        .collect();
+    let max_shift = max_shift_sec.clamp(0.02, 0.60);
+    let mut adjustments = Vec::new();
+    let mut cum_t = 0.0_f64;
+
+    let n = project.video_track.len();
+    for i in 0..n {
+        let overlap_before = if i > 0 {
+            project
+                .transitions
+                .iter()
+                .find(|tr| tr.after_clip_index == i - 1)
+                .map(|tr| {
+                    kumocut_timeline::effective_transition_overlap_sec(
+                        project.video_track[i - 1].duration_sec(),
+                        project.video_track[i].duration_sec(),
+                        tr.duration_sec,
+                    )
+                })
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let dur = project.video_track[i].duration_sec();
+        let old_cut = (cum_t + dur - overlap_before).max(0.0);
+
+        if i < n.saturating_sub(1)
+            && !project.video_track[i].has_speed_ramp()
+            && (project.video_track[i].effective_speed() - 1.0).abs() <= 1e-3
+            && let Some(&nearest) = targets
+                .iter()
+                .min_by(|a, b| (**a - old_cut).abs().total_cmp(&(**b - old_cut).abs()))
+        {
+            let shift = nearest - old_cut;
+            if shift.abs() > 0.01 && shift.abs() <= max_shift {
+                let new_out = project.video_track[i].out_sec + shift;
+                let min_out = project.video_track[i].in_sec + 0.35;
+                if new_out >= min_out {
+                    let clip_id = project.video_track[i].id.clone();
+                    project.video_track[i].out_sec = round3(new_out);
+                    adjustments.push(BeatSnapAdjustment {
+                        clip_index: i,
+                        clip_id,
+                        old_cut_sec: round3(old_cut),
+                        new_cut_sec: round3(old_cut + shift),
+                        shift_sec: round3(shift),
+                    });
+                    cum_t = old_cut + shift;
+                    continue;
+                }
+            }
+        }
+        cum_t = old_cut;
+    }
+
+    Ok(BeatSnapReport {
+        bgm_path: bgm_path.to_string_lossy().to_string(),
+        source_in_sec: round3(source_in_sec),
+        bpm: report.bpm,
+        targets_used,
+        snapped_count: adjustments.len(),
+        adjustments,
     })
 }
 

@@ -202,6 +202,65 @@ pub(crate) fn rasterize_item(
             kf_scale as f32,
             kf_opacity as f32,
         ),
+        VectorOverlayKind::ChapterBar {
+            chapters,
+            active_index,
+            accent_color,
+            theme,
+        } => render_chapter_bar(
+            font_system,
+            swash_cache,
+            chapters,
+            *active_index,
+            accent_color,
+            *theme,
+            canvas_w,
+            canvas_h,
+            norm_x,
+            norm_y,
+            kf_scale as f32,
+            kf_opacity as f32,
+        ),
+        VectorOverlayKind::CompareLabel {
+            left_label,
+            right_label,
+            accent_color,
+            theme,
+        } => render_compare_label(
+            font_system,
+            swash_cache,
+            left_label,
+            right_label,
+            accent_color,
+            *theme,
+            canvas_w,
+            canvas_h,
+            norm_x,
+            norm_y,
+            kf_scale as f32,
+            kf_opacity as f32,
+        ),
+        VectorOverlayKind::QuoteCard {
+            quote,
+            author,
+            badge,
+            accent_color,
+            theme,
+        } => render_quote_card(
+            font_system,
+            swash_cache,
+            quote,
+            author,
+            badge.as_deref(),
+            accent_color,
+            *theme,
+            canvas_w,
+            canvas_h,
+            norm_x,
+            norm_y,
+            kf_scale as f32,
+            kf_opacity as f32,
+        ),
     }
 }
 
@@ -1772,6 +1831,419 @@ fn render_stat_callout(
             margin + pad_x,
             rule_y + bar_h + 10.0 * s,
             label_col,
+        );
+    }
+
+    let x_px = (norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;
+    let y_px = (norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+    Ok(RasterizedOverlay {
+        width: pix_w,
+        height: pix_h,
+        x_px,
+        y_px,
+        rgba: pixmap_to_straight_rgba(&pixmap, kf_opacity),
+    })
+}
+
+/// Sleek horizontal chapter progress pill bar (like Bilibili / YouTube explainer chapters).
+#[allow(clippy::too_many_arguments)]
+fn render_chapter_bar(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    chapters: &[String],
+    active_index: usize,
+    accent_color: &str,
+    theme: WeChatTheme,
+    canvas_w: u32,
+    canvas_h: u32,
+    norm_x: f64,
+    norm_y: f64,
+    kf_scale: f32,
+    kf_opacity: f32,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    let base_scale = (canvas_w.min(canvas_h) as f32 / 1080.0).clamp(0.45, 2.0);
+    let s = (base_scale * kf_scale).clamp(0.25, 4.0);
+    let accent = parse_hex_color(accent_color, [56, 189, 248, 255]);
+    let (bar_bg, text_idle, text_active, border_col) = match theme {
+        WeChatTheme::Dark => (
+            [10, 14, 24, 206],
+            [176, 188, 204, 220],
+            [10, 14, 24, 255],
+            [255, 255, 255, 42],
+        ),
+        WeChatTheme::Light => (
+            [248, 250, 252, 225],
+            [71, 85, 105, 235],
+            [255, 255, 255, 255],
+            [15, 23, 42, 35],
+        ),
+    };
+
+    let n = chapters.len().max(1);
+    let bar_w = (canvas_w as f32 * 0.88).max(240.0);
+    let bar_h = (52.0 * s).max(24.0);
+    let pad = 6.0 * s;
+    let margin = (10.0 * s).ceil().max(4.0);
+    let pix_w = (bar_w + margin * 2.0).ceil().max(1.0) as u32;
+    let pix_h = (bar_h + margin * 2.0).ceil().max(1.0) as u32;
+    let mut pixmap = new_pixmap(pix_w, pix_h)?;
+
+    let r = bar_h * 0.5;
+    draw_soft_shadow(
+        &mut pixmap,
+        margin,
+        margin,
+        bar_w,
+        bar_h,
+        r,
+        10.0 * s,
+        3.0 * s,
+        90,
+    );
+    fill_rounded_rect(&mut pixmap, margin, margin, bar_w, bar_h, r, bar_bg);
+    stroke_rounded_rect(
+        &mut pixmap,
+        margin,
+        margin,
+        bar_w,
+        bar_h,
+        r,
+        (1.2 * s).max(1.0),
+        border_col,
+    );
+
+    let seg_w = (bar_w - pad * 2.0) / n as f32;
+    let active = active_index.min(n - 1);
+    let font_sz = (22.0 * s).clamp(11.0, 34.0);
+    let lh = (bar_h - pad * 2.0).max(font_sz + 2.0);
+    for (i, ch) in chapters.iter().enumerate() {
+        let sx = margin + pad + i as f32 * seg_w;
+        let is_active = i == active;
+        if is_active {
+            fill_rounded_rect(
+                &mut pixmap,
+                sx + 2.0 * s,
+                margin + pad,
+                (seg_w - 4.0 * s).max(8.0),
+                bar_h - pad * 2.0,
+                (bar_h - pad * 2.0) * 0.5,
+                accent,
+            );
+        }
+        let col = if is_active { text_active } else { text_idle };
+        let mut buf = Buffer::new(font_system, Metrics::new(font_sz, lh));
+        {
+            let attrs = Attrs::new()
+                .family(Family::SansSerif)
+                .weight(if is_active {
+                    Weight::BOLD
+                } else {
+                    Weight::NORMAL
+                })
+                .color(to_cosmic_color(col));
+            let mut b = buf.borrow_with(font_system);
+            b.set_wrap(Wrap::None);
+            b.set_size(Some((seg_w - 12.0 * s).max(20.0)), None);
+            b.set_text(ch, &attrs, Shaping::Advanced, Some(Align::Center));
+        }
+        draw_buffer(
+            font_system,
+            swash_cache,
+            &mut buf,
+            &mut pixmap,
+            sx + 6.0 * s,
+            margin + pad + (bar_h - pad * 2.0 - lh) * 0.5,
+            col,
+        );
+    }
+
+    let x_px = (norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;
+    let y_px = (norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+    Ok(RasterizedOverlay {
+        width: pix_w,
+        height: pix_h,
+        x_px,
+        y_px,
+        rgba: pixmap_to_straight_rgba(&pixmap, kf_opacity),
+    })
+}
+
+/// Crisp dual split-screen comparison header (`LEFT` | `RIGHT` pills with center divider accent).
+#[allow(clippy::too_many_arguments)]
+fn render_compare_label(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    left_label: &str,
+    right_label: &str,
+    accent_color: &str,
+    theme: WeChatTheme,
+    canvas_w: u32,
+    canvas_h: u32,
+    norm_x: f64,
+    norm_y: f64,
+    kf_scale: f32,
+    kf_opacity: f32,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    let base_scale = (canvas_w.min(canvas_h) as f32 / 1080.0).clamp(0.45, 2.0);
+    let s = (base_scale * kf_scale).clamp(0.25, 4.0);
+    let accent = parse_hex_color(accent_color, [245, 158, 11, 255]);
+    let (pill_bg, txt_col) = match theme {
+        WeChatTheme::Dark => ([10, 14, 24, 212], [248, 250, 252, 255]),
+        WeChatTheme::Light => ([255, 255, 255, 232], [15, 23, 42, 255]),
+    };
+
+    let full_w = (canvas_w as f32 * 0.86).max(240.0);
+    let pill_h = (54.0 * s).max(26.0);
+    let margin = (10.0 * s).ceil().max(4.0);
+    let pix_w = (full_w + margin * 2.0).ceil().max(1.0) as u32;
+    let pix_h = (pill_h + margin * 2.0).ceil().max(1.0) as u32;
+    let mut pixmap = new_pixmap(pix_w, pix_h)?;
+
+    let font_sz = (24.0 * s).clamp(11.0, 38.0);
+    let lh = pill_h * 0.72;
+    let pill_w = (full_w * 0.28).max(120.0 * s);
+    let left_x = margin + (full_w * 0.25 - pill_w * 0.5).max(0.0);
+    let right_x = margin + (full_w * 0.75 - pill_w * 0.5).min(full_w - pill_w);
+
+    for (px, label, is_right) in [(left_x, left_label, false), (right_x, right_label, true)] {
+        if label.trim().is_empty() {
+            continue;
+        }
+        draw_soft_shadow(
+            &mut pixmap,
+            px,
+            margin,
+            pill_w,
+            pill_h,
+            pill_h * 0.25,
+            8.0 * s,
+            2.0 * s,
+            95,
+        );
+        fill_rounded_rect(&mut pixmap, px, margin, pill_w, pill_h, 12.0 * s, pill_bg);
+        stroke_rounded_rect(
+            &mut pixmap,
+            px,
+            margin,
+            pill_w,
+            pill_h,
+            12.0 * s,
+            (2.0 * s).max(1.0),
+            if is_right {
+                accent
+            } else {
+                [255, 255, 255, 70]
+            },
+        );
+        let mut buf = Buffer::new(font_system, Metrics::new(font_sz, lh));
+        {
+            let attrs = Attrs::new()
+                .family(Family::SansSerif)
+                .weight(Weight::BOLD)
+                .color(to_cosmic_color(if is_right { accent } else { txt_col }));
+            let mut b = buf.borrow_with(font_system);
+            b.set_wrap(Wrap::None);
+            b.set_size(Some((pill_w - 16.0 * s).max(40.0)), None);
+            b.set_text(label, &attrs, Shaping::Advanced, Some(Align::Center));
+        }
+        draw_buffer(
+            font_system,
+            swash_cache,
+            &mut buf,
+            &mut pixmap,
+            px + 8.0 * s,
+            margin + (pill_h - lh) * 0.5,
+            if is_right { accent } else { txt_col },
+        );
+    }
+
+    let x_px = (norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;
+    let y_px = (norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+    Ok(RasterizedOverlay {
+        width: pix_w,
+        height: pix_h,
+        x_px,
+        y_px,
+        rgba: pixmap_to_straight_rgba(&pixmap, kf_opacity),
+    })
+}
+
+/// Editorial glass pull-quote card for podcasts, talking-heads, and documentaries.
+#[allow(clippy::too_many_arguments)]
+fn render_quote_card(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    quote: &str,
+    author: &str,
+    badge: Option<&str>,
+    accent_color: &str,
+    theme: WeChatTheme,
+    canvas_w: u32,
+    canvas_h: u32,
+    norm_x: f64,
+    norm_y: f64,
+    kf_scale: f32,
+    kf_opacity: f32,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    let base_scale = (canvas_w.min(canvas_h) as f32 / 1080.0).clamp(0.45, 2.0);
+    let s = (base_scale * kf_scale).clamp(0.25, 4.0);
+    let accent = parse_hex_color(accent_color, [56, 189, 248, 255]);
+    let (card_bg, quote_col, author_col, border_col) = match theme {
+        WeChatTheme::Dark => (
+            [10, 14, 24, 212],
+            [248, 250, 252, 255],
+            [186, 198, 214, 235],
+            [accent[0], accent[1], accent[2], 110],
+        ),
+        WeChatTheme::Light => (
+            [252, 252, 250, 236],
+            [15, 23, 42, 255],
+            [71, 85, 105, 240],
+            [15, 23, 42, 42],
+        ),
+    };
+
+    let card_w =
+        (canvas_w as f32 * if canvas_h > canvas_w { 0.84 } else { 0.56 }).clamp(220.0, 1080.0);
+    let pad_x = 34.0 * s;
+    let pad_y = 26.0 * s;
+    let inner_w = (card_w - pad_x * 2.0 - 12.0 * s).max(120.0);
+
+    let q_font = (34.0 * s).clamp(14.0, 54.0);
+    let q_lh = (48.0 * s).clamp(18.0, 72.0);
+    let mut q_buf = Buffer::new(font_system, Metrics::new(q_font, q_lh));
+    {
+        let attrs = Attrs::new()
+            .family(Family::SansSerif)
+            .weight(Weight::BOLD)
+            .color(to_cosmic_color(quote_col));
+        let mut b = q_buf.borrow_with(font_system);
+        b.set_wrap(Wrap::WordOrGlyph);
+        b.set_size(Some(inner_w), None);
+        b.set_text(
+            &format!("“{}”", quote.trim()),
+            &attrs,
+            Shaping::Advanced,
+            Some(Align::Left),
+        );
+    }
+    let (_, q_h) = measure_buffer(font_system, &mut q_buf, q_lh);
+
+    let has_badge = badge.is_some_and(|b| !b.trim().is_empty());
+    let badge_h = if has_badge { 30.0 * s } else { 0.0 };
+    let has_author = !author.trim().is_empty();
+    let a_font = (22.0 * s).clamp(11.0, 32.0);
+    let a_lh = (30.0 * s).clamp(14.0, 42.0);
+    let mut a_buf = if has_author {
+        let mut buf = Buffer::new(font_system, Metrics::new(a_font, a_lh));
+        let attrs = Attrs::new()
+            .family(Family::SansSerif)
+            .color(to_cosmic_color(author_col));
+        let mut b = buf.borrow_with(font_system);
+        b.set_wrap(Wrap::None);
+        b.set_size(Some(inner_w), None);
+        b.set_text(
+            &format!("— {}", author.trim()),
+            &attrs,
+            Shaping::Advanced,
+            Some(Align::Left),
+        );
+        Some(buf)
+    } else {
+        None
+    };
+    let (_, a_h) = a_buf
+        .as_mut()
+        .map(|b| measure_buffer(font_system, b, a_lh))
+        .unwrap_or((0.0, 0.0));
+
+    let card_h = pad_y * 2.0
+        + if has_badge { badge_h + 12.0 * s } else { 0.0 }
+        + q_h
+        + if has_author { 14.0 * s + a_h } else { 0.0 };
+    let margin = (14.0 * s).ceil().max(5.0);
+    let pix_w = (card_w + margin * 2.0).ceil().max(1.0) as u32;
+    let pix_h = (card_h + margin * 2.0).ceil().max(1.0) as u32;
+    let mut pixmap = new_pixmap(pix_w, pix_h)?;
+
+    let r = 16.0 * s;
+    draw_soft_shadow(
+        &mut pixmap,
+        margin,
+        margin,
+        card_w,
+        card_h,
+        r,
+        14.0 * s,
+        4.0 * s,
+        105,
+    );
+    fill_rounded_rect(&mut pixmap, margin, margin, card_w, card_h, r, card_bg);
+    stroke_rounded_rect(
+        &mut pixmap,
+        margin,
+        margin,
+        card_w,
+        card_h,
+        r,
+        (1.5 * s).max(1.0),
+        border_col,
+    );
+    // Left accent spine
+    fill_rounded_rect(
+        &mut pixmap,
+        margin + 14.0 * s,
+        margin + pad_y,
+        (5.0 * s).max(3.0),
+        (card_h - pad_y * 2.0).max(20.0),
+        2.5 * s,
+        accent,
+    );
+
+    let text_x = margin + pad_x + 8.0 * s;
+    let mut cur_y = margin + pad_y;
+    if let Some(b_text) = badge.filter(|b| !b.trim().is_empty()) {
+        let mut b_buf = Buffer::new(font_system, Metrics::new((18.0 * s).max(10.0), badge_h));
+        {
+            let attrs = Attrs::new()
+                .family(Family::SansSerif)
+                .weight(Weight::BOLD)
+                .color(to_cosmic_color(accent));
+            let mut b = b_buf.borrow_with(font_system);
+            b.set_wrap(Wrap::None);
+            b.set_size(Some(inner_w), None);
+            b.set_text(b_text, &attrs, Shaping::Advanced, Some(Align::Left));
+        }
+        draw_buffer(
+            font_system,
+            swash_cache,
+            &mut b_buf,
+            &mut pixmap,
+            text_x,
+            cur_y,
+            accent,
+        );
+        cur_y += badge_h + 12.0 * s;
+    }
+
+    draw_buffer(
+        font_system,
+        swash_cache,
+        &mut q_buf,
+        &mut pixmap,
+        text_x,
+        cur_y,
+        quote_col,
+    );
+    if let Some(ab) = a_buf.as_mut() {
+        draw_buffer(
+            font_system,
+            swash_cache,
+            ab,
+            &mut pixmap,
+            text_x,
+            cur_y + q_h + 14.0 * s,
+            author_col,
         );
     }
 

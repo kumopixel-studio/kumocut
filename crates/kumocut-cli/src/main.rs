@@ -23,8 +23,8 @@ use kumocut_render::{
     analyze_audio_energy_with_spacing, analyze_video, apply_transcript_to_project, audit_audio,
     audit_cut_continuity, auto_cut_into_project, detect_scene_cuts, detect_silence_gaps,
     download_whisper_model, ensure_ffmpeg, generate_contact_sheet, ingest_media,
-    probe_clip_color_stats, probe_media, render_project, snap_range_to_cuts, synthesize_voiceover,
-    transcribe_media, whisper_model_path,
+    probe_clip_color_stats, probe_media, render_project, snap_range_to_cuts,
+    snap_timeline_to_beats, synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig,
@@ -141,6 +141,7 @@ enum CliSubtitleAnimation {
     SlideUp,
     KineticPop,
     Typewriter,
+    KaraokePop,
 }
 
 impl From<CliSubtitleAnimation> for SubtitleAnimation {
@@ -152,6 +153,7 @@ impl From<CliSubtitleAnimation> for SubtitleAnimation {
             CliSubtitleAnimation::SlideUp => Self::SlideUp,
             CliSubtitleAnimation::KineticPop => Self::KineticPop,
             CliSubtitleAnimation::Typewriter => Self::Typewriter,
+            CliSubtitleAnimation::KaraokePop => Self::KaraokePop,
         }
     }
 }
@@ -479,6 +481,9 @@ enum CliVectorKind {
     LowerThird,
     InfoCard,
     StatCallout,
+    ChapterBar,
+    CompareLabel,
+    QuoteCard,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -716,6 +721,18 @@ enum TimelineCommands {
     AddDucking(Box<AddDuckingArgs>),
     Macro(Box<MacroArgs>),
     AddVector(Box<AddVectorArgs>),
+    /// Snap cumulative video cut boundaries onto real 20ms drum onsets or musical bar downbeats.
+    SnapBeats {
+        project: PathBuf,
+        #[arg(long)]
+        bgm: PathBuf,
+        #[arg(long, default_value_t = 0.0)]
+        source_in: f64,
+        #[arg(long, default_value_t = 0.25)]
+        max_shift: f64,
+        #[arg(long)]
+        prefer_bars: bool,
+    },
     AddMarker(Box<AddMarkerArgs>),
     SetLut {
         project: PathBuf,
@@ -1167,6 +1184,19 @@ struct AddVectorArgs {
     value: Option<String>,
     #[arg(long)]
     label: Option<String>,
+    /// Comma-separated chapter names for `chapter-bar`.
+    #[arg(long)]
+    chapters: Option<String>,
+    #[arg(long, default_value_t = 0)]
+    active_index: usize,
+    #[arg(long)]
+    left_label: Option<String>,
+    #[arg(long)]
+    right_label: Option<String>,
+    #[arg(long)]
+    quote: Option<String>,
+    #[arg(long)]
+    author: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2345,6 +2375,28 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
     match action {
         TimelineCommands::Macro(args) => handle_tl_macro(json_mode, *args),
         TimelineCommands::AddVector(args) => handle_tl_add_vector(json_mode, *args),
+        TimelineCommands::SnapBeats {
+            project,
+            bgm,
+            source_in,
+            max_shift,
+            prefer_bars,
+        } => {
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(snap_timeline_to_beats(
+                    p,
+                    &bgm,
+                    source_in,
+                    max_shift,
+                    prefer_bars,
+                )?)
+            })?;
+            let msg = format!(
+                "Snapped {} cut(s) to {} (bpm={:?})",
+                report.snapped_count, report.targets_used, report.bpm
+            );
+            emit(json_mode, &report, &msg)
+        }
         TimelineCommands::AddMarker(args) => {
             let AddMarkerArgs {
                 project,
@@ -2616,6 +2668,12 @@ fn handle_tl_add_vector(json_mode: bool, args: AddVectorArgs) -> Result<()> {
         badge,
         value,
         label,
+        chapters,
+        active_index,
+        left_label,
+        right_label,
+        quote,
+        author,
     } = args;
     let vec_kind = match kind {
         CliVectorKind::WechatPopup => {
@@ -2693,6 +2751,43 @@ fn handle_tl_add_vector(json_mode: bool, args: AddVectorArgs) -> Result<()> {
                 value,
                 label: label.or(subtitle).unwrap_or_default(),
                 accent_color,
+            }
+        }
+        CliVectorKind::ChapterBar => {
+            let items: Vec<String> = chapters
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if items.is_empty() {
+                return Err(anyhow!("--chapters \"A,B,C\" is required for chapter-bar"));
+            }
+            VectorOverlayKind::ChapterBar {
+                chapters: items,
+                active_index,
+                accent_color,
+                theme: theme.into(),
+            }
+        }
+        CliVectorKind::CompareLabel => VectorOverlayKind::CompareLabel {
+            left_label: left_label.unwrap_or_else(|| "BEFORE".to_string()),
+            right_label: right_label.unwrap_or_else(|| "AFTER".to_string()),
+            accent_color,
+            theme: theme.into(),
+        },
+        CliVectorKind::QuoteCard => {
+            let q = quote
+                .or(text)
+                .or(message)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("--quote is required for quote-card"))?;
+            VectorOverlayKind::QuoteCard {
+                quote: q,
+                author: author.or(character).unwrap_or_default(),
+                badge,
+                accent_color,
+                theme: theme.into(),
             }
         }
     };

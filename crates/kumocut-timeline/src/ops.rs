@@ -1006,6 +1006,31 @@ impl TimelineProject {
                     ));
                 }
             }
+            VectorOverlayKind::ChapterBar { chapters, .. } => {
+                if chapters.is_empty() {
+                    return Err(TimelineError::InvalidParam(
+                        "chapter_bar requires at least one chapter".to_string(),
+                    ));
+                }
+            }
+            VectorOverlayKind::CompareLabel {
+                left_label,
+                right_label,
+                ..
+            } => {
+                if left_label.trim().is_empty() && right_label.trim().is_empty() {
+                    return Err(TimelineError::InvalidParam(
+                        "compare_label requires at least one label".to_string(),
+                    ));
+                }
+            }
+            VectorOverlayKind::QuoteCard { quote, .. } => {
+                if quote.trim().is_empty() {
+                    return Err(TimelineError::InvalidParam(
+                        "quote_card quote cannot be empty".to_string(),
+                    ));
+                }
+            }
         }
 
         let id = self.alloc_id("vec");

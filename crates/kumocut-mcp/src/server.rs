@@ -20,8 +20,8 @@ use kumocut_render::{
     analyze_audio_energy_with_spacing, analyze_video, apply_transcript_to_project, audit_audio,
     audit_cut_continuity, auto_cut_into_project, detect_scene_cuts, detect_silence_gaps,
     download_whisper_model, ensure_ffmpeg, generate_contact_sheet, ingest_media,
-    probe_clip_color_stats, probe_media, render_project, snap_range_to_cuts, synthesize_voiceover,
-    transcribe_media, whisper_model_path,
+    probe_clip_color_stats, probe_media, render_project, snap_range_to_cuts,
+    snap_timeline_to_beats, synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig,
@@ -305,6 +305,7 @@ fn parse_subtitle_animation(raw: Option<&str>) -> Result<SubtitleAnimation> {
         "slide_up" | "slide-up" => Ok(SubtitleAnimation::SlideUp),
         "kinetic_pop" | "kinetic-pop" => Ok(SubtitleAnimation::KineticPop),
         "typewriter" => Ok(SubtitleAnimation::Typewriter),
+        "karaoke_pop" | "karaoke-pop" => Ok(SubtitleAnimation::KaraokePop),
         other => Err(anyhow!("unknown subtitle animation: {other}")),
     }
 }
@@ -1211,6 +1212,59 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                         accent_color,
                     }
                 }
+                "chapter_bar" | "chapter-bar" | "ChapterBar" => {
+                    let chapters: Vec<String> = args
+                        .get("chapters")
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(Value::as_str)
+                                .map(ToString::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let active_index = opt_u32(args, "active_index", 0) as usize;
+                    let accent_color = opt_str(args, "accent_color")
+                        .unwrap_or("#38BDF8")
+                        .to_string();
+                    let theme = parse_wechat_theme(opt_str(args, "theme"))?;
+                    VectorOverlayKind::ChapterBar {
+                        chapters,
+                        active_index,
+                        accent_color,
+                        theme,
+                    }
+                }
+                "compare_label" | "compare-label" | "CompareLabel" => {
+                    let left_label = opt_str(args, "left_label").unwrap_or("BEFORE").to_string();
+                    let right_label = opt_str(args, "right_label").unwrap_or("AFTER").to_string();
+                    let accent_color = opt_str(args, "accent_color")
+                        .unwrap_or("#F59E0B")
+                        .to_string();
+                    let theme = parse_wechat_theme(opt_str(args, "theme"))?;
+                    VectorOverlayKind::CompareLabel {
+                        left_label,
+                        right_label,
+                        accent_color,
+                        theme,
+                    }
+                }
+                "quote_card" | "quote-card" | "QuoteCard" => {
+                    let quote = req_str(args, "quote")?.to_string();
+                    let author = opt_str(args, "author").unwrap_or("").to_string();
+                    let badge = opt_str(args, "badge").map(ToString::to_string);
+                    let accent_color = opt_str(args, "accent_color")
+                        .unwrap_or("#38BDF8")
+                        .to_string();
+                    let theme = parse_wechat_theme(opt_str(args, "theme"))?;
+                    VectorOverlayKind::QuoteCard {
+                        quote,
+                        author,
+                        badge,
+                        accent_color,
+                        theme,
+                    }
+                }
                 other => return Err(anyhow!("unknown vector overlay kind: {other}")),
             };
 
@@ -1644,6 +1698,23 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let video = opt_str(args, "video").map(Path::new);
             Ok(serde_json::to_value(audit_cut_continuity(&proj, video)?)?)
         }
+        "timeline_snap_beats" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let bgm = Path::new(req_str(args, "bgm")?);
+            let source_in = opt_f64(args, "source_in_sec").unwrap_or(0.0);
+            let max_shift = opt_f64(args, "max_shift_sec").unwrap_or(0.25);
+            let prefer_bars = opt_bool(args, "prefer_bars", false);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(snap_timeline_to_beats(
+                    p,
+                    bgm,
+                    source_in,
+                    max_shift,
+                    prefer_bars,
+                )?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
         "video_analyze" => {
             let media = Path::new(req_str(args, "media")?);
             let out_dir = Path::new(req_str(args, "out_dir")?);
@@ -1788,7 +1859,7 @@ fn tool_definitions() -> Value {
                     "end_sec": { "type": "number" },
                     "style": { "type": "string", "enum": ["default", "punch", "title_card", "cinema", "quote", "corner_meta", "chapter_title", "kinetic_big"] },
                     "position": { "type": "string", "enum": ["bottom", "center", "top", "bottom_left", "bottom_right", "top_left", "top_right"] },
-                    "animation": { "type": "string", "enum": ["none", "cinema_tracking", "glow_reveal", "slide_up", "kinetic_pop", "typewriter"] },
+                    "animation": { "type": "string", "enum": ["none", "cinema_tracking", "glow_reveal", "slide_up", "kinetic_pop", "typewriter", "karaoke_pop"] },
                     "fade_in_ms": { "type": "integer" },
                     "fade_out_ms": { "type": "integer" }
                 },
@@ -1883,7 +1954,7 @@ fn tool_definitions() -> Value {
                     "text": { "type": "string" },
                     "style": { "type": "string", "enum": ["default", "punch", "title_card", "cinema", "quote", "corner_meta", "chapter_title", "kinetic_big"] },
                     "position": { "type": "string", "enum": ["bottom", "center", "top", "bottom_left", "bottom_right", "top_left", "top_right"] },
-                    "animation": { "type": "string", "enum": ["none", "cinema_tracking", "glow_reveal", "slide_up", "kinetic_pop", "typewriter"] },
+                    "animation": { "type": "string", "enum": ["none", "cinema_tracking", "glow_reveal", "slide_up", "kinetic_pop", "typewriter", "karaoke_pop"] },
                     "fade_in_ms": { "type": "integer" },
                     "fade_out_ms": { "type": "integer" }
                 },
@@ -2113,12 +2184,12 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "timeline_add_vector",
-            "description": "Add a cosmic-text vector overlay component (WeChatPopup, CharacterNameplate, FancyCaption, LowerThird, InfoCard, or StatCallout).",
+            "description": "Add a cosmic-text vector overlay component (WeChatPopup, CharacterNameplate, FancyCaption, LowerThird, InfoCard, StatCallout, ChapterBar, CompareLabel, or QuoteCard).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["wechat_popup", "character_nameplate", "fancy_caption", "lower_third", "info_card", "stat_callout"] },
+                    "kind": { "type": "string", "enum": ["wechat_popup", "character_nameplate", "fancy_caption", "lower_third", "info_card", "stat_callout", "chapter_bar", "compare_label", "quote_card"] },
                     "start_sec": { "type": "number" },
                     "end_sec": { "type": "number" },
                     "x": { "type": "number" },
@@ -2143,7 +2214,13 @@ fn tool_definitions() -> Value {
                     "body": { "type": "string" },
                     "badge": { "type": "string" },
                     "value": { "type": "string" },
-                    "label": { "type": "string" }
+                    "label": { "type": "string" },
+                    "chapters": { "type": "array", "items": { "type": "string" } },
+                    "active_index": { "type": "integer" },
+                    "left_label": { "type": "string" },
+                    "right_label": { "type": "string" },
+                    "quote": { "type": "string" },
+                    "author": { "type": "string" }
                 },
                 "required": ["project", "kind", "start_sec", "end_sec"]
             }
@@ -2489,6 +2566,21 @@ fn tool_definitions() -> Value {
                     "video": { "type": "string" }
                 },
                 "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_snap_beats",
+            "description": "Snap cumulative video cut boundaries onto nearest real 20ms drum onsets or musical bar downbeats from a BGM file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "bgm": { "type": "string" },
+                    "source_in_sec": { "type": "number" },
+                    "max_shift_sec": { "type": "number" },
+                    "prefer_bars": { "type": "boolean" }
+                },
+                "required": ["project", "bgm"]
             }
         }),
         json!({

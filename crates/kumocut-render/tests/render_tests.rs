@@ -3261,3 +3261,85 @@ fn v09_crop_reframe_overlay_fit_cjk_wrap_and_procedural_light_sweep_halation_no_
         px.0
     );
 }
+
+#[test]
+fn v11_karaoke_pop_bars_sections_and_snap_beats() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. 120 BPM click WAV (8.0s = 16 beats = 4 bars)
+    let click_wav = dir.path().join("clicks_8s_120bpm.wav");
+    {
+        let sr = 16_000_u32;
+        let total = (sr as f64 * 8.0) as usize;
+        let mut samples = vec![0.0_f32; total];
+        for beat in 0..16 {
+            let start = (beat as f64 * 0.5 * sr as f64) as usize;
+            let amp = if beat % 4 == 0 { 0.95 } else { 0.65 };
+            for k in 0..480 {
+                if start + k < total {
+                    let t = k as f64 / sr as f64;
+                    let env = (-t * 95.0).exp() as f32;
+                    samples[start + k] =
+                        (2.0 * std::f64::consts::PI * 950.0 * t).sin() as f32 * amp * env;
+                }
+            }
+        }
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: sr,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&click_wav, spec).unwrap();
+        for s in samples {
+            w.write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+                .unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    let report =
+        kumocut_render::analyze_audio_energy_with_spacing(&click_wav, 0.25, 16, 0.35).unwrap();
+    assert!(report.bars_sec.len() >= 3, "bars={:?}", report.bars_sec);
+    assert!(!report.phrases_sec.is_empty(), "phrases empty");
+    assert!(!report.sections.is_empty(), "sections empty");
+
+    // 2. Test snap_timeline_to_beats nudges slightly-off cuts onto exact 0.5s beats
+    let mut proj = TimelineProject::new_with_preset("v11-snap", ProjectPreset::Landscape16x9);
+    proj.add_video_clip("a.mp4", 0.0, 1.12, 0.0, true, FitMode::Cover)
+        .unwrap();
+    proj.add_video_clip("b.mp4", 0.0, 1.48, 0.0, true, FitMode::Cover)
+        .unwrap();
+    proj.add_video_clip("c.mp4", 0.0, 1.50, 0.0, true, FitMode::Cover)
+        .unwrap();
+    let snap =
+        kumocut_render::snap_timeline_to_beats(&mut proj, &click_wav, 0.0, 0.25, false).unwrap();
+    assert!(snap.snapped_count >= 1, "snap={snap:?}");
+    let cut0 = proj.video_track[0].out_sec;
+    assert!(
+        (cut0 - 1.0).abs() < 0.05 || (cut0 - 1.5).abs() < 0.05,
+        "cut0={cut0}"
+    );
+
+    // 3. Test KaraokePop ASS output generates chunk-timed color & pop overrides
+    let sid = proj
+        .add_subtitle(
+            0.0,
+            2.4,
+            "AI 剪辑真的能让所有人做出好作品",
+            SubtitleStyle::Default,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    proj.set_subtitle_animation(&sid, kumocut_timeline::SubtitleAnimation::KaraokePop)
+        .unwrap();
+    let ass = kumocut_timeline::generate_ass(&proj, None);
+    assert!(
+        ass.contains("&H38D8FF&"),
+        "missing karaoke active color: {ass}"
+    );
+    assert!(
+        ass.contains("\\fscx112\\fscy112"),
+        "missing karaoke pop scale: {ass}"
+    );
+}

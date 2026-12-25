@@ -623,6 +623,7 @@ pub enum SubtitleAnimation {
     SlideUp,
     KineticPop,
     Typewriter,
+    KaraokePop,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -888,6 +889,34 @@ pub enum VectorOverlayKind {
         label: String,
         #[serde(default = "default_accent_color")]
         accent_color: String,
+    },
+    ChapterBar {
+        chapters: Vec<String>,
+        #[serde(default)]
+        active_index: usize,
+        #[serde(default = "default_accent_color")]
+        accent_color: String,
+        #[serde(default)]
+        theme: WeChatTheme,
+    },
+    CompareLabel {
+        left_label: String,
+        right_label: String,
+        #[serde(default = "default_accent_color")]
+        accent_color: String,
+        #[serde(default)]
+        theme: WeChatTheme,
+    },
+    QuoteCard {
+        quote: String,
+        #[serde(default)]
+        author: String,
+        #[serde(default)]
+        badge: Option<String>,
+        #[serde(default = "default_accent_color")]
+        accent_color: String,
+        #[serde(default)]
+        theme: WeChatTheme,
     },
 }
 
