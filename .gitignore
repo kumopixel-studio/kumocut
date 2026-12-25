@@ -6,6 +6,9 @@
 *.png
 !crates/kumocut-ui/icons/*.png
 *.history.json
+*.preview.json
+*.lock
+kumocut-workspace.timeline.json
 *.ass
 local-packs/
 .DS_Store

@@ -13,7 +13,7 @@ use kumocut_timeline::{
     FitMode, ProjectPreset, SubtitlePosition, SubtitleStyle, TimelineProject, load_preview_state,
     load_project, push_undo_snapshot, save_project, touch_preview_state, update_project_locked,
 };
-use kumocut_ui::SharedPreviewSession;
+use kumocut_ui::{SharedPreviewSession, ensure_project_exists};
 
 fn create_synthetic_video(path: &Path) {
     let status = Command::new("ffmpeg")
@@ -328,4 +328,34 @@ fn concurrent_human_markers_and_ai_edits_lose_no_updates() {
         Some(expected_url.as_str()),
         "ui_control_url must never be clobbered by concurrent updates"
     );
+}
+
+#[test]
+fn ensure_project_exists_creates_missing_project_and_preserves_existing() {
+    let dir = TempDir::new().unwrap();
+    let project_path = dir.path().join("my_drama.timeline.json");
+
+    let created = ensure_project_exists(&project_path).unwrap();
+    assert!(created);
+    assert!(project_path.exists());
+
+    let project = load_project(&project_path).unwrap();
+    assert_eq!(project.name, "my_drama");
+    assert_eq!(project.canvas.width, 1080);
+    assert_eq!(project.canvas.height, 1920);
+
+    // Must open cleanly in SharedPreviewSession right away
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    assert_eq!(session.snapshot().project.name, "my_drama");
+    drop(session);
+
+    // Mutate project, then ensure_project_exists must NOT overwrite it
+    let mut modified = load_project(&project_path).unwrap();
+    modified.name = "custom_existing_name".to_string();
+    save_project(&project_path, &modified).unwrap();
+
+    let created_again = ensure_project_exists(&project_path).unwrap();
+    assert!(!created_again);
+    let reloaded = load_project(&project_path).unwrap();
+    assert_eq!(reloaded.name, "custom_existing_name");
 }

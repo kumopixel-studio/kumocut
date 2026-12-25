@@ -3,6 +3,7 @@ pub mod session;
 use std::path::Path;
 use std::sync::Arc;
 
+use kumocut_timeline::{ProjectPreset, TimelineProject, save_project, with_project_lock};
 use tauri::{Emitter, State};
 
 pub use session::{SessionSnapshot, SharedPreviewSession, UiError};
@@ -61,8 +62,43 @@ fn remove_marker(
     Ok(session.snapshot())
 }
 
+/// Ensures a timeline project exists at `project_path`, creating a fresh default
+/// `short-drama-9x16` project under `<project>.lock` if it does not.
+/// Returns `Ok(true)` if a new project was created, or `Ok(false)` if it already existed.
+pub fn ensure_project_exists(project_path: &Path) -> Result<bool, UiError> {
+    let created = with_project_lock(project_path, || {
+        if project_path.exists() {
+            return Ok(false);
+        }
+        let stem = project_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("kumocut-workspace");
+        let name = stem.strip_suffix(".timeline").unwrap_or(stem);
+        let name = if name.trim().is_empty() {
+            "kumocut-workspace"
+        } else {
+            name
+        };
+        let project = TimelineProject::new_with_preset(name, ProjectPreset::ShortDrama9x16);
+        save_project(project_path, &project)?;
+        Ok(true)
+    })?;
+    Ok(created)
+}
+
 /// Launches the Tauri v2 collaborative preview window for `project_path`.
 pub fn launch_preview_window(project_path: &Path) -> Result<(), UiError> {
+    let created = ensure_project_exists(project_path)?;
+    if created {
+        eprintln!(
+            "kumocut-ui: created new project at {}",
+            project_path.display()
+        );
+    } else {
+        eprintln!("kumocut-ui: opening project {}", project_path.display());
+    }
+
     let session = Arc::new(SharedPreviewSession::open(project_path)?);
     let session_for_setup = Arc::clone(&session);
 

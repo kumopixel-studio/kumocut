@@ -4,7 +4,15 @@ use std::process::ExitCode;
 
 use kumocut_ui::launch_preview_window;
 
-fn parse_project_arg() -> Result<PathBuf, String> {
+const DEFAULT_PROJECT_PATH: &str = "kumocut-workspace.timeline.json";
+const USAGE: &str = "Usage: kumocut-ui [--project <path/to/project.timeline.json>]";
+
+enum CliAction {
+    Help,
+    Launch(PathBuf),
+}
+
+fn parse_project_arg() -> Result<CliAction, String> {
     let mut args = env::args_os().skip(1);
     let mut project: Option<PathBuf> = None;
 
@@ -13,24 +21,31 @@ fn parse_project_arg() -> Result<PathBuf, String> {
         if s == "--project" || s == "-p" {
             let next = args
                 .next()
-                .ok_or_else(|| "missing path after --project".to_string())?;
+                .ok_or_else(|| format!("missing path after {s}\n{USAGE}"))?;
             project = Some(PathBuf::from(next));
         } else if s == "--help" || s == "-h" {
-            return Err(
-                "Usage: kumocut-ui [--project <path/to/project.timeline.json>]".to_string(),
-            );
+            return Ok(CliAction::Help);
+        } else if s.starts_with('-') {
+            return Err(format!("unknown flag: {s}\n{USAGE}"));
         } else if project.is_none() {
             project = Some(PathBuf::from(arg));
+        } else {
+            return Err(format!("unexpected extra argument: {s}\n{USAGE}"));
         }
     }
 
-    project
-        .ok_or_else(|| "Usage: kumocut-ui [--project <path/to/project.timeline.json>]".to_string())
+    Ok(CliAction::Launch(
+        project.unwrap_or_else(|| PathBuf::from(DEFAULT_PROJECT_PATH)),
+    ))
 }
 
 fn main() -> ExitCode {
     let project_path = match parse_project_arg() {
-        Ok(p) => p,
+        Ok(CliAction::Help) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(CliAction::Launch(p)) => p,
         Err(msg) => {
             eprintln!("{msg}");
             return ExitCode::FAILURE;
