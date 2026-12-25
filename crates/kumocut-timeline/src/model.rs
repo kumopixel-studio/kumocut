@@ -149,6 +149,9 @@ pub struct VideoClip {
     pub mute: bool,
     #[serde(default)]
     pub fit_mode: FitMode,
+    /// Playback speed multiplier (`0.25..=4.0`, default `1.0`).
+    #[serde(default = "default_clip_speed")]
+    pub speed: f64,
     /// J-Cut: start this clip's audio before its visual cut (in seconds, >= 0).
     #[serde(default)]
     pub audio_lead_sec: f64,
@@ -163,9 +166,21 @@ fn default_video_volume() -> f32 {
     1.0
 }
 
+fn default_clip_speed() -> f64 {
+    1.0
+}
+
 impl VideoClip {
+    pub fn effective_speed(&self) -> f64 {
+        if self.speed.is_finite() && self.speed > 0.0 {
+            self.speed.clamp(0.25, 4.0)
+        } else {
+            1.0
+        }
+    }
+
     pub fn duration_sec(&self) -> f64 {
-        (self.out_sec - self.in_sec).max(0.0)
+        (self.out_sec - self.in_sec).max(0.0) / self.effective_speed()
     }
 }
 

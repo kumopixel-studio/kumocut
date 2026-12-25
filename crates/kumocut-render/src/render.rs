@@ -33,6 +33,8 @@ pub struct RenderOptions {
     pub preset: String,
     pub font_name: Option<String>,
     pub backend: RenderBackend,
+    /// Optional master loudness normalization target (e.g. `-14.0` LUFS for short video).
+    pub target_lufs: Option<f64>,
 }
 
 impl Default for RenderOptions {
@@ -43,6 +45,7 @@ impl Default for RenderOptions {
             preset: "veryfast".to_string(),
             font_name: None,
             backend: RenderBackend::Auto,
+            target_lufs: None,
         }
     }
 }
@@ -125,7 +128,8 @@ pub fn render_frame_rgba(
     for &i in &active_video_indices {
         let clip = &project.video_track[i];
         let local_t = (time_sec - spans[i].timeline_start_sec).max(0.0);
-        let source_t = (clip.in_sec + local_t).clamp(clip.in_sec, (clip.out_sec - 0.001).max(0.0));
+        let source_t = (clip.in_sec + local_t * clip.effective_speed())
+            .clamp(clip.in_sec, (clip.out_sec - 0.001).max(0.0));
         let key = format!("__vclip_{i}");
         let (rgba, sw, sh) = decode_single_frame_rgba(Path::new(&clip.source), source_t)?;
         decoded_sources.insert(key.clone(), (rgba, sw, sh));
@@ -371,6 +375,12 @@ fn render_project_ffmpeg(
         let idx = clip_input_indices[i];
         let v_lbl = format!("v{i}");
         let clip_dur = clip.duration_sec().max(0.01);
+        let speed = clip.effective_speed();
+        let setpts_expr = if (speed - 1.0).abs() > 1e-4 {
+            format!("setpts=(PTS-STARTPTS)/{speed:.6}")
+        } else {
+            "setpts=PTS-STARTPTS".to_string()
+        };
         let scale_chain = match clip.fit_mode {
             FitMode::Cover => {
                 format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}")
@@ -394,14 +404,14 @@ fn render_project_ffmpeg(
 
         if !has_spatial_or_opacity_kf {
             filter_parts.push(format!(
-                "[{idx}:v]trim=start={:.4}:end={:.4},setpts=PTS-STARTPTS,{scale_chain},setsar=1,fps={fps:.4},format=yuv420p[{v_lbl}]",
+                "[{idx}:v]trim=start={:.4}:end={:.4},{setpts_expr},{scale_chain},setsar=1,fps={fps:.4},format=yuv420p[{v_lbl}]",
                 clip.in_sec, clip.out_sec
             ));
         } else {
             let fg_lbl = format!("vfg{i}");
             let bg_lbl = format!("vbg{i}");
             let mut fg_chain = format!(
-                "[{idx}:v]trim=start={:.4}:end={:.4},setpts=PTS-STARTPTS,{scale_chain},setsar=1,fps={fps:.4}",
+                "[{idx}:v]trim=start={:.4}:end={:.4},{setpts_expr},{scale_chain},setsar=1,fps={fps:.4}",
                 clip.in_sec, clip.out_sec
             );
             if let Some(r_expr) = rot_kf {
@@ -623,8 +633,10 @@ fn render_project_ffmpeg(
                 None => format!("volume={:.4}", ov.volume),
             };
             filter_parts.push(format!(
-                "[{idx}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,{vol_filter},aformat=sample_rates=48000:channel_layouts=stereo,adelay={delay_ms}:all=1,apad,atrim=0:{total_dur:.4},asetpts=PTS-STARTPTS[{ova_lbl}]",
-                ov.in_sec, ov.out_sec
+                "[{idx}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,{vol_filter},aformat=sample_rates=48000:channel_layouts=stereo,{}[{ova_lbl}]",
+                ov.in_sec,
+                ov.out_sec,
+                delay_pad_trim_suffix(delay_ms, total_dur)
             ));
             overlay_audio_labels.push(ova_lbl.clone());
             track_id_audio_sources.insert(ov.id.clone(), ova_lbl);
@@ -781,8 +793,9 @@ fn render_project_ffmpeg(
             None => format!("atrim=start={eff_trim_start_sec:.4}"),
         };
         filter_parts.push(format!(
-            "[{idx}:a]{trim_expr},asetpts=PTS-STARTPTS,volume={:.2}dB,aformat=sample_rates=48000:channel_layouts=stereo,adelay={delay_ms}:all=1,apad,atrim=0:{total_dur:.4},asetpts=PTS-STARTPTS[{lbl}]",
-            sfx.volume_db
+            "[{idx}:a]{trim_expr},asetpts=PTS-STARTPTS,volume={:.2}dB,aformat=sample_rates=48000:channel_layouts=stereo,{}[{lbl}]",
+            sfx.volume_db,
+            delay_pad_trim_suffix(delay_ms, total_dur)
         ));
         sfx_audio_labels.push(lbl.clone());
         track_id_audio_sources.insert(sfx.id.clone(), lbl);
@@ -791,6 +804,7 @@ fn render_project_ffmpeg(
     append_audio_mix_and_ducking(
         project,
         total_dur,
+        opts.target_lufs,
         &bgm_input_indices,
         &sfx_audio_labels,
         &overlay_audio_labels,
@@ -862,7 +876,13 @@ struct RawFrameStream {
 }
 
 impl RawFrameStream {
-    fn spawn(source: &Path, in_sec: f64, dur_sec: f64, fps: f64) -> Result<Self, RenderError> {
+    fn spawn(
+        source: &Path,
+        in_sec: f64,
+        src_dur_sec: f64,
+        speed: f64,
+        fps: f64,
+    ) -> Result<Self, RenderError> {
         let info = probe_media(source)?;
         let width = info.width.ok_or_else(|| {
             RenderError::Probe(format!(
@@ -877,6 +897,11 @@ impl RawFrameStream {
             ))
         })?;
         let frame_bytes = (width as usize) * (height as usize) * 4;
+        let vf = if (speed - 1.0).abs() > 1e-4 {
+            format!("setpts=(PTS-STARTPTS)/{speed:.6},fps={fps:.4}")
+        } else {
+            format!("fps={fps:.4}")
+        };
 
         let mut child = Command::new("ffmpeg")
             .args([
@@ -885,11 +910,11 @@ impl RawFrameStream {
                 "-ss",
                 &format!("{in_sec:.4}"),
                 "-t",
-                &format!("{dur_sec:.4}"),
+                &format!("{src_dur_sec:.4}"),
                 "-i",
                 &source.to_string_lossy(),
                 "-vf",
-                &format!("fps={fps:.4}"),
+                &vf,
                 "-f",
                 "rawvideo",
                 "-pix_fmt",
@@ -976,7 +1001,7 @@ fn render_project_gpu(
 
     let temp_dir = TempDir::new()?;
     let audio_wav = temp_dir.path().join("gpu_audio.wav");
-    render_audio_mix_wav(project, total_dur, &audio_wav)?;
+    render_audio_mix_wav(project, total_dur, opts.target_lufs, &audio_wav)?;
 
     let mut gpu = GpuRenderer::new_headless()?;
     let mut text_renderer = TextRenderer::new();
@@ -985,10 +1010,12 @@ fn render_project_gpu(
     let mut clip_streams = Vec::with_capacity(project.video_track.len());
     let mut work_proj = project.clone();
     for (i, clip) in project.video_track.iter().enumerate() {
+        let src_dur = (clip.out_sec - clip.in_sec).max(0.05);
         let stream = RawFrameStream::spawn(
             Path::new(&clip.source),
             clip.in_sec,
-            clip.duration_sec().max(0.05),
+            src_dur,
+            clip.effective_speed(),
             fps,
         )?;
         clip_streams.push(stream);
@@ -1001,6 +1028,7 @@ fn render_project_gpu(
             Path::new(&ov.source),
             ov.in_sec,
             ov.duration_sec().max(0.05),
+            1.0,
             fps,
         )?;
         ov_streams.push(stream);
@@ -1194,6 +1222,7 @@ fn render_project_gpu(
 fn render_audio_mix_wav(
     project: &TimelineProject,
     total_dur: f64,
+    target_lufs: Option<f64>,
     out_wav: &Path,
 ) -> Result<(), RenderError> {
     let mut args: Vec<String> = Vec::new();
@@ -1310,8 +1339,9 @@ fn render_audio_mix_wav(
             None => format!("atrim=start={eff_trim_start_sec:.4}"),
         };
         filter_parts.push(format!(
-            "[{idx}:a]{trim_expr},asetpts=PTS-STARTPTS,volume={:.2}dB,aformat=sample_rates=48000:channel_layouts=stereo,adelay={delay_ms}:all=1,apad,atrim=0:{total_dur:.4},asetpts=PTS-STARTPTS[{lbl}]",
-            sfx.volume_db
+            "[{idx}:a]{trim_expr},asetpts=PTS-STARTPTS,volume={:.2}dB,aformat=sample_rates=48000:channel_layouts=stereo,{}[{lbl}]",
+            sfx.volume_db,
+            delay_pad_trim_suffix(delay_ms, total_dur)
         ));
         sfx_audio_labels.push(lbl.clone());
         track_id_audio_sources.insert(sfx.id.clone(), lbl);
@@ -1320,6 +1350,7 @@ fn render_audio_mix_wav(
     append_audio_mix_and_ducking(
         project,
         total_dur,
+        target_lufs,
         &bgm_input_indices,
         &sfx_audio_labels,
         &overlay_audio_labels,
@@ -1350,6 +1381,40 @@ fn render_audio_mix_wav(
 // ---------------------------------------------------------------------------
 // Shared Audio Mix + True Sidechain Ducking Helpers
 // ---------------------------------------------------------------------------
+
+/// Materializes FFmpeg `adelay` into leading zero-samples before `apad`/`atrim` so
+/// FFmpeg 9.1 never collapses the delay offset when resetting PTS.
+fn delay_pad_trim_suffix(delay_ms: u64, total_dur: f64) -> String {
+    if delay_ms > 0 {
+        format!(
+            "adelay={delay_ms}:all=1,aresample=async=1:first_pts=0,apad,atrim=0:{total_dur:.4},asetpts=PTS-STARTPTS"
+        )
+    } else {
+        format!("apad,atrim=0:{total_dur:.4},asetpts=PTS-STARTPTS")
+    }
+}
+
+/// Decomposes any playback speed in `0.25..=4.0` into chained FFmpeg `atempo` filters
+/// (each stage strictly inside `[0.5, 2.0]`).
+fn build_atempo_chain(speed: f64) -> String {
+    let mut rem = speed.clamp(0.25, 4.0);
+    if (rem - 1.0).abs() <= 1e-4 {
+        return String::new();
+    }
+    let mut stages = Vec::new();
+    while rem < 0.5 - 1e-6 {
+        stages.push("atempo=0.5".to_string());
+        rem /= 0.5;
+    }
+    while rem > 2.0 + 1e-6 {
+        stages.push("atempo=2.0".to_string());
+        rem /= 2.0;
+    }
+    if (rem - 1.0).abs() > 1e-4 {
+        stages.push(format!("atempo={rem:.4}"));
+    }
+    stages.join(",")
+}
 
 #[allow(clippy::too_many_arguments)]
 fn build_main_audio_graph(
@@ -1383,8 +1448,14 @@ fn build_main_audio_graph(
                     ),
                     None => format!("volume={:.4}", clip.volume),
                 };
+                let atempo = build_atempo_chain(clip.effective_speed());
+                let atempo_seg = if atempo.is_empty() {
+                    String::new()
+                } else {
+                    format!("{atempo},")
+                };
                 filter_parts.push(format!(
-                    "[{idx}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,{vol_filter},aformat=sample_rates=48000:channel_layouts=stereo[{a_lbl}]",
+                    "[{idx}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,{atempo_seg}{vol_filter},aformat=sample_rates=48000:channel_layouts=stereo[{a_lbl}]",
                     clip.in_sec, clip.out_sec
                 ));
             } else {
@@ -1405,7 +1476,8 @@ fn build_main_audio_graph(
                 let delay_ms = (spans[i].timeline_start_sec * 1000.0).round() as u64;
                 let sc_aligned = format!("sc_clip_{i}");
                 filter_parts.push(format!(
-                    "[{sc_src}]adelay={delay_ms}:all=1,apad,atrim=0:{total_dur:.4},asetpts=PTS-STARTPTS[{sc_aligned}]"
+                    "[{sc_src}]{}[{sc_aligned}]",
+                    delay_pad_trim_suffix(delay_ms, total_dur)
                 ));
                 track_id_audio_sources.insert(clip.id.clone(), sc_aligned);
             }
@@ -1446,20 +1518,21 @@ fn build_main_audio_graph(
             continue;
         }
         let idx = clip_input_indices[i];
+        let speed = clip.effective_speed();
         let lead = clip
             .audio_lead_sec
             .max(0.0)
-            .min(clip.in_sec)
+            .min(clip.in_sec / speed)
             .min(spans[i].timeline_start_sec);
         let lag = clip
             .audio_lag_sec
             .max(0.0)
-            .min((clip_media_durations[i] - clip.out_sec).max(0.0))
+            .min((clip_media_durations[i] - clip.out_sec).max(0.0) / speed)
             .min((total_dur - spans[i].timeline_end_sec).max(0.0));
 
-        let a_in = (clip.in_sec - lead).max(0.0);
-        let a_out = (clip.out_sec + lag).max(a_in + 0.01);
-        let a_dur = a_out - a_in;
+        let a_in = (clip.in_sec - lead * speed).max(0.0);
+        let a_out = (clip.out_sec + lag * speed).max(a_in + 0.01);
+        let a_dur = (a_out - a_in) / speed;
         let a_tl_start = (spans[i].timeline_start_sec - lead).max(0.0);
         let delay_ms = (a_tl_start * 1000.0).round() as u64;
 
@@ -1532,9 +1605,13 @@ fn build_main_audio_graph(
         let mut chain = vec![
             format!("atrim=start={a_in:.4}:end={a_out:.4}"),
             "asetpts=PTS-STARTPTS".to_string(),
-            vol_filter,
-            "aformat=sample_rates=48000:channel_layouts=stereo".to_string(),
         ];
+        let atempo = build_atempo_chain(speed);
+        if !atempo.is_empty() {
+            chain.push(atempo);
+        }
+        chain.push(vol_filter);
+        chain.push("aformat=sample_rates=48000:channel_layouts=stereo".to_string());
         if fade_in_d > 0.001 {
             chain.push(format!("afade=t=in:st=0:d={fade_in_d:.4}"));
         }
@@ -1542,14 +1619,7 @@ fn build_main_audio_graph(
             let st = (a_dur - fade_out_d).max(0.0);
             chain.push(format!("afade=t=out:st={st:.4}:d={fade_out_d:.4}"));
         }
-        if delay_ms > 0 {
-            chain.push(format!(
-                "adelay={delay_ms}:all=1,aresample=async=1:first_pts=0"
-            ));
-        }
-        chain.push("apad".to_string());
-        chain.push(format!("atrim=0:{total_dur:.4}"));
-        chain.push("asetpts=PTS-STARTPTS".to_string());
+        chain.push(delay_pad_trim_suffix(delay_ms, total_dur));
 
         let base_lbl = format!("a_jl_{i}");
         filter_parts.push(format!("[{idx}:a]{}[{base_lbl}]", chain.join(",")));
@@ -1596,9 +1666,11 @@ fn bgm_active_span(bgm: &kumocut_timeline::BgmClip, total_dur: f64) -> Option<(f
     Some((start, end - start))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn append_audio_mix_and_ducking(
     project: &TimelineProject,
     total_dur: f64,
+    target_lufs: Option<f64>,
     bgm_input_indices: &[Option<usize>],
     sfx_audio_labels: &[String],
     overlay_audio_labels: &[String],
@@ -1634,10 +1706,7 @@ fn append_audio_mix_and_ducking(
         }
         chain.push(format!("volume={:.2}dB", bgm.volume_db));
         chain.push("aformat=sample_rates=48000:channel_layouts=stereo".to_string());
-        chain.push(format!("adelay={delay_ms}:all=1"));
-        chain.push("apad".to_string());
-        chain.push(format!("atrim=0:{total_dur:.4}"));
-        chain.push("asetpts=PTS-STARTPTS".to_string());
+        chain.push(delay_pad_trim_suffix(delay_ms, total_dur));
 
         filter_parts.push(format!("[{idx}:a]{}[{lbl}]", chain.join(",")));
         bgm_cur_labels.insert(i, lbl);
@@ -1760,14 +1829,20 @@ fn append_audio_mix_and_ducking(
         }
     }
 
+    let loudnorm_seg = match target_lufs {
+        Some(lufs) if lufs.is_finite() => {
+            format!(",loudnorm=I={:.1}:TP=-1.5:LRA=11", lufs.clamp(-24.0, -8.0))
+        }
+        _ => String::new(),
+    };
     if mix_inputs.len() == 1 {
         filter_parts.push(format!(
-            "{}atrim=0:{total_dur:.4},alimiter=limit=0.86:attack=5:release=60:level=disabled[aout]",
+            "{}atrim=0:{total_dur:.4}{loudnorm_seg},alimiter=limit=0.86:attack=5:release=60:level=disabled[aout]",
             mix_inputs[0]
         ));
     } else {
         filter_parts.push(format!(
-            "{}amix=inputs={}:duration=first:dropout_transition=0:normalize=0,atrim=0:{total_dur:.4},alimiter=limit=0.86:attack=5:release=60:level=disabled[aout]",
+            "{}amix=inputs={}:duration=first:dropout_transition=0:normalize=0,atrim=0:{total_dur:.4}{loudnorm_seg},alimiter=limit=0.86:attack=5:release=60:level=disabled[aout]",
             mix_inputs.join(""),
             mix_inputs.len()
         ));

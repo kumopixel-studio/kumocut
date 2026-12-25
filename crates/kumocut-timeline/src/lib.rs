@@ -17,8 +17,8 @@ pub use model::{
     VideoEffect, WeChatTheme, effective_transition_overlap_sec, evaluate_keyframes,
 };
 pub use ops::{
-    ClipSpan, DuckingParams, OverlayParams, SfxPlacement, TimelineError, TimelineInspection,
-    load_project, save_project,
+    ClipSpan, DuckingParams, OverlayParams, SfxPlacement, TimelineBatchOp, TimelineError,
+    TimelineInspection, load_project, save_project,
 };
 pub use preview_state::{
     PreviewState, load_or_init_preview_state, load_preview_state, mutate_preview_state_locked,

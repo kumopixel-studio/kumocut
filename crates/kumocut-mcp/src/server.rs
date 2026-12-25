@@ -14,17 +14,18 @@ use kumocut_assets::{
 };
 use kumocut_render::{
     AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions, FfmpegWhisperBackend,
-    MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
-    TranscriptImportBackend, WhisperCliBackend, analyze_video, apply_transcript_to_project,
-    audit_audio, auto_cut_into_project, detect_scene_cuts, detect_silence_gaps,
-    download_whisper_model, ensure_ffmpeg, generate_contact_sheet, probe_media, render_project,
-    snap_range_to_cuts, transcribe_media, whisper_model_path,
+    IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
+    TranscriptImportBackend, WhisperCliBackend, analyze_audio_energy, analyze_video,
+    apply_transcript_to_project, audit_audio, auto_cut_into_project, detect_scene_cuts,
+    detect_silence_gaps, download_whisper_model, ensure_ffmpeg, generate_contact_sheet,
+    ingest_media, probe_media, render_project, snap_range_to_cuts, transcribe_media,
+    whisper_model_path,
 };
 use kumocut_timeline::{
     BlendMode, ChromaKeyConfig, DuckingParams, EasingKind, EffectKind, FancyCaptionPreset, FitMode,
     Keyframe, KeyframeProperty, LutConfig, MacroParams, NameplateAlign, OverlayKind, OverlayParams,
-    ProjectPreset, SidechainSource, SubtitlePosition, SubtitleStyle, TimelineError,
-    TimelineProject, TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro,
+    ProjectPreset, SidechainSource, SubtitlePosition, SubtitleStyle, TimelineBatchOp,
+    TimelineError, TimelineProject, TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro,
     load_or_init_preview_state, load_project, mutate_preview_state_locked, push_undo_snapshot,
     redo, save_project, touch_preview_state, undo, with_project_lock,
 };
@@ -530,6 +531,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let fit_mode = parse_fit_mode(opt_str(args, "fit_mode"))?;
             let audio_lead_sec = opt_f64(args, "audio_lead_sec").unwrap_or(0.0);
             let audio_lag_sec = opt_f64(args, "audio_lag_sec").unwrap_or(0.0);
+            let speed = opt_f64(args, "speed").unwrap_or(1.0);
             let snap_cuts = opt_bool(args, "snap_cuts", false);
             let snap_threshold = opt_f64(args, "snap_threshold").unwrap_or(0.25);
             let snap_tolerance_sec = opt_f64(args, "snap_tolerance_sec").unwrap_or(0.40);
@@ -541,8 +543,17 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             };
             let (id, inspection) = mutate_project(project_path, |p| {
                 let id = p.add_video_clip(source, eff_in, eff_out, volume, mute, fit_mode)?;
-                if audio_lead_sec > 0.0 || audio_lag_sec > 0.0 {
-                    p.set_clip_audio_overlap(&id, audio_lead_sec, audio_lag_sec)?;
+                if (speed - 1.0).abs() > 1e-6 || audio_lead_sec > 0.0 || audio_lag_sec > 0.0 {
+                    p.update_video_clip(
+                        &id,
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(speed),
+                        Some(audio_lead_sec),
+                        Some(audio_lag_sec),
+                    )?;
                 }
                 Ok(id)
             })?;
@@ -550,11 +561,95 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 "added_id": id,
                 "in_sec": eff_in,
                 "out_sec": eff_out,
+                "speed": speed,
                 "snapped": snap_cuts,
                 "audio_lead_sec": audio_lead_sec,
                 "audio_lag_sec": audio_lag_sec,
                 "timeline": inspection
             }))
+        }
+        "timeline_update_clip" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let id = req_str(args, "id")?;
+            let in_sec = opt_f64(args, "in_sec");
+            let out_sec = opt_f64(args, "out_sec");
+            let volume = opt_f64(args, "volume").map(|v| v as f32);
+            let mute = args.get("mute").and_then(Value::as_bool);
+            let speed = opt_f64(args, "speed");
+            let audio_lead_sec = opt_f64(args, "audio_lead_sec");
+            let audio_lag_sec = opt_f64(args, "audio_lag_sec");
+            let (_, inspection) = mutate_project(project_path, |p| {
+                p.update_video_clip(
+                    id,
+                    in_sec,
+                    out_sec,
+                    volume,
+                    mute,
+                    speed,
+                    audio_lead_sec,
+                    audio_lag_sec,
+                )?;
+                Ok(())
+            })?;
+            Ok(json!({ "updated_id": id, "timeline": inspection }))
+        }
+        "timeline_update_bgm" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let id = req_str(args, "id")?;
+            let start_sec = opt_f64(args, "start_sec");
+            let clear_end = opt_bool(args, "clear_end", false);
+            let end_sec = if clear_end {
+                Some(None)
+            } else {
+                opt_f64(args, "end_sec").map(Some)
+            };
+            let volume_db = opt_f64(args, "volume_db").map(|v| v as f32);
+            let fade_in_sec = opt_f64(args, "fade_in_sec");
+            let fade_out_sec = opt_f64(args, "fade_out_sec");
+            let loop_audio = args.get("loop_audio").and_then(Value::as_bool);
+            let (_, inspection) = mutate_project(project_path, |p| {
+                p.update_bgm(
+                    id,
+                    start_sec,
+                    end_sec,
+                    volume_db,
+                    fade_in_sec,
+                    fade_out_sec,
+                    loop_audio,
+                )?;
+                Ok(())
+            })?;
+            Ok(json!({ "updated_id": id, "timeline": inspection }))
+        }
+        "timeline_update_subtitle" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let id = req_str(args, "id")?;
+            let text = opt_str(args, "text").map(ToString::to_string);
+            let start_sec = opt_f64(args, "start_sec");
+            let end_sec = opt_f64(args, "end_sec");
+            let style = match opt_str(args, "style") {
+                Some(s) => Some(parse_subtitle_style(Some(s))?),
+                None => None,
+            };
+            let position = match opt_str(args, "position") {
+                Some(s) => Some(parse_subtitle_position(Some(s))?),
+                None => None,
+            };
+            let (_, inspection) = mutate_project(project_path, |p| {
+                p.update_subtitle(id, text, start_sec, end_sec, style, position)?;
+                Ok(())
+            })?;
+            Ok(json!({ "updated_id": id, "timeline": inspection }))
+        }
+        "timeline_batch" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let ops_val = args
+                .get("ops")
+                .ok_or_else(|| anyhow!("missing required field 'ops'"))?;
+            let ops: Vec<TimelineBatchOp> = serde_json::from_value(ops_val.clone())
+                .context("failed to parse 'ops' as Vec<TimelineBatchOp>")?;
+            let (ids, inspection) = mutate_project(project_path, |p| Ok(p.apply_batch(&ops)?))?;
+            Ok(json!({ "applied_count": ops.len(), "ids": ids, "timeline": inspection }))
         }
         "timeline_set_audio_overlap" => {
             let project_path = Path::new(req_str(args, "project")?);
@@ -1227,8 +1322,34 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             if let Some(font) = opt_str(args, "font_name") {
                 opts.font_name = Some(font.to_string());
             }
+            if let Some(lufs) = opt_f64(args, "target_lufs") {
+                opts.target_lufs = Some(lufs);
+            }
             opts.backend = parse_render_backend(opt_str(args, "backend"))?;
             Ok(serde_json::to_value(render_project(&project, &opts)?)?)
+        }
+        "media_ingest" => {
+            let input = Path::new(req_str(args, "input")?);
+            let out_dir = Path::new(req_str(args, "out_dir")?);
+            let opts = IngestOptions {
+                max_width: opt_u32(args, "max_width", 1920),
+                fps: opt_f64(args, "fps").or(Some(30.0)),
+                crf: opt_u32(args, "crf", 21).min(40) as u8,
+                proxy_width: args
+                    .get("proxy_width")
+                    .and_then(Value::as_u64)
+                    .map(|v| v as u32),
+                audio_mp3_preview: opt_bool(args, "audio_mp3_preview", false),
+            };
+            Ok(serde_json::to_value(ingest_media(input, out_dir, &opts)?)?)
+        }
+        "audit_beats" => {
+            let media = Path::new(req_str(args, "media")?);
+            let window_sec = opt_f64(args, "window_sec").unwrap_or(0.5);
+            let top_peaks = opt_u32(args, "top_peaks", 8) as usize;
+            Ok(serde_json::to_value(analyze_audio_energy(
+                media, window_sec, top_peaks,
+            )?)?)
         }
         "video_analyze" => {
             let media = Path::new(req_str(args, "media")?);
@@ -1301,6 +1422,7 @@ fn tool_definitions() -> Value {
                     "volume": { "type": "number" },
                     "mute": { "type": "boolean" },
                     "fit_mode": { "type": "string", "enum": ["cover", "contain"] },
+                    "speed": { "type": "number" },
                     "audio_lead_sec": { "type": "number" },
                     "audio_lag_sec": { "type": "number" },
                     "snap_cuts": { "type": "boolean" },
@@ -1308,6 +1430,73 @@ fn tool_definitions() -> Value {
                     "snap_tolerance_sec": { "type": "number" }
                 },
                 "required": ["project", "source", "in_sec", "out_sec"]
+            }
+        }),
+        json!({
+            "name": "timeline_update_clip",
+            "description": "Update an existing video clip in place (trim, volume, mute, speed 0.25-4.0, J/L-Cut audio overlap).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "id": { "type": "string" },
+                    "in_sec": { "type": "number" },
+                    "out_sec": { "type": "number" },
+                    "volume": { "type": "number" },
+                    "mute": { "type": "boolean" },
+                    "speed": { "type": "number" },
+                    "audio_lead_sec": { "type": "number" },
+                    "audio_lag_sec": { "type": "number" }
+                },
+                "required": ["project", "id"]
+            }
+        }),
+        json!({
+            "name": "timeline_update_bgm",
+            "description": "Update an existing BGM clip in place (timing, gain dB, fades, loop).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "id": { "type": "string" },
+                    "start_sec": { "type": "number" },
+                    "end_sec": { "type": "number" },
+                    "clear_end": { "type": "boolean" },
+                    "volume_db": { "type": "number" },
+                    "fade_in_sec": { "type": "number" },
+                    "fade_out_sec": { "type": "number" },
+                    "loop_audio": { "type": "boolean" }
+                },
+                "required": ["project", "id"]
+            }
+        }),
+        json!({
+            "name": "timeline_update_subtitle",
+            "description": "Update an existing subtitle's text, timing, style, or position in place.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "id": { "type": "string" },
+                    "text": { "type": "string" },
+                    "start_sec": { "type": "number" },
+                    "end_sec": { "type": "number" },
+                    "style": { "type": "string", "enum": ["default", "punch", "title-card"] },
+                    "position": { "type": "string", "enum": ["bottom", "center", "top"] }
+                },
+                "required": ["project", "id"]
+            }
+        }),
+        json!({
+            "name": "timeline_batch",
+            "description": "Apply an array of declarative TimelineBatchOp edits in one atomic save and undo snapshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "ops": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["project", "ops"]
             }
         }),
         json!({
@@ -1848,9 +2037,40 @@ fn tool_definitions() -> Value {
                     "crf": { "type": "integer" },
                     "preset": { "type": "string" },
                     "font_name": { "type": "string" },
-                    "backend": { "type": "string", "enum": ["auto", "ffmpeg", "gpu"] }
+                    "backend": { "type": "string", "enum": ["auto", "ffmpeg", "gpu"] },
+                    "target_lufs": { "type": "number" }
                 },
                 "required": ["project", "out"]
+            }
+        }),
+        json!({
+            "name": "media_ingest",
+            "description": "Normalize video (.webm, AV1, VP9) into H.264/AAC MP4 (+ optional proxy) or audio (.ogg, .flac) into 48kHz WAV (+ optional MP3 preview).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "out_dir": { "type": "string" },
+                    "max_width": { "type": "integer" },
+                    "fps": { "type": "number" },
+                    "crf": { "type": "integer" },
+                    "proxy_width": { "type": "integer" },
+                    "audio_mp3_preview": { "type": "boolean" }
+                },
+                "required": ["input", "out_dir"]
+            }
+        }),
+        json!({
+            "name": "audit_beats",
+            "description": "Analyze audio/BGM energy curve, climax timestamp, spaced beat/drop peaks, and recommended gain dB.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "string" },
+                    "window_sec": { "type": "number" },
+                    "top_peaks": { "type": "integer" }
+                },
+                "required": ["media"]
             }
         }),
         json!({

@@ -364,7 +364,9 @@
       activeVideoKey = clip.id + "|" + wantUrl;
       els.liveVideo.src = wantUrl;
     }
-    const localT = Math.max(clip.in_sec, Math.min(clip.out_sec, clip.in_sec + (t - clip.timeline_start_sec)));
+    const spd = Number(clip.speed) > 0 ? Number(clip.speed) : 1.0;
+    const localT = Math.max(clip.in_sec, Math.min(clip.out_sec, clip.in_sec + (t - clip.timeline_start_sec) * spd));
+    els.liveVideo.playbackRate = Math.min(4.0, Math.max(0.25, spd));
     els.liveVideo.muted = Boolean(clip.mute);
     els.liveVideo.volume = Math.min(1, Math.max(0, masterVolume * (Number(clip.volume) || 1)));
 
@@ -652,7 +654,8 @@
         thumbs.className = "blk-thumbs";
         const thumbCount = Math.min(12, Math.max(1, Math.ceil(clipW / 44)));
         for (let i = 0; i < thumbCount; i++) {
-          const tSample = clip.in_sec + ((i + 0.5) / thumbCount) * clip.duration_sec;
+          const srcSpan = Math.max(0.05, clip.out_sec - clip.in_sec);
+          const tSample = clip.in_sec + ((i + 0.5) / thumbCount) * srcSpan;
           const img = document.createElement("img");
           img.loading = "lazy";
           img.src = thumbUrl(clip.source, tSample, 96);

@@ -41,6 +41,210 @@ pub enum TimelineError {
     NothingToRedo,
 }
 
+fn default_clip_speed_val() -> f64 {
+    1.0
+}
+
+fn default_batch_volume() -> f32 {
+    1.0
+}
+
+fn default_batch_sfx_db() -> f32 {
+    -6.0
+}
+
+fn default_batch_bgm_db() -> f32 {
+    -18.0
+}
+
+fn default_batch_true() -> bool {
+    true
+}
+
+fn default_batch_fade_in() -> f64 {
+    0.3
+}
+
+fn default_batch_fade_out() -> f64 {
+    0.5
+}
+
+fn default_batch_threshold_db() -> f32 {
+    -28.0
+}
+
+fn default_batch_ratio() -> f32 {
+    6.0
+}
+
+fn default_batch_attack_ms() -> f64 {
+    20.0
+}
+
+fn default_batch_release_ms() -> f64 {
+    250.0
+}
+
+fn default_batch_duck_db() -> f32 {
+    -12.0
+}
+
+fn default_batch_author() -> String {
+    "ai".to_string()
+}
+
+/// Declarative timeline mutation operation applied atomically via `TimelineProject::apply_batch`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum TimelineBatchOp {
+    AddClip {
+        source: String,
+        in_sec: f64,
+        out_sec: f64,
+        #[serde(default = "default_batch_volume")]
+        volume: f32,
+        #[serde(default)]
+        mute: bool,
+        #[serde(default)]
+        fit_mode: FitMode,
+        #[serde(default = "default_clip_speed_val")]
+        speed: f64,
+        #[serde(default)]
+        audio_lead_sec: f64,
+        #[serde(default)]
+        audio_lag_sec: f64,
+    },
+    UpdateClip {
+        id: String,
+        #[serde(default)]
+        in_sec: Option<f64>,
+        #[serde(default)]
+        out_sec: Option<f64>,
+        #[serde(default)]
+        volume: Option<f32>,
+        #[serde(default)]
+        mute: Option<bool>,
+        #[serde(default)]
+        speed: Option<f64>,
+        #[serde(default)]
+        audio_lead_sec: Option<f64>,
+        #[serde(default)]
+        audio_lag_sec: Option<f64>,
+    },
+    SplitClip {
+        id: String,
+        offset_sec: f64,
+    },
+    AddTransition {
+        after_clip_index: usize,
+        kind: TransitionKind,
+        duration_sec: f64,
+    },
+    AddSfx {
+        source: String,
+        at_sec: f64,
+        #[serde(default)]
+        hit_point_sec: f64,
+        #[serde(default)]
+        trim_start_sec: f64,
+        #[serde(default)]
+        duration_sec: Option<f64>,
+        #[serde(default = "default_batch_sfx_db")]
+        volume_db: f32,
+        #[serde(default)]
+        asset_id: Option<String>,
+    },
+    AddBgm {
+        source: String,
+        #[serde(default)]
+        start_sec: f64,
+        #[serde(default)]
+        end_sec: Option<f64>,
+        #[serde(default = "default_batch_bgm_db")]
+        volume_db: f32,
+        #[serde(default = "default_batch_true")]
+        loop_audio: bool,
+        #[serde(default = "default_batch_fade_in")]
+        fade_in_sec: f64,
+        #[serde(default = "default_batch_fade_out")]
+        fade_out_sec: f64,
+        #[serde(default)]
+        asset_id: Option<String>,
+    },
+    UpdateBgm {
+        id: String,
+        #[serde(default)]
+        start_sec: Option<f64>,
+        #[serde(default)]
+        end_sec: Option<f64>,
+        #[serde(default)]
+        clear_end: bool,
+        #[serde(default)]
+        volume_db: Option<f32>,
+        #[serde(default)]
+        fade_in_sec: Option<f64>,
+        #[serde(default)]
+        fade_out_sec: Option<f64>,
+        #[serde(default)]
+        loop_audio: Option<bool>,
+    },
+    AddDucking {
+        #[serde(default)]
+        target_bgm_id: Option<String>,
+        #[serde(default)]
+        sidechain_source: SidechainSource,
+        #[serde(default = "default_batch_threshold_db")]
+        threshold_db: f32,
+        #[serde(default = "default_batch_ratio")]
+        ratio: f32,
+        #[serde(default = "default_batch_attack_ms")]
+        attack_ms: f64,
+        #[serde(default = "default_batch_release_ms")]
+        release_ms: f64,
+        #[serde(default = "default_batch_duck_db")]
+        duck_depth_db: f32,
+    },
+    AddSubtitle {
+        start_sec: f64,
+        end_sec: f64,
+        text: String,
+        #[serde(default)]
+        style: SubtitleStyle,
+        #[serde(default)]
+        position: SubtitlePosition,
+    },
+    UpdateSubtitle {
+        id: String,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        start_sec: Option<f64>,
+        #[serde(default)]
+        end_sec: Option<f64>,
+        #[serde(default)]
+        style: Option<SubtitleStyle>,
+        #[serde(default)]
+        position: Option<SubtitlePosition>,
+    },
+    AddEffect {
+        start_sec: f64,
+        kind: EffectKind,
+    },
+    AddMarker {
+        time_sec: f64,
+        label: String,
+        #[serde(default = "default_batch_author")]
+        author: String,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        note: Option<String>,
+    },
+    Remove {
+        id: String,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ClipSpan {
     pub id: String,
@@ -53,6 +257,8 @@ pub struct ClipSpan {
     pub volume: f32,
     pub mute: bool,
     pub fit_mode: FitMode,
+    #[serde(default = "default_clip_speed_val")]
+    pub speed: f64,
     #[serde(default)]
     pub audio_lead_sec: f64,
     #[serde(default)]
@@ -235,6 +441,7 @@ impl TimelineProject {
                 volume: clip.volume,
                 mute: clip.mute,
                 fit_mode: clip.fit_mode,
+                speed: clip.effective_speed(),
                 audio_lead_sec: clip.audio_lead_sec,
                 audio_lag_sec: clip.audio_lag_sec,
             };
@@ -278,6 +485,7 @@ impl TimelineProject {
             volume,
             mute,
             fit_mode,
+            speed: 1.0,
             audio_lead_sec: 0.0,
             audio_lag_sec: 0.0,
             keyframes: Vec::new(),
@@ -305,7 +513,8 @@ impl TimelineProject {
             });
         }
 
-        let split_at = self.video_track[idx].in_sec + offset_in_clip_sec;
+        let split_at = self.video_track[idx].in_sec
+            + offset_in_clip_sec * self.video_track[idx].effective_speed();
         let original = self.video_track[idx].clone();
         let right_id = self.alloc_id("v");
 
@@ -838,6 +1047,358 @@ impl TimelineProject {
         clip.audio_lead_sec = audio_lead_sec;
         clip.audio_lag_sec = audio_lag_sec;
         Ok(())
+    }
+
+    /// Partially updates a video clip in place (trim bounds, audio gain/mute, speed, J/L-Cut).
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_video_clip(
+        &mut self,
+        clip_id: &str,
+        in_sec: Option<f64>,
+        out_sec: Option<f64>,
+        volume: Option<f32>,
+        mute: Option<bool>,
+        speed: Option<f64>,
+        audio_lead_sec: Option<f64>,
+        audio_lag_sec: Option<f64>,
+    ) -> Result<(), TimelineError> {
+        let clip = self
+            .video_track
+            .iter_mut()
+            .find(|c| c.id == clip_id)
+            .ok_or_else(|| TimelineError::ItemNotFound(clip_id.to_string()))?;
+        let new_in = in_sec.unwrap_or(clip.in_sec);
+        let new_out = out_sec.unwrap_or(clip.out_sec);
+        if !new_in.is_finite() || !new_out.is_finite() || new_in < 0.0 || new_out <= new_in {
+            return Err(TimelineError::InvalidClipRange {
+                in_sec: new_in,
+                out_sec: new_out,
+            });
+        }
+        if let Some(v) = volume {
+            if !v.is_finite() || v < 0.0 {
+                return Err(TimelineError::InvalidParam(
+                    "volume must be finite and non-negative".to_string(),
+                ));
+            }
+            clip.volume = v;
+        }
+        if let Some(m) = mute {
+            clip.mute = m;
+        }
+        if let Some(s) = speed {
+            if !s.is_finite() || !(0.25..=4.0).contains(&s) {
+                return Err(TimelineError::InvalidParam(
+                    "speed must be within 0.25..=4.0".to_string(),
+                ));
+            }
+            clip.speed = s;
+        }
+        if let Some(lead) = audio_lead_sec {
+            if !lead.is_finite() || lead < 0.0 {
+                return Err(TimelineError::InvalidParam(
+                    "audio_lead_sec must be finite and non-negative".to_string(),
+                ));
+            }
+            clip.audio_lead_sec = lead;
+        }
+        if let Some(lag) = audio_lag_sec {
+            if !lag.is_finite() || lag < 0.0 {
+                return Err(TimelineError::InvalidParam(
+                    "audio_lag_sec must be finite and non-negative".to_string(),
+                ));
+            }
+            clip.audio_lag_sec = lag;
+        }
+        clip.in_sec = new_in;
+        clip.out_sec = new_out;
+        Ok(())
+    }
+
+    /// Partially updates a BGM clip in place.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_bgm(
+        &mut self,
+        bgm_id: &str,
+        start_sec: Option<f64>,
+        end_sec: Option<Option<f64>>,
+        volume_db: Option<f32>,
+        fade_in_sec: Option<f64>,
+        fade_out_sec: Option<f64>,
+        loop_audio: Option<bool>,
+    ) -> Result<(), TimelineError> {
+        let bgm = self
+            .bgm_track
+            .iter_mut()
+            .find(|b| b.id == bgm_id)
+            .ok_or_else(|| TimelineError::ItemNotFound(bgm_id.to_string()))?;
+        let new_start = start_sec.unwrap_or(bgm.start_sec);
+        if !new_start.is_finite() || new_start < 0.0 {
+            return Err(TimelineError::InvalidParam(
+                "start_sec must be finite and non-negative".to_string(),
+            ));
+        }
+        let new_end = match end_sec {
+            Some(v) => v,
+            None => bgm.end_sec,
+        };
+        if let Some(e) = new_end
+            && (!e.is_finite() || e <= new_start)
+        {
+            return Err(TimelineError::InvalidTimeRange {
+                start_sec: new_start,
+                end_sec: e,
+            });
+        }
+        if let Some(v) = volume_db {
+            if !v.is_finite() {
+                return Err(TimelineError::InvalidParam(
+                    "volume_db must be finite".to_string(),
+                ));
+            }
+            bgm.volume_db = v;
+        }
+        if let Some(fi) = fade_in_sec {
+            if !fi.is_finite() || fi < 0.0 {
+                return Err(TimelineError::InvalidParam(
+                    "fade_in_sec must be finite and non-negative".to_string(),
+                ));
+            }
+            bgm.fade_in_sec = fi;
+        }
+        if let Some(fo) = fade_out_sec {
+            if !fo.is_finite() || fo < 0.0 {
+                return Err(TimelineError::InvalidParam(
+                    "fade_out_sec must be finite and non-negative".to_string(),
+                ));
+            }
+            bgm.fade_out_sec = fo;
+        }
+        if let Some(l) = loop_audio {
+            bgm.loop_audio = l;
+        }
+        bgm.start_sec = new_start;
+        bgm.end_sec = new_end;
+        Ok(())
+    }
+
+    /// Applies a list of declarative mutations sequentially in memory so callers
+    /// can perform whole-edit assembly in one atomic save and one undo snapshot.
+    pub fn apply_batch(&mut self, ops: &[TimelineBatchOp]) -> Result<Vec<String>, TimelineError> {
+        let mut ids = Vec::with_capacity(ops.len());
+        for op in ops {
+            match op {
+                TimelineBatchOp::AddClip {
+                    source,
+                    in_sec,
+                    out_sec,
+                    volume,
+                    mute,
+                    fit_mode,
+                    speed,
+                    audio_lead_sec,
+                    audio_lag_sec,
+                } => {
+                    let id = self.add_video_clip(
+                        source.clone(),
+                        *in_sec,
+                        *out_sec,
+                        *volume,
+                        *mute,
+                        *fit_mode,
+                    )?;
+                    if (*speed - 1.0).abs() > 1e-6 || *audio_lead_sec > 0.0 || *audio_lag_sec > 0.0
+                    {
+                        self.update_video_clip(
+                            &id,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(*speed),
+                            Some(*audio_lead_sec),
+                            Some(*audio_lag_sec),
+                        )?;
+                    }
+                    ids.push(id);
+                }
+                TimelineBatchOp::UpdateClip {
+                    id,
+                    in_sec,
+                    out_sec,
+                    volume,
+                    mute,
+                    speed,
+                    audio_lead_sec,
+                    audio_lag_sec,
+                } => {
+                    self.update_video_clip(
+                        id,
+                        *in_sec,
+                        *out_sec,
+                        *volume,
+                        *mute,
+                        *speed,
+                        *audio_lead_sec,
+                        *audio_lag_sec,
+                    )?;
+                    ids.push(id.clone());
+                }
+                TimelineBatchOp::SplitClip { id, offset_sec } => {
+                    let (left, right) = self.split_video_clip(id, *offset_sec)?;
+                    ids.push(left);
+                    ids.push(right);
+                }
+                TimelineBatchOp::AddTransition {
+                    after_clip_index,
+                    kind,
+                    duration_sec,
+                } => {
+                    ids.push(self.add_transition(*after_clip_index, *kind, *duration_sec)?);
+                }
+                TimelineBatchOp::AddSfx {
+                    source,
+                    at_sec,
+                    hit_point_sec,
+                    trim_start_sec,
+                    duration_sec,
+                    volume_db,
+                    asset_id,
+                } => {
+                    ids.push(self.add_sfx(
+                        source.clone(),
+                        *at_sec,
+                        *hit_point_sec,
+                        *trim_start_sec,
+                        *duration_sec,
+                        *volume_db,
+                        asset_id.clone(),
+                    )?);
+                }
+                TimelineBatchOp::AddBgm {
+                    source,
+                    start_sec,
+                    end_sec,
+                    volume_db,
+                    loop_audio,
+                    fade_in_sec,
+                    fade_out_sec,
+                    asset_id,
+                } => {
+                    ids.push(self.add_bgm(
+                        source.clone(),
+                        *start_sec,
+                        *end_sec,
+                        *volume_db,
+                        *loop_audio,
+                        *fade_in_sec,
+                        *fade_out_sec,
+                        asset_id.clone(),
+                    )?);
+                }
+                TimelineBatchOp::UpdateBgm {
+                    id,
+                    start_sec,
+                    end_sec,
+                    clear_end,
+                    volume_db,
+                    fade_in_sec,
+                    fade_out_sec,
+                    loop_audio,
+                } => {
+                    let end_opt = if *clear_end {
+                        Some(None)
+                    } else {
+                        end_sec.map(Some)
+                    };
+                    self.update_bgm(
+                        id,
+                        *start_sec,
+                        end_opt,
+                        *volume_db,
+                        *fade_in_sec,
+                        *fade_out_sec,
+                        *loop_audio,
+                    )?;
+                    ids.push(id.clone());
+                }
+                TimelineBatchOp::AddDucking {
+                    target_bgm_id,
+                    sidechain_source,
+                    threshold_db,
+                    ratio,
+                    attack_ms,
+                    release_ms,
+                    duck_depth_db,
+                } => {
+                    ids.push(self.add_ducking(DuckingParams {
+                        target_bgm_id: target_bgm_id.clone(),
+                        sidechain_source: sidechain_source.clone(),
+                        threshold_db: *threshold_db,
+                        ratio: *ratio,
+                        attack_ms: *attack_ms,
+                        release_ms: *release_ms,
+                        duck_depth_db: *duck_depth_db,
+                    })?);
+                }
+                TimelineBatchOp::AddSubtitle {
+                    start_sec,
+                    end_sec,
+                    text,
+                    style,
+                    position,
+                } => {
+                    ids.push(self.add_subtitle(
+                        *start_sec,
+                        *end_sec,
+                        text.clone(),
+                        *style,
+                        *position,
+                    )?);
+                }
+                TimelineBatchOp::UpdateSubtitle {
+                    id,
+                    text,
+                    start_sec,
+                    end_sec,
+                    style,
+                    position,
+                } => {
+                    self.update_subtitle(
+                        id,
+                        text.clone(),
+                        *start_sec,
+                        *end_sec,
+                        *style,
+                        *position,
+                    )?;
+                    ids.push(id.clone());
+                }
+                TimelineBatchOp::AddEffect { start_sec, kind } => {
+                    ids.push(self.add_effect(kind.clone(), *start_sec)?);
+                }
+                TimelineBatchOp::AddMarker {
+                    time_sec,
+                    label,
+                    author,
+                    color,
+                    note,
+                } => {
+                    ids.push(self.add_marker(
+                        *time_sec,
+                        label.clone(),
+                        color.clone(),
+                        author.clone(),
+                        note.clone(),
+                    )?);
+                }
+                TimelineBatchOp::Remove { id } => {
+                    let _ = self.remove_by_id(id)?;
+                    ids.push(id.clone());
+                }
+            }
+        }
+        Ok(ids)
     }
 
     /// Moves a timed item (SFX, BGM, overlay, subtitle, vector overlay, effect, or marker)

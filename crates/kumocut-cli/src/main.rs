@@ -18,19 +18,20 @@ use kumocut_assets::{
 use kumocut_mcp::run_stdio_server;
 use kumocut_render::{
     AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions, FfmpegWhisperBackend,
-    MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
-    TranscriptImportBackend, WhisperCliBackend, analyze_video, apply_transcript_to_project,
-    audit_audio, auto_cut_into_project, detect_scene_cuts, detect_silence_gaps,
-    download_whisper_model, ensure_ffmpeg, generate_contact_sheet, probe_media, render_project,
-    snap_range_to_cuts, transcribe_media, whisper_model_path,
+    IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
+    TranscriptImportBackend, WhisperCliBackend, analyze_audio_energy, analyze_video,
+    apply_transcript_to_project, audit_audio, auto_cut_into_project, detect_scene_cuts,
+    detect_silence_gaps, download_whisper_model, ensure_ffmpeg, generate_contact_sheet,
+    ingest_media, probe_media, render_project, snap_range_to_cuts, transcribe_media,
+    whisper_model_path,
 };
 use kumocut_timeline::{
     BlendMode, ChromaKeyConfig, DuckingParams, EasingKind, EffectKind, FancyCaptionPreset, FitMode,
     Keyframe, KeyframeProperty, LutConfig, MacroParams, NameplateAlign, OverlayKind, OverlayParams,
-    ProjectPreset, SidechainSource, SubtitlePosition, SubtitleStyle, TimelineProject,
-    TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro, load_or_init_preview_state,
-    load_project, mutate_preview_state_locked, push_undo_snapshot, redo, save_project,
-    touch_preview_state, undo, validate_project, with_project_lock,
+    ProjectPreset, SidechainSource, SubtitlePosition, SubtitleStyle, TimelineBatchOp,
+    TimelineProject, TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro,
+    load_or_init_preview_state, load_project, mutate_preview_state_locked, push_undo_snapshot,
+    redo, save_project, touch_preview_state, undo, validate_project, with_project_lock,
 };
 
 #[derive(Debug, Parser)]
@@ -448,103 +449,97 @@ enum Commands {
     /// Probe media file properties via ffprobe.
     Probe { media: PathBuf },
     /// Analyze a video into shots, optional offline Whisper transcript, baked-subtitle detection, numbered storyboard.jpg, and dossier.json.
-    Analyze {
-        media: PathBuf,
-        #[arg(long)]
-        out_dir: PathBuf,
-        #[arg(long, default_value_t = 24)]
-        max_shots: usize,
-        #[arg(long, default_value_t = 0.30)]
-        scene_threshold: f64,
-        #[arg(long, default_value = "zh")]
-        language: String,
-        #[arg(long, default_value = "base")]
-        asr_model: String,
-        #[arg(long)]
-        no_asr: bool,
-        #[arg(long)]
-        cpu_asr: bool,
-    },
+    Analyze(Box<AnalyzeArgs>),
     /// Timeline editing operations.
     Timeline {
         #[command(subcommand)]
-        action: TimelineCommands,
+        action: Box<TimelineCommands>,
     },
     /// License-aware asset analysis, variation splitting, starter DSP synthesis, and catalog search.
     Asset {
         #[command(subcommand)]
-        action: AssetCommands,
+        action: Box<AssetCommands>,
     },
     /// Install open-source (CC0/MIT/Apache-2.0/OFL-1.1) asset packs from URLs or local manifests/archives.
     Pack {
         #[command(subcommand)]
-        action: PackCommands,
+        action: Box<PackCommands>,
     },
     /// Pluggable ASR speech recognition (mock, openai-http, whisper-cli, import).
     Asr {
         #[command(subcommand)]
-        action: AsrCommands,
+        action: Box<AsrCommands>,
     },
     /// Automatic silence gap and scene cut detection & timeline assembly.
     AutoCut {
         #[command(subcommand)]
-        action: AutoCutCommands,
+        action: Box<AutoCutCommands>,
     },
     /// Preview utilities, shared state control, and collaborative Tauri UI window.
     Preview {
         #[command(subcommand)]
-        action: PreviewCommands,
+        action: Box<PreviewCommands>,
     },
-    /// Audio quality & silence diagnostics.
+    /// Audio quality, silence, and music beat/energy climax diagnostics.
     Audit {
         #[command(subcommand)]
-        action: AuditCommands,
+        action: Box<AuditCommands>,
+    },
+    /// Normalize arbitrary media (.webm, AV1, .ogg, .flac) into editing-ready H.264 MP4 or 48kHz WAV.
+    Media {
+        #[command(subcommand)]
+        action: Box<MediaCommands>,
     },
     /// Render a timeline project into an MP4 video via FFmpeg or GPU shader pipeline.
-    Render {
-        project: PathBuf,
-        #[arg(long)]
-        out: PathBuf,
-        #[arg(long, default_value_t = 20)]
-        crf: u8,
-        #[arg(long, default_value = "veryfast")]
-        preset: String,
-        #[arg(long)]
-        font_name: Option<String>,
-        #[arg(long, value_enum, default_value_t = CliRenderBackend::Auto)]
-        backend: CliRenderBackend,
-    },
+    Render(Box<RenderArgs>),
     /// Start the MCP JSON-RPC 2.0 server over stdio.
     Mcp,
 }
 
+#[derive(Debug, Args)]
+struct AnalyzeArgs {
+    media: PathBuf,
+    #[arg(long)]
+    out_dir: PathBuf,
+    #[arg(long, default_value_t = 24)]
+    max_shots: usize,
+    #[arg(long, default_value_t = 0.30)]
+    scene_threshold: f64,
+    #[arg(long, default_value = "zh")]
+    language: String,
+    #[arg(long, default_value = "base")]
+    asr_model: String,
+    #[arg(long)]
+    no_asr: bool,
+    #[arg(long)]
+    cpu_asr: bool,
+}
+
+#[derive(Debug, Args)]
+struct RenderArgs {
+    project: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long, default_value_t = 20)]
+    crf: u8,
+    #[arg(long, default_value = "veryfast")]
+    preset: String,
+    #[arg(long)]
+    font_name: Option<String>,
+    #[arg(long, value_enum, default_value_t = CliRenderBackend::Auto)]
+    backend: CliRenderBackend,
+    #[arg(long, allow_hyphen_values = true)]
+    target_lufs: Option<f64>,
+}
+
 #[derive(Debug, Subcommand)]
 enum TimelineCommands {
-    AddClip {
-        project: PathBuf,
-        #[arg(long)]
-        source: String,
-        #[arg(long = "in")]
-        in_sec: f64,
-        #[arg(long = "out")]
-        out_sec: f64,
-        #[arg(long, default_value_t = 1.0)]
-        volume: f32,
-        #[arg(long)]
-        mute: bool,
-        #[arg(long, value_enum, default_value_t = CliFitMode::Cover)]
-        fit_mode: CliFitMode,
-        #[arg(long, default_value_t = 0.0)]
-        audio_lead: f64,
-        #[arg(long, default_value_t = 0.0)]
-        audio_lag: f64,
-        #[arg(long)]
-        snap_cuts: bool,
-        #[arg(long, default_value_t = 0.25)]
-        snap_threshold: f64,
-        #[arg(long, default_value_t = 0.40)]
-        snap_tolerance: f64,
-    },
+    AddClip(Box<AddClipArgs>),
+    SetClip(Box<SetClipArgs>),
+    SetBgm(Box<SetBgmArgs>),
+    SetSubtitle(Box<SetSubtitleArgs>),
+    /// Apply a JSON array of declarative TimelineBatchOp edits in ONE atomic save and undo snapshot.
+    Batch(Box<BatchArgs>),
     SetAudioOverlap {
         project: PathBuf,
         #[arg(long)]
@@ -563,34 +558,10 @@ enum TimelineCommands {
     },
     AddSfx(Box<AddSfxArgs>),
     AddBgm(Box<AddBgmArgs>),
-    AddSubtitle {
-        project: PathBuf,
-        #[arg(long)]
-        start: f64,
-        #[arg(long)]
-        end: f64,
-        #[arg(long)]
-        text: String,
-        #[arg(long, value_enum, default_value_t = CliSubtitleStyle::Default)]
-        style: CliSubtitleStyle,
-        #[arg(long, value_enum, default_value_t = CliSubtitlePosition::Bottom)]
-        position: CliSubtitlePosition,
-    },
+    AddSubtitle(Box<AddSubtitleArgs>),
     AddFx(Box<AddFxArgs>),
     AddOverlay(Box<AddOverlayArgs>),
-    AddKeyframe {
-        project: PathBuf,
-        #[arg(long)]
-        id: String,
-        #[arg(long)]
-        time: f64,
-        #[arg(long, value_enum)]
-        property: CliKeyframeProperty,
-        #[arg(long, allow_hyphen_values = true)]
-        value: f64,
-        #[arg(long, value_enum, default_value_t = CliEasingKind::Linear)]
-        easing: CliEasingKind,
-    },
+    AddKeyframe(Box<AddKeyframeArgs>),
     AddTransition {
         project: PathBuf,
         #[arg(long)]
@@ -603,19 +574,7 @@ enum TimelineCommands {
     AddDucking(Box<AddDuckingArgs>),
     Macro(Box<MacroArgs>),
     AddVector(Box<AddVectorArgs>),
-    AddMarker {
-        project: PathBuf,
-        #[arg(long)]
-        at: f64,
-        #[arg(long)]
-        label: String,
-        #[arg(long, default_value = "ai")]
-        author: String,
-        #[arg(long)]
-        color: Option<String>,
-        #[arg(long)]
-        note: Option<String>,
-    },
+    AddMarker(Box<AddMarkerArgs>),
     SetLut {
         project: PathBuf,
         #[arg(long)]
@@ -637,6 +596,148 @@ enum TimelineCommands {
     Validate {
         project: PathBuf,
     },
+}
+
+#[derive(Debug, Args)]
+struct AddClipArgs {
+    project: PathBuf,
+    #[arg(long)]
+    source: String,
+    #[arg(long = "in")]
+    in_sec: f64,
+    #[arg(long = "out")]
+    out_sec: f64,
+    #[arg(long, default_value_t = 1.0)]
+    volume: f32,
+    #[arg(long)]
+    mute: bool,
+    #[arg(long, value_enum, default_value_t = CliFitMode::Cover)]
+    fit_mode: CliFitMode,
+    #[arg(long, default_value_t = 0.0)]
+    audio_lead: f64,
+    #[arg(long, default_value_t = 0.0)]
+    audio_lag: f64,
+    #[arg(long, default_value_t = 1.0)]
+    speed: f64,
+    #[arg(long)]
+    snap_cuts: bool,
+    #[arg(long, default_value_t = 0.25)]
+    snap_threshold: f64,
+    #[arg(long, default_value_t = 0.40)]
+    snap_tolerance: f64,
+}
+
+#[derive(Debug, Args)]
+struct SetClipArgs {
+    project: PathBuf,
+    #[arg(long)]
+    id: String,
+    #[arg(long = "in")]
+    in_sec: Option<f64>,
+    #[arg(long = "out")]
+    out_sec: Option<f64>,
+    #[arg(long)]
+    volume: Option<f32>,
+    #[arg(long)]
+    mute: Option<bool>,
+    #[arg(long)]
+    speed: Option<f64>,
+    #[arg(long)]
+    audio_lead: Option<f64>,
+    #[arg(long)]
+    audio_lag: Option<f64>,
+}
+
+#[derive(Debug, Args)]
+struct SetBgmArgs {
+    project: PathBuf,
+    #[arg(long)]
+    id: String,
+    #[arg(long)]
+    start: Option<f64>,
+    #[arg(long)]
+    end: Option<f64>,
+    #[arg(long)]
+    clear_end: bool,
+    #[arg(long, allow_hyphen_values = true)]
+    volume_db: Option<f32>,
+    #[arg(long)]
+    fade_in: Option<f64>,
+    #[arg(long)]
+    fade_out: Option<f64>,
+    #[arg(long)]
+    loop_audio: Option<bool>,
+}
+
+#[derive(Debug, Args)]
+struct SetSubtitleArgs {
+    project: PathBuf,
+    #[arg(long)]
+    id: String,
+    #[arg(long)]
+    text: Option<String>,
+    #[arg(long)]
+    start: Option<f64>,
+    #[arg(long)]
+    end: Option<f64>,
+    #[arg(long, value_enum)]
+    style: Option<CliSubtitleStyle>,
+    #[arg(long, value_enum)]
+    position: Option<CliSubtitlePosition>,
+}
+
+#[derive(Debug, Args)]
+struct BatchArgs {
+    project: PathBuf,
+    #[arg(long)]
+    ops: Option<String>,
+    #[arg(long)]
+    ops_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+struct AddSubtitleArgs {
+    project: PathBuf,
+    #[arg(long)]
+    start: f64,
+    #[arg(long)]
+    end: f64,
+    #[arg(long)]
+    text: String,
+    #[arg(long, value_enum, default_value_t = CliSubtitleStyle::Default)]
+    style: CliSubtitleStyle,
+    #[arg(long, value_enum, default_value_t = CliSubtitlePosition::Bottom)]
+    position: CliSubtitlePosition,
+}
+
+#[derive(Debug, Args)]
+struct AddKeyframeArgs {
+    project: PathBuf,
+    #[arg(long)]
+    id: String,
+    #[arg(long)]
+    time: f64,
+    #[arg(long, value_enum)]
+    property: CliKeyframeProperty,
+    #[arg(long, allow_hyphen_values = true)]
+    value: f64,
+    #[arg(long, value_enum, default_value_t = CliEasingKind::Linear)]
+    easing: CliEasingKind,
+}
+
+#[derive(Debug, Args)]
+struct AddMarkerArgs {
+    project: PathBuf,
+    #[arg(long)]
+    at: f64,
+    #[arg(long)]
+    label: String,
+    #[arg(long, default_value = "ai")]
+    author: String,
+    #[arg(long)]
+    color: Option<String>,
+    #[arg(long)]
+    note: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -853,21 +954,7 @@ enum AssetCommands {
     /// Analyze a WAV file (peak/RMS dBFS, silence trim bounds, hit_point_sec).
     Analyze { wav: PathBuf },
     /// Split a multi-take audio file into single-hit WAV variations normalized to -14 LUFS.
-    SplitVariations {
-        audio: PathBuf,
-        #[arg(long)]
-        out_dir: PathBuf,
-        #[arg(long)]
-        prefix: Option<String>,
-        #[arg(long, default_value_t = -14.0, allow_hyphen_values = true)]
-        target_lufs: f64,
-        #[arg(long, default_value_t = -38.0, allow_hyphen_values = true)]
-        silence_db: f64,
-        #[arg(long, default_value_t = 0.25)]
-        min_silence: f64,
-        #[arg(long, default_value_t = 0.05)]
-        min_hit_dur: f64,
-    },
+    SplitVariations(Box<SplitVariationsArgs>),
     /// Import a local directory into a JSON asset catalog (supports pack.toml manifests).
     Import {
         dir: PathBuf,
@@ -881,24 +968,44 @@ enum AssetCommands {
         tier: CliTier,
     },
     /// Search an asset catalog with optional license compliance filters.
-    Search {
-        #[arg(long)]
-        catalog: PathBuf,
-        #[arg(long)]
-        query: Option<String>,
-        #[arg(long, value_enum)]
-        asset_type: Option<CliAssetType>,
-        #[arg(long, value_enum)]
-        tier: Option<CliTier>,
-        #[arg(long)]
-        redistribute_only: bool,
-        #[arg(long)]
-        ai_train_only: bool,
-        #[arg(long)]
-        max_duration: Option<f64>,
-        #[arg(long, default_value_t = 25)]
-        limit: usize,
-    },
+    Search(Box<AssetSearchArgs>),
+}
+
+#[derive(Debug, Args)]
+struct SplitVariationsArgs {
+    audio: PathBuf,
+    #[arg(long)]
+    out_dir: PathBuf,
+    #[arg(long)]
+    prefix: Option<String>,
+    #[arg(long, default_value_t = -14.0, allow_hyphen_values = true)]
+    target_lufs: f64,
+    #[arg(long, default_value_t = -38.0, allow_hyphen_values = true)]
+    silence_db: f64,
+    #[arg(long, default_value_t = 0.25)]
+    min_silence: f64,
+    #[arg(long, default_value_t = 0.05)]
+    min_hit_dur: f64,
+}
+
+#[derive(Debug, Args)]
+struct AssetSearchArgs {
+    #[arg(long)]
+    catalog: PathBuf,
+    #[arg(long)]
+    query: Option<String>,
+    #[arg(long, value_enum)]
+    asset_type: Option<CliAssetType>,
+    #[arg(long, value_enum)]
+    tier: Option<CliTier>,
+    #[arg(long)]
+    redistribute_only: bool,
+    #[arg(long)]
+    ai_train_only: bool,
+    #[arg(long)]
+    max_duration: Option<f64>,
+    #[arg(long, default_value_t = 25)]
+    limit: usize,
 }
 
 #[derive(Debug, Subcommand)]
@@ -916,36 +1023,9 @@ enum PackCommands {
 }
 
 #[derive(Debug, Subcommand)]
-#[allow(clippy::large_enum_variant)]
 enum AsrCommands {
     /// Transcribe media speech into timestamped segments and optionally apply to timeline subtitles.
-    Transcribe {
-        media: PathBuf,
-        #[arg(long, value_enum, default_value_t = CliAsrBackend::Mock)]
-        backend: CliAsrBackend,
-        #[arg(long)]
-        endpoint: Option<String>,
-        #[arg(long)]
-        api_key: Option<String>,
-        #[arg(long)]
-        model: Option<String>,
-        #[arg(long)]
-        language: Option<String>,
-        #[arg(long)]
-        prompt: Option<String>,
-        #[arg(long)]
-        cli_bin: Option<String>,
-        #[arg(long)]
-        transcript: Option<PathBuf>,
-        #[arg(long)]
-        out: Option<PathBuf>,
-        #[arg(long)]
-        apply_to: Option<PathBuf>,
-        #[arg(long, value_enum, default_value_t = CliSubtitleStyle::Default)]
-        style: CliSubtitleStyle,
-        #[arg(long, value_enum, default_value_t = CliSubtitlePosition::Bottom)]
-        position: CliSubtitlePosition,
-    },
+    Transcribe(Box<AsrTranscribeArgs>),
     /// Download a whisper.cpp GGML model (tiny, base, small, medium) for offline GPU FFmpeg Whisper ASR.
     DownloadModel {
         #[arg(long, default_value = "base")]
@@ -955,62 +1035,81 @@ enum AsrCommands {
     },
 }
 
+#[derive(Debug, Args)]
+struct AsrTranscribeArgs {
+    media: PathBuf,
+    #[arg(long, value_enum, default_value_t = CliAsrBackend::Mock)]
+    backend: CliAsrBackend,
+    #[arg(long)]
+    endpoint: Option<String>,
+    #[arg(long)]
+    api_key: Option<String>,
+    #[arg(long)]
+    model: Option<String>,
+    #[arg(long)]
+    language: Option<String>,
+    #[arg(long)]
+    prompt: Option<String>,
+    #[arg(long)]
+    cli_bin: Option<String>,
+    #[arg(long)]
+    transcript: Option<PathBuf>,
+    #[arg(long)]
+    out: Option<PathBuf>,
+    #[arg(long)]
+    apply_to: Option<PathBuf>,
+    #[arg(long, value_enum, default_value_t = CliSubtitleStyle::Default)]
+    style: CliSubtitleStyle,
+    #[arg(long, value_enum, default_value_t = CliSubtitlePosition::Bottom)]
+    position: CliSubtitlePosition,
+}
+
 #[derive(Debug, Subcommand)]
 enum AutoCutCommands {
     /// Detect silent gaps and output speech segments (optionally applying cuts into a project).
-    Silence {
-        media: PathBuf,
-        #[arg(long, default_value_t = -35.0, allow_hyphen_values = true)]
-        noise_db: f64,
-        #[arg(long, default_value_t = 0.35)]
-        min_silence: f64,
-        #[arg(long, default_value_t = 0.08)]
-        padding: f64,
-        #[arg(long)]
-        apply_to: Option<PathBuf>,
-        #[arg(long, default_value_t = 1.0)]
-        volume: f32,
-        #[arg(long)]
-        mute: bool,
-        #[arg(long, value_enum, default_value_t = CliFitMode::Cover)]
-        fit_mode: CliFitMode,
-    },
+    Silence(Box<AutoCutSilenceArgs>),
     /// Detect visual scene cuts and output segments (optionally applying cuts into a project).
-    Scenes {
-        media: PathBuf,
-        #[arg(long, default_value_t = 0.30)]
-        threshold: f64,
-        #[arg(long)]
-        apply_to: Option<PathBuf>,
-        #[arg(long, default_value_t = 1.0)]
-        volume: f32,
-        #[arg(long)]
-        mute: bool,
-        #[arg(long, value_enum, default_value_t = CliFitMode::Cover)]
-        fit_mode: CliFitMode,
-    },
+    Scenes(Box<AutoCutScenesArgs>),
+}
+
+#[derive(Debug, Args)]
+struct AutoCutSilenceArgs {
+    media: PathBuf,
+    #[arg(long, default_value_t = -35.0, allow_hyphen_values = true)]
+    noise_db: f64,
+    #[arg(long, default_value_t = 0.35)]
+    min_silence: f64,
+    #[arg(long, default_value_t = 0.08)]
+    padding: f64,
+    #[arg(long)]
+    apply_to: Option<PathBuf>,
+    #[arg(long, default_value_t = 1.0)]
+    volume: f32,
+    #[arg(long)]
+    mute: bool,
+    #[arg(long, value_enum, default_value_t = CliFitMode::Cover)]
+    fit_mode: CliFitMode,
+}
+
+#[derive(Debug, Args)]
+struct AutoCutScenesArgs {
+    media: PathBuf,
+    #[arg(long, default_value_t = 0.30)]
+    threshold: f64,
+    #[arg(long)]
+    apply_to: Option<PathBuf>,
+    #[arg(long, default_value_t = 1.0)]
+    volume: f32,
+    #[arg(long)]
+    mute: bool,
+    #[arg(long, value_enum, default_value_t = CliFitMode::Cover)]
+    fit_mode: CliFitMode,
 }
 
 #[derive(Debug, Subcommand)]
 enum PreviewCommands {
     /// Generate a timestamped frame grid image for low-token visual review.
-    ContactSheet {
-        media: PathBuf,
-        #[arg(long)]
-        out: PathBuf,
-        #[arg(long, default_value_t = 0.0)]
-        start: f64,
-        #[arg(long)]
-        end: Option<f64>,
-        #[arg(long, default_value_t = 4)]
-        cols: u32,
-        #[arg(long, default_value_t = 3)]
-        rows: u32,
-        #[arg(long, default_value_t = 320)]
-        width: u32,
-        #[arg(long)]
-        no_timestamps: bool,
-    },
+    ContactSheet(Box<ContactSheetArgs>),
     /// Read the shared collaborative PreviewState sidecar plus timeline markers.
     State { project: PathBuf },
     /// Seek the shared collaborative preview playhead by frame or time and notify any running UI.
@@ -1025,6 +1124,45 @@ enum PreviewCommands {
     Ui { project: PathBuf },
 }
 
+#[derive(Debug, Args)]
+struct ContactSheetArgs {
+    media: PathBuf,
+    #[arg(long)]
+    out: PathBuf,
+    #[arg(long, default_value_t = 0.0)]
+    start: f64,
+    #[arg(long)]
+    end: Option<f64>,
+    #[arg(long, default_value_t = 4)]
+    cols: u32,
+    #[arg(long, default_value_t = 3)]
+    rows: u32,
+    #[arg(long, default_value_t = 320)]
+    width: u32,
+    #[arg(long)]
+    no_timestamps: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum MediaCommands {
+    /// Normalize video (.webm, AV1, VP9, .mp4) to H.264/AAC MP4 (+ optional proxy) or audio (.ogg, .flac) to 48kHz WAV.
+    Ingest {
+        input: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 1920)]
+        max_width: u32,
+        #[arg(long, default_value_t = 30.0)]
+        fps: f64,
+        #[arg(long, default_value_t = 21)]
+        crf: u8,
+        #[arg(long)]
+        proxy_width: Option<u32>,
+        #[arg(long)]
+        audio_mp3_preview: bool,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum AuditCommands {
     /// Measure volume stats and silent spans on a media file.
@@ -1034,6 +1172,14 @@ enum AuditCommands {
         silence_db: f64,
         #[arg(long, default_value_t = 0.8)]
         min_silence: f64,
+    },
+    /// Analyze music energy curve, climax timestamp, beat/drop peaks, and recommended BGM gain.
+    Beats {
+        media: PathBuf,
+        #[arg(long, default_value_t = 0.5)]
+        window: f64,
+        #[arg(long, default_value_t = 8)]
+        top: usize,
     },
 }
 
@@ -1186,727 +1332,888 @@ fn main() -> Result<()> {
             project,
             name,
             preset,
-        } => {
-            let p = TimelineProject::new_with_preset(name, preset.into());
-            save_project(&project, &p)?;
-            let insp = p.inspect();
-            let msg = format!(
-                "Initialized '{}' ({}x{} @ {}fps) at {}",
-                insp.name,
-                insp.width,
-                insp.height,
-                insp.fps,
-                project.display()
-            );
-            emit(json_mode, &insp, &msg)?;
-        }
-        Commands::Inspect { project } => {
-            let p = load_project(&project)?;
-            let insp = p.inspect();
-            let msg = format!(
-                "{} | {}x{} @ {}fps | {:.2}s | clips={} overlays={} transitions={} ducking={} vectors={} markers={} sfx={} bgm={} subs={} fx={} issues={}",
-                insp.name,
-                insp.width,
-                insp.height,
-                insp.fps,
-                insp.total_duration_sec,
-                insp.video_clip_count,
-                insp.overlay_count,
-                insp.transition_count,
-                insp.ducking_count,
-                insp.vector_overlay_count,
-                insp.marker_count,
-                insp.sfx_count,
-                insp.bgm_count,
-                insp.subtitle_count,
-                insp.effect_count,
-                insp.issues.len()
-            );
-            emit(json_mode, &insp, &msg)?;
-        }
-        Commands::Probe { media } => {
-            let info = probe_media(&media)?;
-            let msg = format!(
-                "{} | format={} | {:.2}s | {:?}x{:?} @ {:?}fps | audio={}",
-                info.path,
-                info.format_name,
-                info.duration_sec,
-                info.width,
-                info.height,
-                info.fps,
-                info.has_audio
-            );
-            emit(json_mode, &info, &msg)?;
-        }
-        Commands::Analyze {
-            media,
-            out_dir,
+        } => handle_init(json_mode, project, name, preset),
+        Commands::Inspect { project } => handle_inspect(json_mode, project),
+        Commands::Probe { media } => handle_probe(json_mode, media),
+        Commands::Analyze(args) => handle_analyze(json_mode, *args),
+        Commands::Timeline { action } => handle_timeline(json_mode, *action),
+        Commands::Asset { action } => handle_asset(json_mode, *action),
+        Commands::Pack { action } => handle_pack(json_mode, *action),
+        Commands::Asr { action } => handle_asr(json_mode, *action),
+        Commands::AutoCut { action } => handle_auto_cut(json_mode, *action),
+        Commands::Preview { action } => handle_preview(json_mode, *action),
+        Commands::Audit { action } => handle_audit(json_mode, *action),
+        Commands::Media { action } => handle_media(json_mode, *action),
+        Commands::Render(args) => handle_render(json_mode, *args),
+        Commands::Mcp => run_stdio_server(),
+    }
+}
+
+#[inline(never)]
+fn handle_init(json_mode: bool, project: PathBuf, name: String, preset: CliPreset) -> Result<()> {
+    let p = TimelineProject::new_with_preset(name, preset.into());
+    save_project(&project, &p)?;
+    let insp = p.inspect();
+    let msg = format!(
+        "Initialized '{}' ({}x{} @ {}fps) at {}",
+        insp.name,
+        insp.width,
+        insp.height,
+        insp.fps,
+        project.display()
+    );
+    emit(json_mode, &insp, &msg)
+}
+
+#[inline(never)]
+fn handle_inspect(json_mode: bool, project: PathBuf) -> Result<()> {
+    let p = load_project(&project)?;
+    let insp = p.inspect();
+    let msg = format!(
+        "{} | {}x{} @ {}fps | {:.2}s | clips={} overlays={} transitions={} ducking={} vectors={} markers={} sfx={} bgm={} subs={} fx={} issues={}",
+        insp.name,
+        insp.width,
+        insp.height,
+        insp.fps,
+        insp.total_duration_sec,
+        insp.video_clip_count,
+        insp.overlay_count,
+        insp.transition_count,
+        insp.ducking_count,
+        insp.vector_overlay_count,
+        insp.marker_count,
+        insp.sfx_count,
+        insp.bgm_count,
+        insp.subtitle_count,
+        insp.effect_count,
+        insp.issues.len()
+    );
+    emit(json_mode, &insp, &msg)
+}
+
+#[inline(never)]
+fn handle_probe(json_mode: bool, media: PathBuf) -> Result<()> {
+    let info = probe_media(&media)?;
+    let msg = format!(
+        "{} | format={} | {:.2}s | {:?}x{:?} @ {:?}fps | audio={}",
+        info.path,
+        info.format_name,
+        info.duration_sec,
+        info.width,
+        info.height,
+        info.fps,
+        info.has_audio
+    );
+    emit(json_mode, &info, &msg)
+}
+
+#[inline(never)]
+fn handle_analyze(json_mode: bool, args: AnalyzeArgs) -> Result<()> {
+    let AnalyzeArgs {
+        media,
+        out_dir,
+        max_shots,
+        scene_threshold,
+        language,
+        asr_model,
+        no_asr,
+        cpu_asr,
+    } = args;
+    let dossier = analyze_video(
+        &media,
+        &out_dir,
+        &AnalyzeOptions {
             max_shots,
             scene_threshold,
-            language,
-            asr_model,
-            no_asr,
-            cpu_asr,
+            language: if language.trim().is_empty() {
+                None
+            } else {
+                Some(language)
+            },
+            asr_model_name: asr_model,
+            asr_model_path: None,
+            run_asr: !no_asr,
+            use_gpu_asr: !cpu_asr,
+        },
+    )?;
+    let msg = format!(
+        "Analyzed {} | shots={} | baked_subs={} ({:.0}%) | storyboard={} | dossier={}",
+        dossier.media_path,
+        dossier.shots.len(),
+        dossier.likely_has_baked_subtitles,
+        dossier.baked_subtitle_confidence * 100.0,
+        dossier.storyboard_image,
+        dossier.dossier_path
+    );
+    emit(json_mode, &dossier, &msg)
+}
+
+#[inline(never)]
+fn handle_timeline(json_mode: bool, action: TimelineCommands) -> Result<()> {
+    match action {
+        TimelineCommands::AddClip(_)
+        | TimelineCommands::SetClip(_)
+        | TimelineCommands::SetAudioOverlap { .. }
+        | TimelineCommands::Split { .. }
+        | TimelineCommands::AddTransition { .. }
+        | TimelineCommands::AddKeyframe(_)
+        | TimelineCommands::Batch(_) => handle_timeline_clips(json_mode, action),
+        TimelineCommands::AddSfx(_)
+        | TimelineCommands::AddBgm(_)
+        | TimelineCommands::SetBgm(_)
+        | TimelineCommands::AddDucking(_)
+        | TimelineCommands::AddSubtitle(_)
+        | TimelineCommands::SetSubtitle(_)
+        | TimelineCommands::AddFx(_)
+        | TimelineCommands::AddOverlay(_) => handle_timeline_tracks(json_mode, action),
+        _ => handle_timeline_meta(json_mode, action),
+    }
+}
+
+#[inline(never)]
+fn handle_timeline_clips(json_mode: bool, action: TimelineCommands) -> Result<()> {
+    match action {
+        TimelineCommands::AddClip(args) => handle_tl_add_clip(json_mode, *args),
+        TimelineCommands::SetClip(args) => handle_tl_set_clip(json_mode, *args),
+        TimelineCommands::Batch(args) => handle_tl_batch(json_mode, *args),
+        TimelineCommands::SetAudioOverlap {
+            project,
+            id,
+            audio_lead,
+            audio_lag,
         } => {
-            let dossier = analyze_video(
-                &media,
-                &out_dir,
-                &AnalyzeOptions {
-                    max_shots,
-                    scene_threshold,
-                    language: if language.trim().is_empty() {
-                        None
-                    } else {
-                        Some(language)
-                    },
-                    asr_model_name: asr_model,
-                    asr_model_path: None,
-                    run_asr: !no_asr,
-                    use_gpu_asr: !cpu_asr,
-                },
-            )?;
-            let msg = format!(
-                "Analyzed {} | shots={} | baked_subs={} ({:.0}%) | storyboard={} | dossier={}",
-                dossier.media_path,
-                dossier.shots.len(),
-                dossier.likely_has_baked_subtitles,
-                dossier.baked_subtitle_confidence * 100.0,
-                dossier.storyboard_image,
-                dossier.dossier_path
-            );
-            emit(json_mode, &dossier, &msg)?;
+            let (_, p) = mutate_and_save(&project, |p| {
+                p.set_clip_audio_overlap(&id, audio_lead, audio_lag)?;
+                Ok(())
+            })?;
+            let payload = json!({
+                "updated_id": id,
+                "audio_lead_sec": audio_lead,
+                "audio_lag_sec": audio_lag,
+                "timeline": p.inspect()
+            });
+            emit(
+                json_mode,
+                &payload,
+                &format!("Updated audio overlap for {id}"),
+            )
         }
-        Commands::Timeline { action } => match action {
-            TimelineCommands::AddClip {
-                project,
-                source,
-                in_sec,
-                out_sec,
-                volume,
-                mute,
-                fit_mode,
-                audio_lead,
-                audio_lag,
-                snap_cuts,
-                snap_threshold,
-                snap_tolerance,
-            } => {
-                let (eff_in, eff_out) = if snap_cuts {
-                    let report = detect_scene_cuts(Path::new(&source), snap_threshold)?;
-                    snap_range_to_cuts(in_sec, out_sec, &report.cuts_sec, snap_tolerance)
-                } else {
-                    (in_sec, out_sec)
-                };
-                let (id, p) = mutate_and_save(&project, |p| {
-                    let id =
-                        p.add_video_clip(source, eff_in, eff_out, volume, mute, fit_mode.into())?;
-                    if audio_lead > 0.0 || audio_lag > 0.0 {
-                        p.set_clip_audio_overlap(&id, audio_lead, audio_lag)?;
-                    }
-                    Ok(id)
-                })?;
-                let payload = json!({
-                    "added_id": id,
-                    "in_sec": eff_in,
-                    "out_sec": eff_out,
-                    "snapped": snap_cuts,
-                    "audio_lead_sec": audio_lead,
-                    "audio_lag_sec": audio_lag,
-                    "timeline": p.inspect()
-                });
-                emit(json_mode, &payload, &format!("Added video clip {id}"))?;
-            }
-            TimelineCommands::SetAudioOverlap {
-                project,
-                id,
-                audio_lead,
-                audio_lag,
-            } => {
-                let (_, p) = mutate_and_save(&project, |p| {
-                    p.set_clip_audio_overlap(&id, audio_lead, audio_lag)?;
-                    Ok(())
-                })?;
-                let payload = json!({
-                    "updated_id": id,
-                    "audio_lead_sec": audio_lead,
-                    "audio_lag_sec": audio_lag,
-                    "timeline": p.inspect()
-                });
-                emit(
-                    json_mode,
-                    &payload,
-                    &format!("Updated audio overlap for {id}"),
-                )?;
-            }
-            TimelineCommands::Split {
-                project,
-                id,
-                offset,
-            } => {
-                let ((left, right), p) =
-                    mutate_and_save(&project, |p| Ok(p.split_video_clip(&id, offset)?))?;
-                let payload =
-                    json!({ "left_id": left, "right_id": right, "timeline": p.inspect() });
-                emit(
-                    json_mode,
-                    &payload,
-                    &format!("Split into {left} and {right}"),
-                )?;
-            }
-            TimelineCommands::AddSfx(args) => {
-                let AddSfxArgs {
-                    project,
-                    source,
-                    at,
-                    hit_point,
-                    trim_start,
-                    duration,
-                    volume_db,
-                    asset_id,
-                } = *args;
-                let (id, p) = mutate_and_save(&project, |p| {
-                    Ok(p.add_sfx(
-                        source, at, hit_point, trim_start, duration, volume_db, asset_id,
-                    )?)
-                })?;
-                let payload = json!({ "added_id": id, "timeline": p.inspect() });
-                emit(json_mode, &payload, &format!("Added SFX {id} at {at:.2}s"))?;
-            }
-            TimelineCommands::AddBgm(args) => {
-                let AddBgmArgs {
-                    project,
-                    source,
-                    start,
-                    end,
-                    volume_db,
-                    loop_audio,
-                    fade_in,
-                    fade_out,
-                    asset_id,
-                } = *args;
-                let (id, p) = mutate_and_save(&project, |p| {
-                    Ok(p.add_bgm(
-                        source, start, end, volume_db, loop_audio, fade_in, fade_out, asset_id,
-                    )?)
-                })?;
-                let payload = json!({ "added_id": id, "timeline": p.inspect() });
-                emit(json_mode, &payload, &format!("Added BGM {id}"))?;
-            }
-            TimelineCommands::AddSubtitle {
-                project,
-                start,
-                end,
-                text,
-                style,
-                position,
-            } => {
-                let (id, p) = mutate_and_save(&project, |p| {
-                    Ok(p.add_subtitle(start, end, text, style.into(), position.into())?)
-                })?;
-                let payload = json!({ "added_id": id, "timeline": p.inspect() });
-                emit(json_mode, &payload, &format!("Added subtitle {id}"))?;
-            }
-            TimelineCommands::AddFx(args) => {
-                let AddFxArgs {
-                    project,
-                    kind,
-                    start,
-                    duration,
-                    opacity,
-                    intensity,
-                    scale,
-                    radius,
-                } = *args;
-                let eff = match kind {
-                    CliEffectKind::FlashWhite => EffectKind::FlashWhite {
-                        duration_sec: duration,
-                        opacity,
-                    },
-                    CliEffectKind::FlashRed => EffectKind::FlashRed {
-                        duration_sec: duration,
-                        opacity,
-                    },
-                    CliEffectKind::Shake => EffectKind::Shake {
-                        duration_sec: duration,
-                        intensity: intensity.unwrap_or(12.0),
-                    },
-                    CliEffectKind::FadeIn => EffectKind::FadeIn {
-                        duration_sec: duration,
-                    },
-                    CliEffectKind::FadeOut => EffectKind::FadeOut {
-                        duration_sec: duration,
-                    },
-                    CliEffectKind::ZoomPunch => EffectKind::ZoomPunch {
-                        duration_sec: duration,
-                        scale,
-                    },
-                    CliEffectKind::Vignette => EffectKind::Vignette {
-                        duration_sec: duration,
-                        intensity: intensity.unwrap_or(0.5),
-                    },
-                    CliEffectKind::ChromaticAberration => EffectKind::ChromaticAberration {
-                        duration_sec: duration,
-                        intensity: intensity.unwrap_or(8.0),
-                    },
-                    CliEffectKind::Grayscale => EffectKind::Grayscale {
-                        duration_sec: duration,
-                    },
-                    CliEffectKind::Blur => EffectKind::Blur {
-                        duration_sec: duration,
-                        radius,
-                    },
-                };
-                let (id, p) = mutate_and_save(&project, |p| Ok(p.add_effect(eff, start)?))?;
-                let payload = json!({ "added_id": id, "timeline": p.inspect() });
-                emit(json_mode, &payload, &format!("Added effect {id}"))?;
-            }
-            TimelineCommands::AddOverlay(args) => {
-                let AddOverlayArgs {
-                    project,
-                    source,
-                    kind,
-                    in_sec,
-                    out_sec,
-                    at,
-                    x,
-                    y,
-                    width,
-                    height,
-                    opacity,
-                    blend,
-                    chroma_color,
-                    chroma_similarity,
-                    chroma_blend,
-                    volume,
-                    mute,
-                } = *args;
-                let ov_kind: OverlayKind = kind.into();
-                let chroma_key = if let Some(color) = chroma_color {
-                    Some(ChromaKeyConfig {
-                        color,
-                        similarity: chroma_similarity,
-                        blend: chroma_blend,
-                    })
-                } else if ov_kind == OverlayKind::ChromaKey {
-                    Some(ChromaKeyConfig {
-                        color: "#00FF00".to_string(),
-                        similarity: chroma_similarity,
-                        blend: chroma_blend,
-                    })
-                } else {
-                    None
-                };
-                let params = OverlayParams {
-                    source,
-                    kind: ov_kind,
-                    in_sec,
-                    out_sec,
-                    timeline_start_sec: at,
-                    x,
-                    y,
-                    width,
-                    height,
-                    opacity,
-                    blend_mode: blend.into(),
-                    chroma_key,
-                    volume,
-                    mute,
-                };
-                let (id, p) = mutate_and_save(&project, |p| Ok(p.add_overlay(params)?))?;
-                let payload = json!({ "added_id": id, "timeline": p.inspect() });
-                emit(json_mode, &payload, &format!("Added overlay {id}"))?;
-            }
-            TimelineCommands::AddKeyframe {
+        TimelineCommands::Split {
+            project,
+            id,
+            offset,
+        } => {
+            let ((left, right), p) =
+                mutate_and_save(&project, |p| Ok(p.split_video_clip(&id, offset)?))?;
+            let payload = json!({ "left_id": left, "right_id": right, "timeline": p.inspect() });
+            emit(
+                json_mode,
+                &payload,
+                &format!("Split into {left} and {right}"),
+            )
+        }
+        TimelineCommands::AddTransition {
+            project,
+            after_index,
+            kind,
+            duration,
+        } => {
+            let (id, p) = mutate_and_save(&project, |p| {
+                Ok(p.add_transition(after_index, kind.into(), duration)?)
+            })?;
+            let payload = json!({ "added_id": id, "timeline": p.inspect() });
+            emit(
+                json_mode,
+                &payload,
+                &format!("Added transition {id} after clip {after_index}"),
+            )
+        }
+        TimelineCommands::AddKeyframe(args) => {
+            let AddKeyframeArgs {
                 project,
                 id,
                 time,
                 property,
                 value,
                 easing,
-            } => {
-                let kf = Keyframe {
-                    time_sec: time,
-                    property: property.into(),
-                    value,
-                    easing: easing.into(),
-                };
-                let (_, p) = mutate_and_save(&project, |p| {
-                    p.add_keyframe(&id, kf)?;
-                    Ok(())
-                })?;
-                let payload = json!({ "id": id, "timeline": p.inspect() });
-                emit(
-                    json_mode,
-                    &payload,
-                    &format!("Added keyframe to {id} at {time:.2}s"),
-                )?;
-            }
-            TimelineCommands::AddTransition {
-                project,
-                after_index,
-                kind,
-                duration,
-            } => {
-                let (id, p) = mutate_and_save(&project, |p| {
-                    Ok(p.add_transition(after_index, kind.into(), duration)?)
-                })?;
-                let payload = json!({ "added_id": id, "timeline": p.inspect() });
-                emit(
-                    json_mode,
-                    &payload,
-                    &format!("Added transition {id} after clip {after_index}"),
-                )?;
-            }
-            TimelineCommands::AddDucking(args) => {
-                let AddDuckingArgs {
-                    project,
-                    target_bgm_id,
-                    sidechain,
-                    sidechain_track_id,
-                    threshold_db,
-                    ratio,
-                    attack_ms,
-                    release_ms,
-                    depth_db,
-                } = *args;
-                let params = DuckingParams {
-                    target_bgm_id,
-                    sidechain_source: parse_sidechain_source(sidechain, sidechain_track_id),
-                    threshold_db,
-                    ratio,
-                    attack_ms,
-                    release_ms,
-                    duck_depth_db: depth_db,
-                };
-                let (id, p) = mutate_and_save(&project, |p| Ok(p.add_ducking(params)?))?;
-                let payload = json!({ "added_id": id, "timeline": p.inspect() });
-                emit(json_mode, &payload, &format!("Added ducking rule {id}"))?;
-            }
-            TimelineCommands::Macro(args) => {
-                let MacroArgs {
-                    project,
-                    name,
-                    at,
-                    start,
-                    end,
-                    duration,
-                    sfx,
-                    hit_point,
-                    text,
-                    sender,
-                    time_label,
-                    avatar_initials,
-                    unread,
-                    character,
-                    role,
-                    lut,
-                    theme,
-                    align,
-                    accent_color,
-                } = *args;
-                let macro_name = name.as_str();
-                let params = MacroParams {
-                    at_sec: at,
-                    start_sec: start,
-                    end_sec: end,
-                    duration_sec: duration,
-                    sfx_source: sfx,
-                    hit_point_sec: hit_point,
-                    text,
-                    sender,
-                    time_label,
-                    avatar_initials,
-                    unread_count: unread,
-                    theme: theme.map(Into::into),
-                    character_name: character,
-                    role_title: role,
-                    accent_color,
-                    align: align.map(Into::into),
-                    lut_path: lut,
-                };
-                let (res, p) =
-                    mutate_and_save(&project, |p| Ok(apply_macro(p, macro_name, &params)?))?;
-                let payload = json!({
-                    "macro_name": res.macro_name,
-                    "created_ids": res.created_ids,
-                    "timeline": p.inspect()
-                });
-                emit(
-                    json_mode,
-                    &payload,
-                    &format!(
-                        "Applied macro {} (created {} item(s))",
-                        res.macro_name,
-                        res.created_ids.len()
-                    ),
-                )?;
-            }
-            TimelineCommands::AddVector(args) => {
-                let AddVectorArgs {
-                    project,
-                    kind,
-                    start,
-                    end,
-                    x,
-                    y,
-                    sender,
-                    message,
-                    time_label,
-                    avatar_initials,
-                    unread,
-                    theme,
-                    character,
-                    role,
-                    accent_color,
-                    align,
-                    text,
-                    preset,
-                    font_size,
-                    position,
-                } = *args;
-                let vec_kind = match kind {
-                    CliVectorKind::WechatPopup => {
-                        let sender = sender
-                            .filter(|s| !s.trim().is_empty())
-                            .ok_or_else(|| anyhow!("--sender is required for wechat-popup"))?;
-                        let message = message
-                            .or(text)
-                            .filter(|s| !s.trim().is_empty())
-                            .ok_or_else(|| {
-                                anyhow!("--message (or --text) is required for wechat-popup")
-                            })?;
-                        VectorOverlayKind::WeChatPopup {
-                            sender,
-                            message,
-                            time_label,
-                            avatar_initials,
-                            theme: theme.into(),
-                            unread_count: unread,
-                        }
-                    }
-                    CliVectorKind::CharacterNameplate => {
-                        let character_name = character
-                            .or(text)
-                            .filter(|s| !s.trim().is_empty())
-                            .ok_or_else(|| {
-                                anyhow!("--character is required for character-nameplate")
-                            })?;
-                        VectorOverlayKind::CharacterNameplate {
-                            character_name,
-                            role_title: role.unwrap_or_default(),
-                            accent_color,
-                            align: align.into(),
-                        }
-                    }
-                    CliVectorKind::FancyCaption => {
-                        let text = text
-                            .filter(|s| !s.trim().is_empty())
-                            .ok_or_else(|| anyhow!("--text is required for fancy-caption"))?;
-                        VectorOverlayKind::FancyCaption {
-                            text,
-                            preset: preset.into(),
-                            font_size,
-                            position: position.into(),
-                        }
-                    }
-                };
-                let (id, p) = mutate_and_save(&project, |p| {
-                    Ok(p.add_vector_overlay(start, end, x, y, vec_kind)?)
-                })?;
-                let payload = json!({ "added_id": id, "timeline": p.inspect() });
-                emit(json_mode, &payload, &format!("Added vector overlay {id}"))?;
-            }
-            TimelineCommands::AddMarker {
+            } = *args;
+            let kf = Keyframe {
+                time_sec: time,
+                property: property.into(),
+                value,
+                easing: easing.into(),
+            };
+            let (_, p) = mutate_and_save(&project, |p| {
+                p.add_keyframe(&id, kf)?;
+                Ok(())
+            })?;
+            let payload = json!({ "id": id, "timeline": p.inspect() });
+            emit(
+                json_mode,
+                &payload,
+                &format!("Added keyframe to {id} at {time:.2}s"),
+            )
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[inline(never)]
+fn handle_tl_add_clip(json_mode: bool, args: AddClipArgs) -> Result<()> {
+    let AddClipArgs {
+        project,
+        source,
+        in_sec,
+        out_sec,
+        volume,
+        mute,
+        fit_mode,
+        audio_lead,
+        audio_lag,
+        speed,
+        snap_cuts,
+        snap_threshold,
+        snap_tolerance,
+    } = args;
+    let (eff_in, eff_out) = if snap_cuts {
+        let report = detect_scene_cuts(Path::new(&source), snap_threshold)?;
+        snap_range_to_cuts(in_sec, out_sec, &report.cuts_sec, snap_tolerance)
+    } else {
+        (in_sec, out_sec)
+    };
+    let (id, p) = mutate_and_save(&project, |p| {
+        let id = p.add_video_clip(source, eff_in, eff_out, volume, mute, fit_mode.into())?;
+        if (speed - 1.0).abs() > 1e-6 || audio_lead > 0.0 || audio_lag > 0.0 {
+            p.update_video_clip(
+                &id,
+                None,
+                None,
+                None,
+                None,
+                Some(speed),
+                Some(audio_lead),
+                Some(audio_lag),
+            )?;
+        }
+        Ok(id)
+    })?;
+    let payload = json!({
+        "added_id": id,
+        "in_sec": eff_in,
+        "out_sec": eff_out,
+        "speed": speed,
+        "snapped": snap_cuts,
+        "audio_lead_sec": audio_lead,
+        "audio_lag_sec": audio_lag,
+        "timeline": p.inspect()
+    });
+    emit(json_mode, &payload, &format!("Added video clip {id}"))
+}
+
+#[inline(never)]
+fn handle_tl_set_clip(json_mode: bool, args: SetClipArgs) -> Result<()> {
+    let SetClipArgs {
+        project,
+        id,
+        in_sec,
+        out_sec,
+        volume,
+        mute,
+        speed,
+        audio_lead,
+        audio_lag,
+    } = args;
+    let (_, p) = mutate_and_save(&project, |p| {
+        p.update_video_clip(
+            &id, in_sec, out_sec, volume, mute, speed, audio_lead, audio_lag,
+        )?;
+        Ok(())
+    })?;
+    let payload = json!({ "updated_id": id, "timeline": p.inspect() });
+    emit(json_mode, &payload, &format!("Updated video clip {id}"))
+}
+
+#[inline(never)]
+fn handle_tl_batch(json_mode: bool, args: BatchArgs) -> Result<()> {
+    let BatchArgs {
+        project,
+        ops,
+        ops_file,
+    } = args;
+    let raw = match (ops, ops_file) {
+        (Some(s), _) => s,
+        (None, Some(path)) => fs::read_to_string(&path)
+            .with_context(|| format!("failed to read ops file {}", path.display()))?,
+        (None, None) => {
+            return Err(anyhow!("provide either --ops <json> or --ops-file <path>"));
+        }
+    };
+    let parsed: Vec<TimelineBatchOp> =
+        serde_json::from_str(&raw).context("failed to parse TimelineBatchOp JSON")?;
+    let (ids, p) = mutate_and_save(&project, |p| Ok(p.apply_batch(&parsed)?))?;
+    let payload = json!({
+        "applied_count": parsed.len(),
+        "ids": ids,
+        "timeline": p.inspect()
+    });
+    emit(
+        json_mode,
+        &payload,
+        &format!("Applied {} batch operations atomically", parsed.len()),
+    )
+}
+
+#[inline(never)]
+fn handle_timeline_tracks(json_mode: bool, action: TimelineCommands) -> Result<()> {
+    match action {
+        TimelineCommands::AddSfx(args) => handle_tl_add_sfx(json_mode, *args),
+        TimelineCommands::AddBgm(args) => handle_tl_add_bgm(json_mode, *args),
+        TimelineCommands::SetBgm(args) => handle_tl_set_bgm(json_mode, *args),
+        TimelineCommands::AddDucking(args) => handle_tl_add_ducking(json_mode, *args),
+        TimelineCommands::AddSubtitle(args) => handle_tl_add_subtitle(json_mode, *args),
+        TimelineCommands::SetSubtitle(args) => handle_tl_set_subtitle(json_mode, *args),
+        TimelineCommands::AddFx(args) => handle_tl_add_fx(json_mode, *args),
+        TimelineCommands::AddOverlay(args) => handle_tl_add_overlay(json_mode, *args),
+        _ => unreachable!(),
+    }
+}
+
+#[inline(never)]
+fn handle_tl_add_sfx(json_mode: bool, args: AddSfxArgs) -> Result<()> {
+    let AddSfxArgs {
+        project,
+        source,
+        at,
+        hit_point,
+        trim_start,
+        duration,
+        volume_db,
+        asset_id,
+    } = args;
+    let (id, p) = mutate_and_save(&project, |p| {
+        Ok(p.add_sfx(
+            source, at, hit_point, trim_start, duration, volume_db, asset_id,
+        )?)
+    })?;
+    let payload = json!({ "added_id": id, "timeline": p.inspect() });
+    emit(json_mode, &payload, &format!("Added SFX {id} at {at:.2}s"))
+}
+
+#[inline(never)]
+fn handle_tl_add_bgm(json_mode: bool, args: AddBgmArgs) -> Result<()> {
+    let AddBgmArgs {
+        project,
+        source,
+        start,
+        end,
+        volume_db,
+        loop_audio,
+        fade_in,
+        fade_out,
+        asset_id,
+    } = args;
+    let (id, p) = mutate_and_save(&project, |p| {
+        Ok(p.add_bgm(
+            source, start, end, volume_db, loop_audio, fade_in, fade_out, asset_id,
+        )?)
+    })?;
+    let payload = json!({ "added_id": id, "timeline": p.inspect() });
+    emit(json_mode, &payload, &format!("Added BGM {id}"))
+}
+
+#[inline(never)]
+fn handle_tl_set_bgm(json_mode: bool, args: SetBgmArgs) -> Result<()> {
+    let SetBgmArgs {
+        project,
+        id,
+        start,
+        end,
+        clear_end,
+        volume_db,
+        fade_in,
+        fade_out,
+        loop_audio,
+    } = args;
+    let end_opt = if clear_end { Some(None) } else { end.map(Some) };
+    let (_, p) = mutate_and_save(&project, |p| {
+        p.update_bgm(
+            &id, start, end_opt, volume_db, fade_in, fade_out, loop_audio,
+        )?;
+        Ok(())
+    })?;
+    let payload = json!({ "updated_id": id, "timeline": p.inspect() });
+    emit(json_mode, &payload, &format!("Updated BGM {id}"))
+}
+
+#[inline(never)]
+fn handle_tl_add_ducking(json_mode: bool, args: AddDuckingArgs) -> Result<()> {
+    let AddDuckingArgs {
+        project,
+        target_bgm_id,
+        sidechain,
+        sidechain_track_id,
+        threshold_db,
+        ratio,
+        attack_ms,
+        release_ms,
+        depth_db,
+    } = args;
+    let params = DuckingParams {
+        target_bgm_id,
+        sidechain_source: parse_sidechain_source(sidechain, sidechain_track_id),
+        threshold_db,
+        ratio,
+        attack_ms,
+        release_ms,
+        duck_depth_db: depth_db,
+    };
+    let (id, p) = mutate_and_save(&project, |p| Ok(p.add_ducking(params)?))?;
+    let payload = json!({ "added_id": id, "timeline": p.inspect() });
+    emit(json_mode, &payload, &format!("Added ducking rule {id}"))
+}
+
+#[inline(never)]
+fn handle_tl_add_subtitle(json_mode: bool, args: AddSubtitleArgs) -> Result<()> {
+    let AddSubtitleArgs {
+        project,
+        start,
+        end,
+        text,
+        style,
+        position,
+    } = args;
+    let (id, p) = mutate_and_save(&project, |p| {
+        Ok(p.add_subtitle(start, end, text, style.into(), position.into())?)
+    })?;
+    let payload = json!({ "added_id": id, "timeline": p.inspect() });
+    emit(json_mode, &payload, &format!("Added subtitle {id}"))
+}
+
+#[inline(never)]
+fn handle_tl_set_subtitle(json_mode: bool, args: SetSubtitleArgs) -> Result<()> {
+    let SetSubtitleArgs {
+        project,
+        id,
+        text,
+        start,
+        end,
+        style,
+        position,
+    } = args;
+    let (_, p) = mutate_and_save(&project, |p| {
+        p.update_subtitle(
+            &id,
+            text,
+            start,
+            end,
+            style.map(Into::into),
+            position.map(Into::into),
+        )?;
+        Ok(())
+    })?;
+    let payload = json!({ "updated_id": id, "timeline": p.inspect() });
+    emit(json_mode, &payload, &format!("Updated subtitle {id}"))
+}
+
+#[inline(never)]
+fn handle_tl_add_fx(json_mode: bool, args: AddFxArgs) -> Result<()> {
+    let AddFxArgs {
+        project,
+        kind,
+        start,
+        duration,
+        opacity,
+        intensity,
+        scale,
+        radius,
+    } = args;
+    let eff = match kind {
+        CliEffectKind::FlashWhite => EffectKind::FlashWhite {
+            duration_sec: duration,
+            opacity,
+        },
+        CliEffectKind::FlashRed => EffectKind::FlashRed {
+            duration_sec: duration,
+            opacity,
+        },
+        CliEffectKind::Shake => EffectKind::Shake {
+            duration_sec: duration,
+            intensity: intensity.unwrap_or(12.0),
+        },
+        CliEffectKind::FadeIn => EffectKind::FadeIn {
+            duration_sec: duration,
+        },
+        CliEffectKind::FadeOut => EffectKind::FadeOut {
+            duration_sec: duration,
+        },
+        CliEffectKind::ZoomPunch => EffectKind::ZoomPunch {
+            duration_sec: duration,
+            scale,
+        },
+        CliEffectKind::Vignette => EffectKind::Vignette {
+            duration_sec: duration,
+            intensity: intensity.unwrap_or(0.5),
+        },
+        CliEffectKind::ChromaticAberration => EffectKind::ChromaticAberration {
+            duration_sec: duration,
+            intensity: intensity.unwrap_or(8.0),
+        },
+        CliEffectKind::Grayscale => EffectKind::Grayscale {
+            duration_sec: duration,
+        },
+        CliEffectKind::Blur => EffectKind::Blur {
+            duration_sec: duration,
+            radius,
+        },
+    };
+    let (id, p) = mutate_and_save(&project, |p| Ok(p.add_effect(eff, start)?))?;
+    let payload = json!({ "added_id": id, "timeline": p.inspect() });
+    emit(json_mode, &payload, &format!("Added effect {id}"))
+}
+
+#[inline(never)]
+fn handle_tl_add_overlay(json_mode: bool, args: AddOverlayArgs) -> Result<()> {
+    let AddOverlayArgs {
+        project,
+        source,
+        kind,
+        in_sec,
+        out_sec,
+        at,
+        x,
+        y,
+        width,
+        height,
+        opacity,
+        blend,
+        chroma_color,
+        chroma_similarity,
+        chroma_blend,
+        volume,
+        mute,
+    } = args;
+    let ov_kind: OverlayKind = kind.into();
+    let chroma_key = if let Some(color) = chroma_color {
+        Some(ChromaKeyConfig {
+            color,
+            similarity: chroma_similarity,
+            blend: chroma_blend,
+        })
+    } else if ov_kind == OverlayKind::ChromaKey {
+        Some(ChromaKeyConfig {
+            color: "#00FF00".to_string(),
+            similarity: chroma_similarity,
+            blend: chroma_blend,
+        })
+    } else {
+        None
+    };
+    let params = OverlayParams {
+        source,
+        kind: ov_kind,
+        in_sec,
+        out_sec,
+        timeline_start_sec: at,
+        x,
+        y,
+        width,
+        height,
+        opacity,
+        blend_mode: blend.into(),
+        chroma_key,
+        volume,
+        mute,
+    };
+    let (id, p) = mutate_and_save(&project, |p| Ok(p.add_overlay(params)?))?;
+    let payload = json!({ "added_id": id, "timeline": p.inspect() });
+    emit(json_mode, &payload, &format!("Added overlay {id}"))
+}
+
+#[inline(never)]
+fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()> {
+    match action {
+        TimelineCommands::Macro(args) => handle_tl_macro(json_mode, *args),
+        TimelineCommands::AddVector(args) => handle_tl_add_vector(json_mode, *args),
+        TimelineCommands::AddMarker(args) => {
+            let AddMarkerArgs {
                 project,
                 at,
                 label,
                 author,
                 color,
                 note,
-            } => {
-                let (id, p) = mutate_and_save(&project, |p| {
-                    Ok(p.add_marker(at, label, color, author, note)?)
-                })?;
-                let payload = json!({ "added_id": id, "timeline": p.inspect() });
-                emit(
-                    json_mode,
-                    &payload,
-                    &format!("Added marker {id} at {at:.2}s"),
-                )?;
-            }
-            TimelineCommands::SetLut {
-                project,
-                path,
+            } = *args;
+            let (id, p) = mutate_and_save(&project, |p| {
+                Ok(p.add_marker(at, label, color, author, note)?)
+            })?;
+            let payload = json!({ "added_id": id, "timeline": p.inspect() });
+            emit(
+                json_mode,
+                &payload,
+                &format!("Added marker {id} at {at:.2}s"),
+            )
+        }
+        TimelineCommands::SetLut {
+            project,
+            path,
+            intensity,
+        } => {
+            let cfg = path.map(|lut_path| LutConfig {
+                path: lut_path,
                 intensity,
-            } => {
-                let cfg = path.map(|lut_path| LutConfig {
-                    path: lut_path,
-                    intensity,
-                });
-                let (_, p) = mutate_and_save(&project, |p| Ok(p.set_lut(cfg)?))?;
-                let payload = json!({ "timeline": p.inspect() });
-                emit(json_mode, &payload, "Updated LUT configuration")?;
-            }
-            TimelineCommands::Remove { project, id } => {
-                let (removed, p) = mutate_and_save(&project, |p| Ok(p.remove_by_id(&id)?))?;
-                let payload = json!({ "removed": removed, "timeline": p.inspect() });
-                emit(
-                    json_mode,
-                    &payload,
-                    &if removed {
-                        format!("Removed {id}")
-                    } else {
-                        format!("Item {id} not found")
-                    },
-                )?;
-            }
-            TimelineCommands::Undo { project } => {
-                let (p, st) = with_project_lock(&project, || {
-                    let p = undo(&project)?;
-                    let st = touch_preview_state(&project, "cli")?;
-                    Ok((p, st))
-                })?;
-                if let Some(ref url) = st.ui_control_url {
-                    send_ui_notify(url);
-                }
-                let insp = p.inspect();
-                emit(json_mode, &insp, "Undid last timeline mutation")?;
-            }
-            TimelineCommands::Redo { project } => {
-                let (p, st) = with_project_lock(&project, || {
-                    let p = redo(&project)?;
-                    let st = touch_preview_state(&project, "cli")?;
-                    Ok((p, st))
-                })?;
-                if let Some(ref url) = st.ui_control_url {
-                    send_ui_notify(url);
-                }
-                let insp = p.inspect();
-                emit(json_mode, &insp, "Redid timeline mutation")?;
-            }
-            TimelineCommands::Validate { project } => {
-                let p = load_project(&project)?;
-                let issues = validate_project(&p);
-                let msg = if issues.is_empty() {
-                    "No issues found".to_string()
+            });
+            let (_, p) = mutate_and_save(&project, |p| Ok(p.set_lut(cfg)?))?;
+            let payload = json!({ "timeline": p.inspect() });
+            emit(json_mode, &payload, "Updated LUT configuration")
+        }
+        TimelineCommands::Remove { project, id } => {
+            let (removed, p) = mutate_and_save(&project, |p| Ok(p.remove_by_id(&id)?))?;
+            let payload = json!({ "removed": removed, "timeline": p.inspect() });
+            emit(
+                json_mode,
+                &payload,
+                &if removed {
+                    format!("Removed {id}")
                 } else {
-                    format!("Found {} issue(s)", issues.len())
-                };
-                emit(json_mode, &issues, &msg)?;
+                    format!("Item {id} not found")
+                },
+            )
+        }
+        TimelineCommands::Undo { project } => {
+            let (p, st) = with_project_lock(&project, || {
+                let p = undo(&project)?;
+                let st = touch_preview_state(&project, "cli")?;
+                Ok((p, st))
+            })?;
+            if let Some(ref url) = st.ui_control_url {
+                send_ui_notify(url);
             }
-        },
-        Commands::Asset { action } => match action {
-            AssetCommands::SynthStarter { dir } => {
-                let files = synthesize_starter_sfx(&dir)?;
-                let paths: Vec<String> = files
-                    .iter()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .collect();
-                let payload = json!({ "created": paths });
-                emit(
-                    json_mode,
-                    &payload,
-                    &format!("Synthesized {} starter CC0 SFX files", paths.len()),
-                )?;
+            let insp = p.inspect();
+            emit(json_mode, &insp, "Undid last timeline mutation")
+        }
+        TimelineCommands::Redo { project } => {
+            let (p, st) = with_project_lock(&project, || {
+                let p = redo(&project)?;
+                let st = touch_preview_state(&project, "cli")?;
+                Ok((p, st))
+            })?;
+            if let Some(ref url) = st.ui_control_url {
+                send_ui_notify(url);
             }
-            AssetCommands::FetchCc0Starter { dir, catalog } => {
-                let report = fetch_bigsoundbank_cc0_starter(&dir, catalog.as_deref())?;
-                let msg = format!(
-                    "Fetched {} real BigSoundBank CC0 SFX into {} (errors={})",
-                    report.downloaded.len(),
-                    report.out_dir,
-                    report.errors.len()
-                );
-                emit(json_mode, &report, &msg)?;
-            }
-            AssetCommands::Analyze { wav } => {
-                let a = analyze_wav(&wav)?;
-                let msg = format!(
-                    "{} | dur={:.3}s peak={:.1}dBFS rms={:.1}dBFS trim=[{:.3},{:.3}] hit={:.3}s",
-                    wav.display(),
-                    a.duration_sec,
-                    a.peak_dbfs,
-                    a.rms_dbfs,
-                    a.trim_start_sec,
-                    a.trim_end_sec,
-                    a.hit_point_sec
-                );
-                emit(json_mode, &a, &msg)?;
-            }
-            AssetCommands::SplitVariations {
-                audio,
-                out_dir,
-                prefix,
-                target_lufs,
-                silence_db,
-                min_silence,
-                min_hit_dur,
-            } => {
-                let resolved_prefix = prefix.unwrap_or_else(|| {
-                    audio
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or("variation")
-                        .to_string()
-                });
-                let out_dir_str = out_dir.display().to_string();
-                let opts = SplitVariationsOptions {
-                    out_dir,
-                    prefix: resolved_prefix,
-                    target_lufs,
-                    silence_db,
-                    min_silence_sec: min_silence,
-                    min_hit_dur_sec: min_hit_dur,
-                    ..Default::default()
-                };
-                let is_wav = audio
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+            let insp = p.inspect();
+            emit(json_mode, &insp, "Redid timeline mutation")
+        }
+        TimelineCommands::Validate { project } => {
+            let p = load_project(&project)?;
+            let issues = validate_project(&p);
+            let msg = if issues.is_empty() {
+                "No issues found".to_string()
+            } else {
+                format!("Found {} issue(s)", issues.len())
+            };
+            emit(json_mode, &issues, &msg)
+        }
+        _ => unreachable!(),
+    }
+}
 
-                let mut _temp_dir: Option<TempDir> = None;
-                let wav_path = if is_wav {
-                    audio.clone()
-                } else {
-                    let td = TempDir::new()?;
-                    let converted = td.path().join("converted_input.wav");
-                    convert_audio_to_wav(&audio, &converted)?;
-                    _temp_dir = Some(td);
-                    converted
-                };
+#[inline(never)]
+fn handle_tl_macro(json_mode: bool, args: MacroArgs) -> Result<()> {
+    let MacroArgs {
+        project,
+        name,
+        at,
+        start,
+        end,
+        duration,
+        sfx,
+        hit_point,
+        text,
+        sender,
+        time_label,
+        avatar_initials,
+        unread,
+        character,
+        role,
+        lut,
+        theme,
+        align,
+        accent_color,
+    } = args;
+    let macro_name = name.as_str();
+    let params = MacroParams {
+        at_sec: at,
+        start_sec: start,
+        end_sec: end,
+        duration_sec: duration,
+        sfx_source: sfx,
+        hit_point_sec: hit_point,
+        text,
+        sender,
+        time_label,
+        avatar_initials,
+        unread_count: unread,
+        theme: theme.map(Into::into),
+        character_name: character,
+        role_title: role,
+        accent_color,
+        align: align.map(Into::into),
+        lut_path: lut,
+    };
+    let (res, p) = mutate_and_save(&project, |p| Ok(apply_macro(p, macro_name, &params)?))?;
+    let payload = json!({
+        "macro_name": res.macro_name,
+        "created_ids": res.created_ids,
+        "timeline": p.inspect()
+    });
+    emit(
+        json_mode,
+        &payload,
+        &format!(
+            "Applied macro {} (created {} item(s))",
+            res.macro_name,
+            res.created_ids.len()
+        ),
+    )
+}
 
-                let mut result = split_audio_variations(&wav_path, &opts)?;
-                result.source_path = audio;
-                let msg = format!(
-                    "Split {} variation(s) into {}",
-                    result.variations.len(),
-                    out_dir_str
-                );
-                emit(json_mode, &result, &msg)?;
+#[inline(never)]
+fn handle_tl_add_vector(json_mode: bool, args: AddVectorArgs) -> Result<()> {
+    let AddVectorArgs {
+        project,
+        kind,
+        start,
+        end,
+        x,
+        y,
+        sender,
+        message,
+        time_label,
+        avatar_initials,
+        unread,
+        theme,
+        character,
+        role,
+        accent_color,
+        align,
+        text,
+        preset,
+        font_size,
+        position,
+    } = args;
+    let vec_kind = match kind {
+        CliVectorKind::WechatPopup => {
+            let sender = sender
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("--sender is required for wechat-popup"))?;
+            let message = message
+                .or(text)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("--message (or --text) is required for wechat-popup"))?;
+            VectorOverlayKind::WeChatPopup {
+                sender,
+                message,
+                time_label,
+                avatar_initials,
+                theme: theme.into(),
+                unread_count: unread,
             }
-            AssetCommands::Import {
-                dir,
-                catalog,
-                pack_id,
-                license,
-                tier,
-            } => {
-                let mut cat = AssetCatalog::load(&catalog)?;
-                let count = cat.import_directory(&dir, &pack_id, license.into(), tier.into())?;
-                cat.save(&catalog)?;
-                let payload = json!({
-                    "imported": count,
-                    "total_entries": cat.entries.len(),
-                    "catalog": catalog.to_string_lossy()
-                });
-                emit(
-                    json_mode,
-                    &payload,
-                    &format!("Imported {count} asset(s) into {}", catalog.display()),
-                )?;
+        }
+        CliVectorKind::CharacterNameplate => {
+            let character_name = character
+                .or(text)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("--character is required for character-nameplate"))?;
+            VectorOverlayKind::CharacterNameplate {
+                character_name,
+                role_title: role.unwrap_or_default(),
+                accent_color,
+                align: align.into(),
             }
-            AssetCommands::Search {
+        }
+        CliVectorKind::FancyCaption => {
+            let text = text
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("--text is required for fancy-caption"))?;
+            VectorOverlayKind::FancyCaption {
+                text,
+                preset: preset.into(),
+                font_size,
+                position: position.into(),
+            }
+        }
+    };
+    let (id, p) = mutate_and_save(&project, |p| {
+        Ok(p.add_vector_overlay(start, end, x, y, vec_kind)?)
+    })?;
+    let payload = json!({ "added_id": id, "timeline": p.inspect() });
+    emit(json_mode, &payload, &format!("Added vector overlay {id}"))
+}
+
+#[inline(never)]
+fn handle_asset(json_mode: bool, action: AssetCommands) -> Result<()> {
+    match action {
+        AssetCommands::SynthStarter { dir } => {
+            let files = synthesize_starter_sfx(&dir)?;
+            let paths: Vec<String> = files
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            let payload = json!({ "created": paths });
+            emit(
+                json_mode,
+                &payload,
+                &format!("Synthesized {} starter CC0 SFX files", paths.len()),
+            )
+        }
+        AssetCommands::FetchCc0Starter { dir, catalog } => {
+            let report = fetch_bigsoundbank_cc0_starter(&dir, catalog.as_deref())?;
+            let msg = format!(
+                "Fetched {} real BigSoundBank CC0 SFX into {} (errors={})",
+                report.downloaded.len(),
+                report.out_dir,
+                report.errors.len()
+            );
+            emit(json_mode, &report, &msg)
+        }
+        AssetCommands::Analyze { wav } => {
+            let a = analyze_wav(&wav)?;
+            let msg = format!(
+                "{} | dur={:.3}s peak={:.1}dBFS rms={:.1}dBFS trim=[{:.3},{:.3}] hit={:.3}s",
+                wav.display(),
+                a.duration_sec,
+                a.peak_dbfs,
+                a.rms_dbfs,
+                a.trim_start_sec,
+                a.trim_end_sec,
+                a.hit_point_sec
+            );
+            emit(json_mode, &a, &msg)
+        }
+        AssetCommands::SplitVariations(args) => handle_asset_split(json_mode, *args),
+        AssetCommands::Import {
+            dir,
+            catalog,
+            pack_id,
+            license,
+            tier,
+        } => {
+            let mut cat = AssetCatalog::load(&catalog)?;
+            let count = cat.import_directory(&dir, &pack_id, license.into(), tier.into())?;
+            cat.save(&catalog)?;
+            let payload = json!({
+                "imported": count,
+                "total_entries": cat.entries.len(),
+                "catalog": catalog.to_string_lossy()
+            });
+            emit(
+                json_mode,
+                &payload,
+                &format!("Imported {count} asset(s) into {}", catalog.display()),
+            )
+        }
+        AssetCommands::Search(args) => {
+            let AssetSearchArgs {
                 catalog,
                 query,
                 asset_type,
@@ -1915,141 +2222,212 @@ fn main() -> Result<()> {
                 ai_train_only,
                 max_duration,
                 limit,
-            } => {
-                let cat = AssetCatalog::load(&catalog)?;
-                let matches = cat.search(&AssetQuery {
-                    query,
-                    asset_type: asset_type.map(Into::into),
-                    tier: tier.map(Into::into),
-                    redistribute_only,
-                    ai_train_only,
-                    max_duration_sec: max_duration,
-                    limit,
-                });
-                emit(
-                    json_mode,
-                    &matches,
-                    &format!("Matched {} asset(s)", matches.len()),
-                )?;
-            }
-        },
-        Commands::Pack { action } => match action {
-            PackCommands::Install {
-                source,
-                dest,
-                catalog,
-                tier,
-            } => {
-                let res =
-                    install_pack_from_source(&source, &dest, catalog.as_deref(), tier.into())?;
-                let msg = format!(
-                    "Installed pack '{}' ({} v{}, license={:?}) with {} asset(s) to {}",
-                    res.pack_id,
-                    res.pack_name,
-                    res.version,
-                    res.license,
-                    res.imported_count,
-                    res.install_dir.display()
-                );
-                emit(json_mode, &res, &msg)?;
-            }
-        },
-        Commands::Asr { action } => match action {
-            AsrCommands::DownloadModel { model, dest_dir } => {
-                let path = download_whisper_model(&model, dest_dir.as_deref())?;
-                let payload = json!({
-                    "model": model,
-                    "path": path.to_string_lossy()
-                });
-                emit(
-                    json_mode,
-                    &payload,
-                    &format!("Whisper model ready at {}", path.display()),
-                )?;
-            }
-            AsrCommands::Transcribe {
-                media,
-                backend,
-                endpoint,
-                api_key,
-                model,
-                language,
-                prompt,
-                cli_bin,
-                transcript,
-                out,
-                apply_to,
-                style,
-                position,
-            } => {
-                let opts = AsrOptions {
-                    language,
-                    model,
-                    prompt,
-                    endpoint_url: endpoint,
-                    api_key,
-                    cli_bin,
-                    transcript_path: transcript,
-                };
-                let asr_backend: Box<dyn AsrBackend> = match backend {
-                    CliAsrBackend::Mock => Box::new(MockAsrBackend::new()),
-                    CliAsrBackend::OpenaiHttp => Box::new(OpenAiWhisperHttpBackend::new()),
-                    CliAsrBackend::WhisperCli => Box::new(WhisperCliBackend::new()),
-                    CliAsrBackend::FfmpegWhisper => {
-                        let model_ref = opts.model.as_deref().unwrap_or("base");
-                        let model_path = {
-                            let p = PathBuf::from(model_ref);
-                            if p.exists() {
-                                p
-                            } else {
-                                whisper_model_path(model_ref)
-                            }
-                        };
-                        Box::new(FfmpegWhisperBackend::new(model_path, true))
-                    }
-                    CliAsrBackend::Import => Box::new(TranscriptImportBackend::new()),
-                };
+            } = *args;
+            let cat = AssetCatalog::load(&catalog)?;
+            let matches = cat.search(&AssetQuery {
+                query,
+                asset_type: asset_type.map(Into::into),
+                tier: tier.map(Into::into),
+                redistribute_only,
+                ai_train_only,
+                max_duration_sec: max_duration,
+                limit,
+            });
+            emit(
+                json_mode,
+                &matches,
+                &format!("Matched {} asset(s)", matches.len()),
+            )
+        }
+    }
+}
 
-                let result = transcribe_media(&media, asr_backend.as_ref(), &opts)?;
-                if let Some(out_path) = &out {
-                    if let Some(parent) = out_path.parent()
-                        && !parent.as_os_str().is_empty()
-                    {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(out_path, serde_json::to_string_pretty(&result)?)?;
+#[inline(never)]
+fn handle_asset_split(json_mode: bool, args: SplitVariationsArgs) -> Result<()> {
+    let SplitVariationsArgs {
+        audio,
+        out_dir,
+        prefix,
+        target_lufs,
+        silence_db,
+        min_silence,
+        min_hit_dur,
+    } = args;
+    let resolved_prefix = prefix.unwrap_or_else(|| {
+        audio
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("variation")
+            .to_string()
+    });
+    let out_dir_str = out_dir.display().to_string();
+    let opts = SplitVariationsOptions {
+        out_dir,
+        prefix: resolved_prefix,
+        target_lufs,
+        silence_db,
+        min_silence_sec: min_silence,
+        min_hit_dur_sec: min_hit_dur,
+        ..Default::default()
+    };
+    let is_wav = audio
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+
+    let mut _temp_dir: Option<TempDir> = None;
+    let wav_path = if is_wav {
+        audio.clone()
+    } else {
+        let td = TempDir::new()?;
+        let converted = td.path().join("converted_input.wav");
+        convert_audio_to_wav(&audio, &converted)?;
+        _temp_dir = Some(td);
+        converted
+    };
+
+    let mut result = split_audio_variations(&wav_path, &opts)?;
+    result.source_path = audio;
+    let msg = format!(
+        "Split {} variation(s) into {}",
+        result.variations.len(),
+        out_dir_str
+    );
+    emit(json_mode, &result, &msg)
+}
+
+#[inline(never)]
+fn handle_pack(json_mode: bool, action: PackCommands) -> Result<()> {
+    match action {
+        PackCommands::Install {
+            source,
+            dest,
+            catalog,
+            tier,
+        } => {
+            let res = install_pack_from_source(&source, &dest, catalog.as_deref(), tier.into())?;
+            let msg = format!(
+                "Installed pack '{}' ({} v{}, license={:?}) with {} asset(s) to {}",
+                res.pack_id,
+                res.pack_name,
+                res.version,
+                res.license,
+                res.imported_count,
+                res.install_dir.display()
+            );
+            emit(json_mode, &res, &msg)
+        }
+    }
+}
+
+#[inline(never)]
+fn handle_asr(json_mode: bool, action: AsrCommands) -> Result<()> {
+    match action {
+        AsrCommands::DownloadModel { model, dest_dir } => {
+            let path = download_whisper_model(&model, dest_dir.as_deref())?;
+            let payload = json!({
+                "model": model,
+                "path": path.to_string_lossy()
+            });
+            emit(
+                json_mode,
+                &payload,
+                &format!("Whisper model ready at {}", path.display()),
+            )
+        }
+        AsrCommands::Transcribe(args) => handle_asr_transcribe(json_mode, *args),
+    }
+}
+
+#[inline(never)]
+fn handle_asr_transcribe(json_mode: bool, args: AsrTranscribeArgs) -> Result<()> {
+    let AsrTranscribeArgs {
+        media,
+        backend,
+        endpoint,
+        api_key,
+        model,
+        language,
+        prompt,
+        cli_bin,
+        transcript,
+        out,
+        apply_to,
+        style,
+        position,
+    } = args;
+    let opts = AsrOptions {
+        language,
+        model,
+        prompt,
+        endpoint_url: endpoint,
+        api_key,
+        cli_bin,
+        transcript_path: transcript,
+    };
+    let asr_backend: Box<dyn AsrBackend> = match backend {
+        CliAsrBackend::Mock => Box::new(MockAsrBackend::new()),
+        CliAsrBackend::OpenaiHttp => Box::new(OpenAiWhisperHttpBackend::new()),
+        CliAsrBackend::WhisperCli => Box::new(WhisperCliBackend::new()),
+        CliAsrBackend::FfmpegWhisper => {
+            let model_ref = opts.model.as_deref().unwrap_or("base");
+            let model_path = {
+                let p = PathBuf::from(model_ref);
+                if p.exists() {
+                    p
+                } else {
+                    whisper_model_path(model_ref)
                 }
+            };
+            Box::new(FfmpegWhisperBackend::new(model_path, true))
+        }
+        CliAsrBackend::Import => Box::new(TranscriptImportBackend::new()),
+    };
 
-                let mut payload = serde_json::to_value(&result)?;
-                if let Some(project_path) = &apply_to {
-                    let (applied_ids, p) = mutate_and_save(project_path, |p| {
-                        Ok(apply_transcript_to_project(
-                            p,
-                            &result,
-                            style.into(),
-                            position.into(),
-                        )?)
-                    })?;
-                    if let Some(obj) = payload.as_object_mut() {
-                        obj.insert(
-                            "applied_subtitle_ids".to_string(),
-                            serde_json::to_value(applied_ids)?,
-                        );
-                        obj.insert("timeline".to_string(), serde_json::to_value(p.inspect())?);
-                    }
-                }
+    let result = transcribe_media(&media, asr_backend.as_ref(), &opts)?;
+    if let Some(out_path) = &out {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(out_path, serde_json::to_string_pretty(&result)?)?;
+    }
 
-                let msg = format!(
-                    "Transcribed {} segment(s) via '{}' ({:.2}s)",
-                    result.segments.len(),
-                    result.backend,
-                    result.duration_sec
-                );
-                emit(json_mode, &payload, &msg)?;
-            }
-        },
-        Commands::AutoCut { action } => match action {
-            AutoCutCommands::Silence {
+    let mut payload = serde_json::to_value(&result)?;
+    if let Some(project_path) = &apply_to {
+        let (applied_ids, p) = mutate_and_save(project_path, |p| {
+            Ok(apply_transcript_to_project(
+                p,
+                &result,
+                style.into(),
+                position.into(),
+            )?)
+        })?;
+        if let Some(obj) = payload.as_object_mut() {
+            obj.insert(
+                "applied_subtitle_ids".to_string(),
+                serde_json::to_value(applied_ids)?,
+            );
+            obj.insert("timeline".to_string(), serde_json::to_value(p.inspect())?);
+        }
+    }
+
+    let msg = format!(
+        "Transcribed {} segment(s) via '{}' ({:.2}s)",
+        result.segments.len(),
+        result.backend,
+        result.duration_sec
+    );
+    emit(json_mode, &payload, &msg)
+}
+
+#[inline(never)]
+fn handle_auto_cut(json_mode: bool, action: AutoCutCommands) -> Result<()> {
+    match action {
+        AutoCutCommands::Silence(args) => {
+            let AutoCutSilenceArgs {
                 media,
                 noise_db,
                 min_silence,
@@ -2058,76 +2436,82 @@ fn main() -> Result<()> {
                 volume,
                 mute,
                 fit_mode,
-            } => {
-                let report = detect_silence_gaps(&media, noise_db, min_silence, padding)?;
-                let mut payload = serde_json::to_value(&report)?;
-                if let Some(project_path) = &apply_to {
-                    let (added_ids, p) = mutate_and_save(project_path, |p| {
-                        Ok(auto_cut_into_project(
-                            p,
-                            &media,
-                            AutoCutMode::Silence,
-                            noise_db,
-                            min_silence,
-                            padding,
-                            0.30,
-                            volume,
-                            mute,
-                            fit_mode.into(),
-                        )?)
-                    })?;
-                    if let Some(obj) = payload.as_object_mut() {
-                        obj.insert("added_ids".to_string(), serde_json::to_value(added_ids)?);
-                        obj.insert("timeline".to_string(), serde_json::to_value(p.inspect())?);
-                    }
+            } = *args;
+            let report = detect_silence_gaps(&media, noise_db, min_silence, padding)?;
+            let mut payload = serde_json::to_value(&report)?;
+            if let Some(project_path) = &apply_to {
+                let (added_ids, p) = mutate_and_save(project_path, |p| {
+                    Ok(auto_cut_into_project(
+                        p,
+                        &media,
+                        AutoCutMode::Silence,
+                        noise_db,
+                        min_silence,
+                        padding,
+                        0.30,
+                        volume,
+                        mute,
+                        fit_mode.into(),
+                    )?)
+                })?;
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("added_ids".to_string(), serde_json::to_value(added_ids)?);
+                    obj.insert("timeline".to_string(), serde_json::to_value(p.inspect())?);
                 }
-                let msg = format!(
-                    "Detected {} silence span(s) -> {} speech segment(s)",
-                    report.silent_spans.len(),
-                    report.speech_segments.len()
-                );
-                emit(json_mode, &payload, &msg)?;
             }
-            AutoCutCommands::Scenes {
+            let msg = format!(
+                "Detected {} silence span(s) -> {} speech segment(s)",
+                report.silent_spans.len(),
+                report.speech_segments.len()
+            );
+            emit(json_mode, &payload, &msg)
+        }
+        AutoCutCommands::Scenes(args) => {
+            let AutoCutScenesArgs {
                 media,
                 threshold,
                 apply_to,
                 volume,
                 mute,
                 fit_mode,
-            } => {
-                let report = detect_scene_cuts(&media, threshold)?;
-                let mut payload = serde_json::to_value(&report)?;
-                if let Some(project_path) = &apply_to {
-                    let (added_ids, p) = mutate_and_save(project_path, |p| {
-                        Ok(auto_cut_into_project(
-                            p,
-                            &media,
-                            AutoCutMode::Scenes,
-                            -35.0,
-                            0.35,
-                            0.08,
-                            threshold,
-                            volume,
-                            mute,
-                            fit_mode.into(),
-                        )?)
-                    })?;
-                    if let Some(obj) = payload.as_object_mut() {
-                        obj.insert("added_ids".to_string(), serde_json::to_value(added_ids)?);
-                        obj.insert("timeline".to_string(), serde_json::to_value(p.inspect())?);
-                    }
+            } = *args;
+            let report = detect_scene_cuts(&media, threshold)?;
+            let mut payload = serde_json::to_value(&report)?;
+            if let Some(project_path) = &apply_to {
+                let (added_ids, p) = mutate_and_save(project_path, |p| {
+                    Ok(auto_cut_into_project(
+                        p,
+                        &media,
+                        AutoCutMode::Scenes,
+                        -35.0,
+                        0.35,
+                        0.08,
+                        threshold,
+                        volume,
+                        mute,
+                        fit_mode.into(),
+                    )?)
+                })?;
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("added_ids".to_string(), serde_json::to_value(added_ids)?);
+                    obj.insert("timeline".to_string(), serde_json::to_value(p.inspect())?);
                 }
-                let msg = format!(
-                    "Detected {} scene cut(s) -> {} segment(s)",
-                    report.cuts_sec.len(),
-                    report.segments.len()
-                );
-                emit(json_mode, &payload, &msg)?;
             }
-        },
-        Commands::Preview { action } => match action {
-            PreviewCommands::ContactSheet {
+            let msg = format!(
+                "Detected {} scene cut(s) -> {} segment(s)",
+                report.cuts_sec.len(),
+                report.segments.len()
+            );
+            emit(json_mode, &payload, &msg)
+        }
+    }
+}
+
+#[inline(never)]
+fn handle_preview(json_mode: bool, action: PreviewCommands) -> Result<()> {
+    match action {
+        PreviewCommands::ContactSheet(args) => {
+            let ContactSheetArgs {
                 media,
                 out,
                 start,
@@ -2136,149 +2520,197 @@ fn main() -> Result<()> {
                 rows,
                 width,
                 no_timestamps,
-            } => {
-                let res = generate_contact_sheet(
-                    &media,
-                    &out,
-                    &ContactSheetOptions {
-                        start_sec: start,
-                        end_sec: end,
-                        cols,
-                        rows,
-                        tile_width: width,
-                        show_timestamps: !no_timestamps,
-                    },
-                )?;
-                emit(
-                    json_mode,
-                    &res,
-                    &format!(
-                        "Wrote {}x{} contact sheet to {}",
-                        res.cols, res.rows, res.output_path
-                    ),
-                )?;
-            }
-            PreviewCommands::State { project } => {
-                let p = load_project(&project)?;
-                let state = load_or_init_preview_state(&project, p.canvas.fps)?;
-                let mut payload = serde_json::to_value(&state)?;
-                if let Some(obj) = payload.as_object_mut() {
-                    obj.insert("markers".to_string(), serde_json::to_value(&p.markers)?);
-                    obj.insert(
-                        "total_duration_sec".to_string(),
-                        json!(p.total_duration_sec()),
-                    );
-                }
-                let msg = format!(
-                    "Preview rev={} frame={} ({:.3}s @ {}fps) updated_by={} markers={}",
-                    state.revision,
-                    state.playhead_frame,
-                    state.playhead_sec,
-                    state.fps,
-                    state.last_updated_by,
-                    p.markers.len()
-                );
-                emit(json_mode, &payload, &msg)?;
-            }
-            PreviewCommands::Seek {
-                project,
-                frame,
-                time,
-            } => {
-                if frame.is_none() && time.is_none() {
-                    return Err(anyhow!("preview seek requires --frame or --time"));
-                }
-                if let Some(t) = time
-                    && (!t.is_finite() || t < 0.0)
-                {
-                    return Err(anyhow!("--time must be finite and non-negative"));
-                }
-                let state = with_project_lock(&project, || {
-                    let p = load_project(&project)?;
-                    let proj_fps = if p.canvas.fps > 0.0 {
-                        p.canvas.fps
-                    } else {
-                        30.0
-                    };
-                    mutate_preview_state_locked(&project, "cli", |state| {
-                        let fps = if state.fps > 0.0 { state.fps } else { proj_fps };
-                        state.fps = fps;
-
-                        if let Some(f) = frame {
-                            state.playhead_frame = f;
-                            state.playhead_sec = (f as f64) / fps;
-                        } else if let Some(t) = time {
-                            state.playhead_sec = t.max(0.0);
-                            state.playhead_frame =
-                                (state.playhead_sec * fps).round().max(0.0) as u64;
-                        }
-                        Ok(())
-                    })
-                })?;
-                if let Some(ref url) = state.ui_control_url {
-                    send_ui_notify(url);
-                }
-                let msg = format!(
-                    "Seeked preview to frame {} ({:.3}s), rev={}",
-                    state.playhead_frame, state.playhead_sec, state.revision
-                );
-                emit(json_mode, &state, &msg)?;
-            }
-            PreviewCommands::Ui { project } => {
-                kumocut_ui::launch_preview_window(&project)?;
-            }
-        },
-        Commands::Audit { action } => match action {
-            AuditCommands::Audio {
-                media,
-                silence_db,
-                min_silence,
-            } => {
-                let report = audit_audio(&media, silence_db, min_silence)?;
-                let msg = format!(
-                    "{} | mean={:?}dB max={:?}dB clip={} quiet={} silences={}",
-                    report.path,
-                    report.mean_volume_db,
-                    report.max_volume_db,
-                    report.clipping_warning,
-                    report.too_quiet_warning,
-                    report.silent_spans.len()
-                );
-                emit(json_mode, &report, &msg)?;
-            }
-        },
-        Commands::Render {
-            project,
-            out,
-            crf,
-            preset,
-            font_name,
-            backend,
-        } => {
-            let p = load_project(&project)?;
-            let res = render_project(
-                &p,
-                &RenderOptions {
-                    output_path: out,
-                    crf,
-                    preset,
-                    font_name,
-                    backend: backend.into(),
+            } = *args;
+            let res = generate_contact_sheet(
+                &media,
+                &out,
+                &ContactSheetOptions {
+                    start_sec: start,
+                    end_sec: end,
+                    cols,
+                    rows,
+                    tile_width: width,
+                    show_timestamps: !no_timestamps,
                 },
             )?;
             emit(
                 json_mode,
                 &res,
                 &format!(
-                    "Rendered {:.2}s video ({}) to {}",
-                    res.duration_sec, res.backend_used, res.output_path
+                    "Wrote {}x{} contact sheet to {}",
+                    res.cols, res.rows, res.output_path
                 ),
-            )?;
+            )
         }
-        Commands::Mcp => {
-            run_stdio_server()?;
+        PreviewCommands::State { project } => {
+            let p = load_project(&project)?;
+            let state = load_or_init_preview_state(&project, p.canvas.fps)?;
+            let mut payload = serde_json::to_value(&state)?;
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("markers".to_string(), serde_json::to_value(&p.markers)?);
+                obj.insert(
+                    "total_duration_sec".to_string(),
+                    json!(p.total_duration_sec()),
+                );
+            }
+            let msg = format!(
+                "Preview rev={} frame={} ({:.3}s @ {}fps) updated_by={} markers={}",
+                state.revision,
+                state.playhead_frame,
+                state.playhead_sec,
+                state.fps,
+                state.last_updated_by,
+                p.markers.len()
+            );
+            emit(json_mode, &payload, &msg)
+        }
+        PreviewCommands::Seek {
+            project,
+            frame,
+            time,
+        } => {
+            if frame.is_none() && time.is_none() {
+                return Err(anyhow!("preview seek requires --frame or --time"));
+            }
+            if let Some(t) = time
+                && (!t.is_finite() || t < 0.0)
+            {
+                return Err(anyhow!("--time must be finite and non-negative"));
+            }
+            let state = with_project_lock(&project, || {
+                let p = load_project(&project)?;
+                let proj_fps = if p.canvas.fps > 0.0 {
+                    p.canvas.fps
+                } else {
+                    30.0
+                };
+                mutate_preview_state_locked(&project, "cli", |state| {
+                    let fps = if state.fps > 0.0 { state.fps } else { proj_fps };
+                    state.fps = fps;
+
+                    if let Some(f) = frame {
+                        state.playhead_frame = f;
+                        state.playhead_sec = (f as f64) / fps;
+                    } else if let Some(t) = time {
+                        state.playhead_sec = t.max(0.0);
+                        state.playhead_frame = (state.playhead_sec * fps).round().max(0.0) as u64;
+                    }
+                    Ok(())
+                })
+            })?;
+            if let Some(ref url) = state.ui_control_url {
+                send_ui_notify(url);
+            }
+            let msg = format!(
+                "Seeked preview to frame {} ({:.3}s), rev={}",
+                state.playhead_frame, state.playhead_sec, state.revision
+            );
+            emit(json_mode, &state, &msg)
+        }
+        PreviewCommands::Ui { project } => {
+            kumocut_ui::launch_preview_window(&project)?;
+            Ok(())
         }
     }
+}
 
-    Ok(())
+#[inline(never)]
+fn handle_audit(json_mode: bool, action: AuditCommands) -> Result<()> {
+    match action {
+        AuditCommands::Audio {
+            media,
+            silence_db,
+            min_silence,
+        } => {
+            let report = audit_audio(&media, silence_db, min_silence)?;
+            let msg = format!(
+                "{} | mean={:?}dB max={:?}dB clip={} quiet={} silences={}",
+                report.path,
+                report.mean_volume_db,
+                report.max_volume_db,
+                report.clipping_warning,
+                report.too_quiet_warning,
+                report.silent_spans.len()
+            );
+            emit(json_mode, &report, &msg)
+        }
+        AuditCommands::Beats { media, window, top } => {
+            let report = analyze_audio_energy(&media, window, top)?;
+            let msg = format!(
+                "{} | dur={:.2}s mean_rms={:.2}dB rec_gain={:+.2}dB climax={:.2}s peaks={:?}",
+                report.path,
+                report.duration_sec,
+                report.mean_rms_db,
+                report.recommended_bgm_gain_db,
+                report.climax_sec,
+                report.peaks_sec
+            );
+            emit(json_mode, &report, &msg)
+        }
+    }
+}
+
+#[inline(never)]
+fn handle_media(json_mode: bool, action: MediaCommands) -> Result<()> {
+    match action {
+        MediaCommands::Ingest {
+            input,
+            out_dir,
+            max_width,
+            fps,
+            crf,
+            proxy_width,
+            audio_mp3_preview,
+        } => {
+            let res = ingest_media(
+                &input,
+                &out_dir,
+                &IngestOptions {
+                    max_width,
+                    fps: Some(fps),
+                    crf,
+                    proxy_width,
+                    audio_mp3_preview,
+                },
+            )?;
+            let msg = format!(
+                "Ingested {} ({}) -> {} (proxy={:?})",
+                res.input, res.kind, res.output, res.proxy_output
+            );
+            emit(json_mode, &res, &msg)
+        }
+    }
+}
+
+#[inline(never)]
+fn handle_render(json_mode: bool, args: RenderArgs) -> Result<()> {
+    let RenderArgs {
+        project,
+        out,
+        crf,
+        preset,
+        font_name,
+        backend,
+        target_lufs,
+    } = args;
+    let p = load_project(&project)?;
+    let res = render_project(
+        &p,
+        &RenderOptions {
+            output_path: out,
+            crf,
+            preset,
+            font_name,
+            backend: backend.into(),
+            target_lufs,
+        },
+    )?;
+    emit(
+        json_mode,
+        &res,
+        &format!(
+            "Rendered {:.2}s video ({}) to {}",
+            res.duration_sec, res.backend_used, res.output_path
+        ),
+    )
 }

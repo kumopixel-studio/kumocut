@@ -845,4 +845,106 @@ fn jl_cut_audio_overlap_ops_split_and_validation() {
     let clip: kumocut_timeline::VideoClip = serde_json::from_value(legacy_json).unwrap();
     assert_eq!(clip.audio_lead_sec, 0.0);
     assert_eq!(clip.audio_lag_sec, 0.0);
+    assert_eq!(clip.speed, 1.0);
+}
+
+#[test]
+fn speed_update_clip_bgm_and_atomic_batch_ops() {
+    use kumocut_timeline::TimelineBatchOp;
+
+    let mut p = TimelineProject::new_with_preset("batch_test", ProjectPreset::Landscape16x9);
+    let ops = vec![
+        TimelineBatchOp::AddClip {
+            source: "a.mp4".into(),
+            in_sec: 1.0,
+            out_sec: 3.0,
+            volume: 0.8,
+            mute: false,
+            fit_mode: FitMode::Cover,
+            speed: 0.5,
+            audio_lead_sec: 0.0,
+            audio_lag_sec: 0.0,
+        },
+        TimelineBatchOp::AddClip {
+            source: "b.mp4".into(),
+            in_sec: 0.0,
+            out_sec: 4.0,
+            volume: 1.0,
+            mute: false,
+            fit_mode: FitMode::Cover,
+            speed: 2.0,
+            audio_lead_sec: 0.2,
+            audio_lag_sec: 0.0,
+        },
+        TimelineBatchOp::AddBgm {
+            source: "bgm.wav".into(),
+            start_sec: 0.0,
+            end_sec: None,
+            volume_db: -12.0,
+            loop_audio: true,
+            fade_in_sec: 0.4,
+            fade_out_sec: 1.0,
+            asset_id: None,
+        },
+        TimelineBatchOp::AddSubtitle {
+            start_sec: 0.5,
+            end_sec: 3.5,
+            text: "初稿".into(),
+            style: SubtitleStyle::Default,
+            position: SubtitlePosition::Bottom,
+        },
+    ];
+    let created = p.apply_batch(&ops).unwrap();
+    assert_eq!(created.len(), 4);
+    // 2.0s @ 0.5x = 4.0s, 4.0s @ 2.0x = 2.0s => total 6.0s
+    assert!((p.total_duration_sec() - 6.0).abs() < 1e-6);
+
+    p.update_video_clip(
+        &created[0],
+        None,
+        None,
+        Some(0.6),
+        None,
+        None,
+        None,
+        Some(0.15),
+    )
+    .unwrap();
+    assert!((p.video_track[0].volume - 0.6).abs() < 1e-6);
+    assert!((p.video_track[0].audio_lag_sec - 0.15).abs() < 1e-6);
+
+    // Split slow-mo clip (duration 4.0s @ 0.5x, source 1.0..3.0s) at timeline offset 2.0s -> source 2.0s
+    let (left, right) = p.split_video_clip(&created[0], 2.0).unwrap();
+    let insp = p.inspect();
+    let l = insp.video_clips.iter().find(|c| c.id == left).unwrap();
+    let r = insp.video_clips.iter().find(|c| c.id == right).unwrap();
+    assert!((l.in_sec - 1.0).abs() < 1e-6 && (l.out_sec - 2.0).abs() < 1e-6);
+    assert!((r.in_sec - 2.0).abs() < 1e-6 && (r.out_sec - 3.0).abs() < 1e-6);
+    assert!((l.speed - 0.5).abs() < 1e-6 && (r.speed - 0.5).abs() < 1e-6);
+
+    p.update_bgm(
+        &created[2],
+        Some(0.5),
+        Some(Some(5.5)),
+        Some(-8.0),
+        Some(0.2),
+        Some(1.5),
+        Some(false),
+    )
+    .unwrap();
+    assert!((p.bgm_track[0].start_sec - 0.5).abs() < 1e-6);
+    assert_eq!(p.bgm_track[0].end_sec, Some(5.5));
+    assert!((p.bgm_track[0].volume_db - (-8.0)).abs() < 1e-6);
+    assert!(!p.bgm_track[0].loop_audio);
+
+    assert!(
+        p.update_video_clip(&created[1], None, None, None, None, Some(5.0), None, None)
+            .is_err()
+    );
+    p.video_track[1].speed = 0.1;
+    assert!(
+        validate_project(&p)
+            .iter()
+            .any(|i| i.severity == IssueSeverity::Error && i.message.contains("speed"))
+    );
 }

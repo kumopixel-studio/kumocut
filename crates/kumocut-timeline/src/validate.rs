@@ -68,6 +68,16 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
                 ),
             });
         }
+        if !clip.speed.is_finite() || !(0.25..=4.0).contains(&clip.speed) {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(clip.id.clone()),
+                message: format!(
+                    "invalid clip speed ({}); must be finite and within 0.25..=4.0",
+                    clip.speed
+                ),
+            });
+        }
         if !clip.audio_lead_sec.is_finite()
             || clip.audio_lead_sec < 0.0
             || !clip.audio_lag_sec.is_finite()

@@ -2060,3 +2060,170 @@ fn jl_cut_render_and_scene_cut_snapping() {
         );
     }
 }
+
+#[test]
+fn adelay_sfx_speed_loudnorm_ingest_and_beats_analysis() {
+    use kumocut_render::{IngestOptions, analyze_audio_energy, audit_audio, ingest_media};
+
+    let dir = TempDir::new().unwrap();
+    let silent_wav = dir.path().join("silent.wav");
+    write_sine_wav(&silent_wav, 48000, 2.0, &[]);
+    let clip_mp4 = dir.path().join("base.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=navy:duration=2.0:size=320x180:rate=24",
+        "-i",
+        silent_wav.to_str().unwrap(),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        clip_mp4.to_str().unwrap(),
+    ]);
+
+    let sfx_wav = dir.path().join("ping.wav");
+    write_sine_wav(&sfx_wav, 48000, 0.4, &[(0.0, 0.4, 880.0, 0.6)]);
+    let bgm_wav = dir.path().join("bgm.wav");
+    write_sine_wav(&bgm_wav, 48000, 3.0, &[(0.0, 3.0, 220.0, 0.4)]);
+
+    // 1. Test delayed SFX & delayed BGM regression (must stay silent at 0.1..1.0s, audible at 1.55..1.85s)
+    let mut proj = TimelineProject::new_with_preset("adelay_fix", ProjectPreset::Landscape16x9);
+    proj.canvas.width = 320;
+    proj.canvas.height = 180;
+    proj.canvas.fps = 24.0;
+    let v1 = proj
+        .add_video_clip(
+            clip_mp4.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    // 0.5x slow-mo doubles 2.0s clip to 4.0s output!
+    proj.update_video_clip(&v1, None, None, None, None, Some(0.5), None, None)
+        .unwrap();
+    proj.add_sfx(
+        sfx_wav.to_string_lossy().to_string(),
+        1.5,
+        0.0,
+        0.0,
+        None,
+        -2.0,
+        None,
+    )
+    .unwrap();
+    proj.add_bgm(
+        bgm_wav.to_string_lossy().to_string(),
+        1.5,
+        Some(3.8),
+        -6.0,
+        false,
+        0.0,
+        0.0,
+        None,
+    )
+    .unwrap();
+
+    let out_mp4 = dir.path().join("speed_adelay_out.mp4");
+    let res = render_project(
+        &proj,
+        &RenderOptions {
+            output_path: out_mp4.clone(),
+            backend: RenderBackend::Ffmpeg,
+            target_lufs: Some(-14.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((res.duration_sec - 4.0).abs() < 0.05);
+    let probed = probe_media(&out_mp4).unwrap();
+    assert!((probed.duration_sec - 4.0).abs() < 0.15);
+
+    let window_rms = |media: &Path, start: f64, dur: f64| -> f32 {
+        let out = Command::new("ffmpeg")
+            .args([
+                "-ss",
+                &format!("{start:.3}"),
+                "-t",
+                &format!("{dur:.3}"),
+                "-i",
+                &media.to_string_lossy(),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "48000",
+                "-f",
+                "f32le",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        let samples: Vec<f32> = out
+            .stdout
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+        (sum_sq / samples.len().max(1) as f32).sqrt()
+    };
+    let early = window_rms(&out_mp4, 0.1, 0.9);
+    let late = window_rms(&out_mp4, 1.55, 0.30);
+    assert!(
+        early < 0.01,
+        "expected silence before delayed SFX/BGM at 0.1..1.0s, got rms={early}"
+    );
+    assert!(
+        late > 0.04,
+        "expected delayed SFX/BGM at 1.55..1.85s, got rms={late}"
+    );
+
+    let audit = audit_audio(&out_mp4, -40.0, 0.5).unwrap();
+    assert!(!audit.clipping_warning);
+
+    // 2. Test media ingest (video + proxy)
+    let ingest_dir = dir.path().join("ingested");
+    let ing = ingest_media(
+        &clip_mp4,
+        &ingest_dir,
+        &IngestOptions {
+            max_width: 320,
+            fps: Some(24.0),
+            crf: 23,
+            proxy_width: Some(160),
+            audio_mp3_preview: false,
+        },
+    )
+    .unwrap();
+    assert_eq!(ing.kind, "video");
+    assert!(Path::new(&ing.output).exists());
+    assert!(Path::new(ing.proxy_output.as_deref().unwrap()).exists());
+
+    // 3. Test audio energy / beats climax detector
+    let dyn_wav = dir.path().join("dynamic.wav");
+    write_sine_wav(
+        &dyn_wav,
+        48000,
+        6.0,
+        &[(0.0, 3.0, 300.0, 0.05), (3.0, 6.0, 440.0, 0.70)],
+    );
+    let energy = analyze_audio_energy(&dyn_wav, 0.5, 4).unwrap();
+    assert!(
+        energy.climax_sec >= 2.5 && energy.climax_sec <= 5.5,
+        "expected climax in loud half (2.5..5.5s), got {}",
+        energy.climax_sec
+    );
+    assert!(!energy.peaks_sec.is_empty());
+}
