@@ -78,6 +78,17 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
                 ),
             });
         }
+        if let Some(ve) = clip.speed_end
+            && (!ve.is_finite() || !(0.25..=4.0).contains(&ve))
+        {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(clip.id.clone()),
+                message: format!(
+                    "invalid clip speed_end ({ve}); must be finite and within 0.25..=4.0"
+                ),
+            });
+        }
         if !clip.audio_lead_sec.is_finite()
             || clip.audio_lead_sec < 0.0
             || !clip.audio_lag_sec.is_finite()
@@ -168,6 +179,20 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
                 severity: IssueSeverity::Warning,
                 item_id: Some(ov.id.clone()),
                 message: format!("overlay opacity ({:.2}) outside [0.0, 1.0]", ov.opacity),
+            });
+        }
+        if !ov.fade_in_sec.is_finite()
+            || ov.fade_in_sec < 0.0
+            || !ov.fade_out_sec.is_finite()
+            || ov.fade_out_sec < 0.0
+        {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(ov.id.clone()),
+                message: format!(
+                    "invalid overlay fade durations: fade_in_sec={} fade_out_sec={} (must be finite and >= 0)",
+                    ov.fade_in_sec, ov.fade_out_sec
+                ),
             });
         }
         if !Path::new(&ov.source).exists() {

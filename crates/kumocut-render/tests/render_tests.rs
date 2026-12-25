@@ -496,6 +496,7 @@ fn short_drama_full_render_overlays_keyframes_transitions_effects_macros_and_sid
             chroma_key: None,
             volume: 0.05,
             mute: false,
+            ..OverlayParams::default()
         })
         .unwrap();
     project
@@ -559,6 +560,7 @@ fn short_drama_full_render_overlays_keyframes_transitions_effects_macros_and_sid
             chroma_key: None,
             volume: 1.0,
             mute: true,
+            ..OverlayParams::default()
         })
         .unwrap();
 
@@ -578,6 +580,7 @@ fn short_drama_full_render_overlays_keyframes_transitions_effects_macros_and_sid
             chroma_key: None,
             volume: 1.0,
             mute: true,
+            ..OverlayParams::default()
         })
         .unwrap();
 
@@ -601,6 +604,7 @@ fn short_drama_full_render_overlays_keyframes_transitions_effects_macros_and_sid
             }),
             volume: 1.0,
             mute: true,
+            ..OverlayParams::default()
         })
         .unwrap();
 
@@ -1497,6 +1501,7 @@ fn all_18_transitions_and_track_id_ducking_and_rotation_keyframes() {
             chroma_key: None,
             volume: 0.2,
             mute: false,
+            ..OverlayParams::default()
         })
         .unwrap();
     proj.add_keyframe(
@@ -2454,4 +2459,343 @@ fn probe_skips_attached_cover_art_and_pan_right_concat_keeps_sar_1_1() {
     let out_mp4 = dir.path().join("sar_out.mp4");
     let res = render_project(&proj, &RenderOptions::new(&out_mp4)).unwrap();
     assert!((res.duration_sec - 2.0).abs() < 0.05);
+}
+
+#[test]
+fn v06_render_still_image_plates_layered_vfx_speed_ramp_and_ae_fx() {
+    use kumocut_timeline::{
+        CinemaLook, CinemaStyleConfig, ClipMotion, OverlayLayer, SubtitleAnimation,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let plate_png = dir.path().join("plate.png");
+    let leak_png = dir.path().join("leak.png");
+    let src_mp4 = dir.path().join("ramp_src.mp4");
+
+    // 1. Art plate PNG (dark navy sky) + pure black light-leak PNG with bright amber band
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x0B1528:size=320x180:d=1",
+        "-frames:v",
+        "1",
+        "-y",
+        plate_png.to_str().unwrap(),
+    ]);
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:size=320x180:d=1,drawbox=x=180:y=0:w=140:h=180:color=0xFF8833:t=fill,gblur=sigma=18",
+        "-frames:v",
+        "1",
+        "-y",
+        leak_png.to_str().unwrap(),
+    ]);
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=4.0:size=320x180:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=220:sample_rate=48000:duration=4.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        src_mp4.to_str().unwrap(),
+    ]);
+
+    let mut proj = TimelineProject::new_with_preset("v06_e2e", ProjectPreset::Landscape16x9);
+    proj.canvas.width = 320;
+    proj.canvas.height = 180;
+    proj.canvas.fps = 24.0;
+    proj.set_cinema(Some(CinemaStyleConfig {
+        look: CinemaLook::Filmic,
+        letterbox_ratio: Some(2.35),
+        vignette_strength: 0.25,
+        film_grain: 0.08,
+    }))
+    .unwrap();
+
+    // Still-image clip in video_track with SlowZoomIn
+    let v_plate = proj
+        .add_video_clip(
+            plate_png.to_string_lossy().to_string(),
+            0.0,
+            1.5,
+            1.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    proj.update_video_clip_style(&v_plate, Some(ClipMotion::SlowZoomIn), None, None, None)
+        .unwrap();
+
+    // Exponential speed-ramped video clip (2.0 -> 0.5 over 2.0s source)
+    let v_ramp = proj
+        .add_video_clip(
+            src_mp4.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            0.6,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    proj.update_video_clip(&v_ramp, None, None, None, None, Some(2.0), None, None)
+        .unwrap();
+    proj.set_clip_speed_end(&v_ramp, Some(0.5)).unwrap();
+    let expected_total = proj.total_duration_sec();
+
+    // OverCinema + OverSubtitles still-image VFX overlays with Screen blend, alpha fades, drift keyframes
+    let ov1 = proj
+        .add_overlay(OverlayParams {
+            source: leak_png.to_string_lossy().to_string(),
+            kind: OverlayKind::LightLeak,
+            layer: OverlayLayer::OverCinema,
+            in_sec: 0.0,
+            out_sec: 2.0,
+            timeline_start_sec: 0.2,
+            opacity: 0.65,
+            fade_in_sec: 0.3,
+            fade_out_sec: 0.4,
+            blend_mode: BlendMode::Screen,
+            ..OverlayParams::default()
+        })
+        .unwrap();
+    proj.add_keyframe(
+        &ov1,
+        Keyframe {
+            time_sec: 0.0,
+            property: KeyframeProperty::X,
+            value: -0.06,
+            easing: EasingKind::EaseOut,
+        },
+    )
+    .unwrap();
+    proj.add_keyframe(
+        &ov1,
+        Keyframe {
+            time_sec: 2.0,
+            property: KeyframeProperty::X,
+            value: 0.04,
+            easing: EasingKind::EaseOut,
+        },
+    )
+    .unwrap();
+    proj.add_overlay(OverlayParams {
+        source: leak_png.to_string_lossy().to_string(),
+        kind: OverlayKind::LightLeak,
+        layer: OverlayLayer::OverSubtitles,
+        in_sec: 0.0,
+        out_sec: 1.5,
+        timeline_start_sec: 1.6,
+        opacity: 0.25,
+        fade_in_sec: 0.25,
+        fade_out_sec: 0.25,
+        blend_mode: BlendMode::Screen,
+        ..OverlayParams::default()
+    })
+    .unwrap();
+
+    // All 3 new AE VFX
+    proj.add_effect(
+        EffectKind::GlowBloom {
+            duration_sec: 0.8,
+            intensity: 0.45,
+        },
+        1.5,
+    )
+    .unwrap();
+    proj.add_effect(
+        EffectKind::WhipBlur {
+            duration_sec: 0.25,
+            strength: 18.0,
+        },
+        1.4,
+    )
+    .unwrap();
+    proj.add_effect(
+        EffectKind::FlashExposure {
+            duration_sec: 0.25,
+            intensity: 0.65,
+        },
+        1.5,
+    )
+    .unwrap();
+
+    // AE animated subtitles
+    let s1 = proj
+        .add_subtitle(
+            0.1,
+            1.4,
+            "2026 **启程**",
+            SubtitleStyle::ChapterTitle,
+            SubtitlePosition::Center,
+        )
+        .unwrap();
+    proj.set_subtitle_animation(&s1, SubtitleAnimation::GlowReveal)
+        .unwrap();
+    let s2 = proj
+        .add_subtitle(
+            1.5,
+            2.3,
+            "2026",
+            SubtitleStyle::KineticBig,
+            SubtitlePosition::Center,
+        )
+        .unwrap();
+    proj.set_subtitle_animation(&s2, SubtitleAnimation::KineticPop)
+        .unwrap();
+    let s3 = proj
+        .add_subtitle(
+            2.4,
+            3.5,
+            "再见 **2026**",
+            SubtitleStyle::Cinema,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    proj.set_subtitle_animation(&s3, SubtitleAnimation::Typewriter)
+        .unwrap();
+    let s4 = proj
+        .add_subtitle(
+            0.2,
+            1.4,
+            "2026.01 · 序章",
+            SubtitleStyle::CornerMeta,
+            SubtitlePosition::TopRight,
+        )
+        .unwrap();
+    proj.set_subtitle_animation(&s4, SubtitleAnimation::CinemaTracking)
+        .unwrap();
+
+    let out_mp4 = dir.path().join("v06_ae_out.mp4");
+    let res = render_project(
+        &proj,
+        &RenderOptions {
+            output_path: out_mp4.clone(),
+            backend: RenderBackend::Ffmpeg,
+            font_name: Some("Noto Serif SC".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((res.duration_sec - expected_total).abs() < 0.05);
+    let meta = std::fs::metadata(&out_mp4).unwrap();
+    assert!(meta.len() > 5000, "rendered MP4 should be non-trivial");
+    let probed = probe_media(&out_mp4).unwrap();
+    assert_eq!(probed.width, Some(320));
+    assert_eq!(probed.height, Some(180));
+    assert!(
+        (probed.duration_sec - expected_total).abs() < 0.25,
+        "probed duration {} vs expected {}",
+        probed.duration_sec,
+        expected_total
+    );
+}
+
+#[test]
+fn screen_blend_and_glow_bloom_use_gbrp_without_magenta_cast() {
+    use kumocut_timeline::OverlayLayer;
+
+    let dir = TempDir::new().unwrap();
+    let base_png = dir.path().join("dark_blue.png");
+    let black_png = dir.path().join("pure_black.png");
+
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x102030:size=160x90:d=1",
+        "-frames:v",
+        "1",
+        "-y",
+        base_png.to_str().unwrap(),
+    ]);
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:size=160x90:d=1",
+        "-frames:v",
+        "1",
+        "-y",
+        black_png.to_str().unwrap(),
+    ]);
+
+    let mut proj = TimelineProject::new_with_preset("gbrp_check", ProjectPreset::Landscape16x9);
+    proj.canvas.width = 160;
+    proj.canvas.height = 90;
+    proj.canvas.fps = 24.0;
+    proj.add_video_clip(
+        base_png.to_string_lossy().to_string(),
+        0.0,
+        1.0,
+        1.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_overlay(OverlayParams {
+        source: black_png.to_string_lossy().to_string(),
+        kind: OverlayKind::LightLeak,
+        layer: OverlayLayer::OverCinema,
+        in_sec: 0.0,
+        out_sec: 1.0,
+        timeline_start_sec: 0.0,
+        opacity: 0.85,
+        blend_mode: BlendMode::Screen,
+        ..OverlayParams::default()
+    })
+    .unwrap();
+    proj.add_effect(
+        EffectKind::GlowBloom {
+            duration_sec: 1.0,
+            intensity: 0.45,
+        },
+        0.0,
+    )
+    .unwrap();
+
+    let out_mp4 = dir.path().join("gbrp_out.mp4");
+    render_project(&proj, &RenderOptions::new(&out_mp4)).unwrap();
+
+    let output = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-ss",
+            "0.5",
+            "-i",
+            out_mp4.to_str().unwrap(),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgba",
+            "-",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let px = &output.stdout;
+    let center = ((45 * 160) + 80) * 4;
+    let (r, g, b) = (px[center], px[center + 1], px[center + 2]);
+    // Original 0x102030 = (16, 32, 48). Buggy packed rgb24->yuv420p Screen gave R>95, G<15, B>115!
+    assert!(
+        r < 40 && g < 55 && b > 25 && (i32::from(r) - i32::from(g)).abs() < 35,
+        "unexpected color cast after Screen+GlowBloom: R={r} G={g} B={b}"
+    );
 }

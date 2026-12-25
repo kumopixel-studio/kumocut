@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use crate::model::{SubtitlePosition, SubtitleStyle, TimelineProject};
+use crate::model::{SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimelineProject};
 
 pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> String {
     let w = project.canvas.width;
@@ -29,6 +29,14 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
         .min((w as f32) * 0.042)
         .round()
         .clamp(18.0, 46.0) as u32;
+    let chapter_size = ((h as f32) * 0.056)
+        .min((w as f32) * 0.090)
+        .round()
+        .clamp(32.0, 114.0) as u32;
+    let kinetic_size = ((h as f32) * 0.118)
+        .min((w as f32) * 0.20)
+        .round()
+        .clamp(56.0, 210.0) as u32;
 
     let margin_h = ((w as f32) * 0.06).round().max(48.0) as u32;
     let margin_v = ((h as f32) * 0.14).round().max(24.0) as u32;
@@ -75,7 +83,15 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
     );
     let _ = writeln!(
         out,
-        "Style: CornerMeta,{font},{meta_size},&H24ECEAE4,&H0068D4FF,&H40000000,&H60000000,0,0,0,0,100,100,3,0,1,1,1,7,{meta_margin_h},{meta_margin_h},{meta_margin_v},1"
+        "Style: CornerMeta,{font},{meta_size},&H20ECEAE4,&H0068D4FF,&H40000000,&H70000000,0,0,0,0,100,100,3,0,1,1,1,7,{meta_margin_h},{meta_margin_h},{meta_margin_v},1"
+    );
+    let _ = writeln!(
+        out,
+        "Style: ChapterTitle,{font},{chapter_size},&H00FAF8F2,&H0068D4FF,&H00121212,&H90000000,0,0,0,0,100,100,10,0,1,1,3,5,{margin_h},{margin_h},{title_margin_v},1"
+    );
+    let _ = writeln!(
+        out,
+        "Style: KineticBig,{font},{kinetic_size},&H00FFFFFF,&H0068D4FF,&H00121212,&H98000000,-1,0,0,0,100,100,10,0,1,2,5,5,{margin_h},{margin_h},{title_margin_v},1"
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "[Events]");
@@ -90,13 +106,18 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
     for item in items {
         let start = format_ass_time(item.start_sec);
         let end = format_ass_time(item.end_sec);
-        let (style, def_fade_in, def_fade_out) = match item.style {
-            SubtitleStyle::Default => ("Default", 0_u32, 0_u32),
-            SubtitleStyle::Punch => ("Punch", 0_u32, 0_u32),
-            SubtitleStyle::TitleCard => ("TitleCard", 500_u32, 500_u32),
-            SubtitleStyle::Cinema => ("Cinema", 320_u32, 280_u32),
-            SubtitleStyle::Quote => ("Quote", 480_u32, 450_u32),
-            SubtitleStyle::CornerMeta => ("CornerMeta", 260_u32, 260_u32),
+        let dur_ms = ((item.end_sec - item.start_sec).max(0.05) * 1000.0).round() as u32;
+        let (style, def_fade_in, def_fade_out, base_fsp, mv_eff) = match item.style {
+            SubtitleStyle::Default => ("Default", 0_u32, 0_u32, 4_u32, margin_v),
+            SubtitleStyle::Punch => ("Punch", 0_u32, 0_u32, 4_u32, margin_v),
+            SubtitleStyle::TitleCard => ("TitleCard", 500_u32, 500_u32, 10_u32, title_margin_v),
+            SubtitleStyle::Cinema => ("Cinema", 320_u32, 280_u32, 7_u32, cinema_margin_v),
+            SubtitleStyle::Quote => ("Quote", 480_u32, 450_u32, 10_u32, margin_v),
+            SubtitleStyle::CornerMeta => ("CornerMeta", 180_u32, 180_u32, 4_u32, meta_margin_v),
+            SubtitleStyle::ChapterTitle => {
+                ("ChapterTitle", 480_u32, 460_u32, 12_u32, title_margin_v)
+            }
+            SubtitleStyle::KineticBig => ("KineticBig", 120_u32, 220_u32, 10_u32, title_margin_v),
         };
         let align = match item.position {
             SubtitlePosition::Bottom => 2,
@@ -107,20 +128,156 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
             SubtitlePosition::TopLeft => 7,
             SubtitlePosition::TopRight => 9,
         };
-        let fade_in = item.fade_in_ms.unwrap_or(def_fade_in);
-        let fade_out = item.fade_out_ms.unwrap_or(def_fade_out);
+        let (anim_def_in, anim_def_out) = match item.animation {
+            SubtitleAnimation::KineticPop => (80_u32, 180_u32),
+            SubtitleAnimation::Typewriter => (40_u32, 240_u32),
+            _ => (def_fade_in, def_fade_out),
+        };
+        let fade_in = item.fade_in_ms.unwrap_or(anim_def_in);
+        let fade_out = item.fade_out_ms.unwrap_or(anim_def_out);
         let fad_tag = if fade_in > 0 || fade_out > 0 {
             format!("\\fad({fade_in},{fade_out})")
         } else {
             String::new()
         };
+        let t_in = 650_u32.min((dur_ms / 2).max(40));
+        let out_dur = fade_out.max(300).min((dur_ms / 2).max(40));
+        let out_start = dur_ms.saturating_sub(out_dur);
         let formatted_text = convert_highlights(&item.text, style);
-        let _ = writeln!(
-            out,
-            "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}}}{formatted_text}"
-        );
+
+        match item.animation {
+            SubtitleAnimation::None => {
+                let _ = writeln!(
+                    out,
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}}}{formatted_text}"
+                );
+            }
+            SubtitleAnimation::CinemaTracking => {
+                let start_fsp = if base_fsp >= 10 { 2 } else { 1 };
+                let end_fsp = base_fsp + 2;
+                let _ = writeln!(
+                    out,
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}\\blur6\\fsp{start_fsp}\\t(0,{t_in},0.4,\\blur0.4\\fsp{base_fsp})\\t({out_start},{dur_ms},1.5,\\blur4\\fsp{end_fsp})}}{formatted_text}"
+                );
+            }
+            SubtitleAnimation::GlowReveal => {
+                let halo_fsp_start = if base_fsp >= 10 { 3 } else { 2 };
+                // Layer 0: soft warm champagne outer halo (AE Deep Glow approximation)
+                let _ = writeln!(
+                    out,
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}\\bord8\\shad0\\blur16\\1a&HFF&\\3a&H86&\\3c&H78D8FF&\\fsp{halo_fsp_start}\\t(0,{t_in},0.4,\\fsp{base_fsp})\\t({out_start},{dur_ms},1.4,\\blur22\\3a&HE4&)}}{formatted_text}"
+                );
+                // Layer 1: crisp foreground reveal
+                let _ = writeln!(
+                    out,
+                    "Dialogue: 1,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}\\blur5\\fsp{halo_fsp_start}\\t(0,{t_in},0.4,\\blur0.3\\fsp{base_fsp})\\t({out_start},{dur_ms},1.4,\\blur3)}}{formatted_text}"
+                );
+            }
+            SubtitleAnimation::SlideUp => {
+                let (cx, cy) =
+                    position_anchor(item.position, w, h, mv_eff, meta_margin_h, meta_margin_v);
+                let shift = ((h as f32) * 0.026).round().max(16.0) as i32;
+                let slide_ms = 420_u32.min((dur_ms / 2).max(40));
+                let _ = writeln!(
+                    out,
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}\\move({cx},{},{cx},{cy},0,{slide_ms})\\blur3\\t(0,{slide_ms},0.4,\\blur0.3)}}{formatted_text}",
+                    cy + shift
+                );
+            }
+            SubtitleAnimation::KineticPop => {
+                let pop_ms = 190_u32.min((dur_ms / 2).max(40));
+                let _ = writeln!(
+                    out,
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}\\fscx128\\fscy128\\blur3\\t(0,{pop_ms},0.35,\\fscx100\\fscy100\\blur0)}}{formatted_text}"
+                );
+            }
+            SubtitleAnimation::Typewriter => {
+                let tw_text = build_typewriter_text(&item.text, style, dur_ms);
+                let _ = writeln!(
+                    out,
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}}}{tw_text}"
+                );
+            }
+        }
     }
 
+    out
+}
+
+fn position_anchor(
+    position: SubtitlePosition,
+    w: u32,
+    h: u32,
+    margin_v: u32,
+    meta_margin_h: u32,
+    meta_margin_v: u32,
+) -> (i32, i32) {
+    let wi = w as i32;
+    let hi = h as i32;
+    let mv = margin_v as i32;
+    let mh = meta_margin_h as i32;
+    let mmv = meta_margin_v as i32;
+    match position {
+        SubtitlePosition::Bottom => (wi / 2, hi - mv),
+        SubtitlePosition::Center => (wi / 2, hi / 2),
+        SubtitlePosition::Top => (wi / 2, mv),
+        SubtitlePosition::BottomLeft => (mh, hi - mmv),
+        SubtitlePosition::BottomRight => (wi - mh, hi - mmv),
+        SubtitlePosition::TopLeft => (mh, mmv),
+        SubtitlePosition::TopRight => (wi - mh, mmv),
+    }
+}
+
+fn style_base_color(style_name: &str) -> &'static str {
+    match style_name {
+        "TitleCard" => "&HF8F6F0&",
+        "Cinema" => "&HF4F2EC&",
+        "Quote" => "&HF7F5EF&",
+        "CornerMeta" => "&HECEAE4&",
+        "ChapterTitle" => "&HFAF8F2&",
+        _ => "&HFFFFFF&",
+    }
+}
+
+fn build_typewriter_text(input: &str, style_name: &str, dur_ms: u32) -> String {
+    let sanitized = input.replace('\r', "");
+    // Parse chars alongside whether each char is inside `**highlight**`.
+    let mut tokens: Vec<(char, bool)> = Vec::new();
+    let mut in_hl = false;
+    let mut rest = sanitized.as_str();
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("**") {
+            in_hl = !in_hl;
+            rest = after;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        tokens.push((ch, in_hl));
+        rest = &rest[ch.len_utf8()..];
+    }
+    let visible_count = tokens.iter().filter(|(c, _)| *c != '\n').count().max(1);
+    let reveal_total = ((dur_ms as f64) * 0.70).round().clamp(220.0, 2600.0) as u32;
+    let step = (reveal_total as f64 / visible_count as f64).max(16.0);
+    let fade_char_ms = (step * 0.9).round().clamp(20.0, 90.0) as u32;
+    let base_col = style_base_color(style_name);
+
+    let mut out = String::with_capacity(sanitized.len() * 24);
+    let mut idx = 0_usize;
+    for (ch, hl) in tokens {
+        if ch == '\n' {
+            out.push_str("\\N");
+            continue;
+        }
+        let t0 = (idx as f64 * step).round() as u32;
+        let t1 = (t0 + fade_char_ms).min(dur_ms);
+        let color = if hl { "&H68D4FF&" } else { base_col };
+        let scale = if hl { "\\fscx108\\fscy108" } else { "" };
+        let _ = write!(
+            out,
+            "{{\\c{color}{scale}\\alpha&HFF&\\t({t0},{t1},\\alpha&H00&)}}{ch}"
+        );
+        idx += 1;
+    }
     out
 }
 
@@ -143,13 +300,7 @@ pub fn convert_highlights(input: &str, style_name: &str) -> String {
     let mut out = String::with_capacity(sanitized.len() + 24);
     let mut rest = sanitized.as_str();
     let highlight_prefix = "{\\c&H68D4FF&\\fscx108\\fscy108}";
-    let reset_color = match style_name {
-        "TitleCard" => "&HF8F6F0&",
-        "Cinema" => "&HF4F2EC&",
-        "Quote" => "&HF7F5EF&",
-        "CornerMeta" => "&HECEAE4&",
-        _ => "&HFFFFFF&",
-    };
+    let reset_color = style_base_color(style_name);
     let reset_tag = format!("{{\\c{reset_color}\\fscx100\\fscy100}}");
 
     while let Some(open_idx) = rest.find("**") {

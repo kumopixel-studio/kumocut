@@ -7,10 +7,11 @@ use thiserror::Error;
 
 use crate::model::{
     BgmClip, BlendMode, ChromaKeyConfig, CinemaStyleConfig, ClipMotion, DuckingRule, EffectKind,
-    FitMode, Keyframe, KeyframeProperty, LutConfig, OverlayClip, OverlayKind, ProjectPreset,
-    SfxClip, SidechainSource, SubtitleItem, SubtitlePosition, SubtitleStyle,
-    TIMELINE_SCHEMA_VERSION, TimelineMarker, TimelineProject, TimelineTransition, TransitionKind,
-    VectorOverlayItem, VectorOverlayKind, VideoClip, VideoEffect, effective_transition_overlap_sec,
+    FitMode, Keyframe, KeyframeProperty, LutConfig, OverlayClip, OverlayKind, OverlayLayer,
+    ProjectPreset, SfxClip, SidechainSource, SubtitleAnimation, SubtitleItem, SubtitlePosition,
+    SubtitleStyle, TIMELINE_SCHEMA_VERSION, TimelineMarker, TimelineProject, TimelineTransition,
+    TransitionKind, VectorOverlayItem, VectorOverlayKind, VideoClip, VideoEffect,
+    effective_transition_overlap_sec,
 };
 use crate::preview_state::{acquire_project_lock, atomic_write_file};
 use crate::validate::{ValidationIssue, validate_project};
@@ -50,6 +51,10 @@ fn default_batch_volume() -> f32 {
 }
 
 fn default_batch_one_f32() -> f32 {
+    1.0
+}
+
+fn default_batch_one_f64() -> f64 {
     1.0
 }
 
@@ -114,6 +119,8 @@ pub enum TimelineBatchOp {
         #[serde(default = "default_clip_speed_val")]
         speed: f64,
         #[serde(default)]
+        speed_end: Option<f64>,
+        #[serde(default)]
         motion: ClipMotion,
         #[serde(default)]
         brightness: f32,
@@ -138,6 +145,10 @@ pub enum TimelineBatchOp {
         mute: Option<bool>,
         #[serde(default)]
         speed: Option<f64>,
+        #[serde(default)]
+        speed_end: Option<f64>,
+        #[serde(default)]
+        clear_speed_end: bool,
         #[serde(default)]
         motion: Option<ClipMotion>,
         #[serde(default)]
@@ -237,6 +248,8 @@ pub enum TimelineBatchOp {
         #[serde(default)]
         position: SubtitlePosition,
         #[serde(default)]
+        animation: SubtitleAnimation,
+        #[serde(default)]
         fade_in_ms: Option<u32>,
         #[serde(default)]
         fade_out_ms: Option<u32>,
@@ -254,9 +267,47 @@ pub enum TimelineBatchOp {
         #[serde(default)]
         position: Option<SubtitlePosition>,
         #[serde(default)]
+        animation: Option<SubtitleAnimation>,
+        #[serde(default)]
         fade_in_ms: Option<u32>,
         #[serde(default)]
         fade_out_ms: Option<u32>,
+    },
+    AddOverlay {
+        source: String,
+        #[serde(default)]
+        kind: OverlayKind,
+        #[serde(default)]
+        layer: OverlayLayer,
+        #[serde(default)]
+        in_sec: f64,
+        out_sec: f64,
+        #[serde(default)]
+        timeline_start_sec: f64,
+        #[serde(default)]
+        x: f64,
+        #[serde(default)]
+        y: f64,
+        #[serde(default = "default_batch_one_f64")]
+        width: f64,
+        #[serde(default = "default_batch_one_f64")]
+        height: f64,
+        #[serde(default = "default_batch_one_f32")]
+        opacity: f32,
+        #[serde(default)]
+        fade_in_sec: f64,
+        #[serde(default)]
+        fade_out_sec: f64,
+        #[serde(default)]
+        blend_mode: BlendMode,
+        #[serde(default)]
+        chroma_key: Option<ChromaKeyConfig>,
+        #[serde(default = "default_batch_volume")]
+        volume: f32,
+        #[serde(default = "default_batch_true")]
+        mute: bool,
+        #[serde(default)]
+        keyframes: Vec<Keyframe>,
     },
     SetCinema {
         #[serde(default)]
@@ -295,6 +346,8 @@ pub struct ClipSpan {
     pub fit_mode: FitMode,
     #[serde(default = "default_clip_speed_val")]
     pub speed: f64,
+    #[serde(default)]
+    pub speed_end: Option<f64>,
     #[serde(default)]
     pub motion: ClipMotion,
     #[serde(default)]
@@ -369,6 +422,7 @@ pub struct TimelineInspection {
 pub struct OverlayParams {
     pub source: String,
     pub kind: OverlayKind,
+    pub layer: OverlayLayer,
     pub in_sec: f64,
     pub out_sec: f64,
     pub timeline_start_sec: f64,
@@ -377,6 +431,8 @@ pub struct OverlayParams {
     pub width: f64,
     pub height: f64,
     pub opacity: f32,
+    pub fade_in_sec: f64,
+    pub fade_out_sec: f64,
     pub blend_mode: BlendMode,
     pub chroma_key: Option<ChromaKeyConfig>,
     pub volume: f32,
@@ -388,6 +444,7 @@ impl Default for OverlayParams {
         Self {
             source: String::new(),
             kind: OverlayKind::Pip,
+            layer: OverlayLayer::UnderCinema,
             in_sec: 0.0,
             out_sec: 0.0,
             timeline_start_sec: 0.0,
@@ -396,6 +453,8 @@ impl Default for OverlayParams {
             width: 1.0,
             height: 1.0,
             opacity: 1.0,
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
             blend_mode: BlendMode::Normal,
             chroma_key: None,
             volume: 1.0,
@@ -489,6 +548,7 @@ impl TimelineProject {
                 mute: clip.mute,
                 fit_mode: clip.fit_mode,
                 speed: clip.effective_speed(),
+                speed_end: clip.speed_end,
                 motion: clip.motion,
                 brightness: clip.brightness,
                 contrast: clip.contrast,
@@ -537,6 +597,7 @@ impl TimelineProject {
             mute,
             fit_mode,
             speed: 1.0,
+            speed_end: None,
             motion: ClipMotion::None,
             brightness: 0.0,
             contrast: 1.0,
@@ -568,9 +629,11 @@ impl TimelineProject {
             });
         }
 
-        let split_at = self.video_track[idx].in_sec
-            + offset_in_clip_sec * self.video_track[idx].effective_speed();
+        let (src_offset, v_mid) =
+            self.video_track[idx].map_output_offset_to_source(offset_in_clip_sec);
+        let split_at = self.video_track[idx].in_sec + src_offset;
         let original = self.video_track[idx].clone();
+        let has_ramp = original.has_speed_ramp();
         let right_id = self.alloc_id("v");
 
         let mut left_keyframes = Vec::new();
@@ -587,6 +650,7 @@ impl TimelineProject {
 
         let left = VideoClip {
             out_sec: split_at,
+            speed_end: if has_ramp { Some(v_mid) } else { None },
             audio_lag_sec: 0.0,
             keyframes: left_keyframes,
             ..original.clone()
@@ -594,6 +658,7 @@ impl TimelineProject {
         let right = VideoClip {
             id: right_id.clone(),
             in_sec: split_at,
+            speed: if has_ramp { v_mid } else { original.speed },
             audio_lead_sec: 0.0,
             keyframes: right_keyframes,
             ..original
@@ -638,12 +703,22 @@ impl TimelineProject {
                 "volume must be non-negative".to_string(),
             ));
         }
+        if !params.fade_in_sec.is_finite()
+            || params.fade_in_sec < 0.0
+            || !params.fade_out_sec.is_finite()
+            || params.fade_out_sec < 0.0
+        {
+            return Err(TimelineError::InvalidParam(
+                "overlay fade durations must be finite and non-negative".to_string(),
+            ));
+        }
 
         let id = self.alloc_id("ov");
         self.overlay_track.push(OverlayClip {
             id: id.clone(),
             source: params.source,
             kind: params.kind,
+            layer: params.layer,
             in_sec: params.in_sec,
             out_sec: params.out_sec,
             timeline_start_sec: params.timeline_start_sec,
@@ -652,6 +727,8 @@ impl TimelineProject {
             width: params.width,
             height: params.height,
             opacity: params.opacity,
+            fade_in_sec: params.fade_in_sec,
+            fade_out_sec: params.fade_out_sec,
             blend_mode: params.blend_mode,
             chroma_key: params.chroma_key,
             volume: params.volume,
@@ -983,6 +1060,7 @@ impl TimelineProject {
             text,
             style,
             position,
+            animation: SubtitleAnimation::None,
             fade_in_ms: None,
             fade_out_ms: None,
         });
@@ -1134,6 +1212,41 @@ impl TimelineProject {
         if let Some(fo) = fade_out_ms {
             sub.fade_out_ms = Some(fo);
         }
+        Ok(())
+    }
+
+    pub fn set_subtitle_animation(
+        &mut self,
+        sub_id: &str,
+        animation: SubtitleAnimation,
+    ) -> Result<(), TimelineError> {
+        let sub = self
+            .subtitle_track
+            .iter_mut()
+            .find(|s| s.id == sub_id)
+            .ok_or_else(|| TimelineError::ItemNotFound(sub_id.to_string()))?;
+        sub.animation = animation;
+        Ok(())
+    }
+
+    pub fn set_clip_speed_end(
+        &mut self,
+        clip_id: &str,
+        speed_end: Option<f64>,
+    ) -> Result<(), TimelineError> {
+        if let Some(ve) = speed_end
+            && (!ve.is_finite() || !(0.25..=4.0).contains(&ve))
+        {
+            return Err(TimelineError::InvalidParam(
+                "speed_end must be finite and within 0.25..=4.0".to_string(),
+            ));
+        }
+        let clip = self
+            .video_track
+            .iter_mut()
+            .find(|c| c.id == clip_id)
+            .ok_or_else(|| TimelineError::ItemNotFound(clip_id.to_string()))?;
+        clip.speed_end = speed_end;
         Ok(())
     }
 
@@ -1361,6 +1474,7 @@ impl TimelineProject {
                     mute,
                     fit_mode,
                     speed,
+                    speed_end,
                     motion,
                     brightness,
                     contrast,
@@ -1389,6 +1503,9 @@ impl TimelineProject {
                             Some(*audio_lag_sec),
                         )?;
                     }
+                    if speed_end.is_some() {
+                        self.set_clip_speed_end(&id, *speed_end)?;
+                    }
                     if *motion != ClipMotion::None
                         || brightness.abs() > 1e-6
                         || (*contrast - 1.0).abs() > 1e-6
@@ -1411,6 +1528,8 @@ impl TimelineProject {
                     volume,
                     mute,
                     speed,
+                    speed_end,
+                    clear_speed_end,
                     motion,
                     brightness,
                     contrast,
@@ -1428,6 +1547,11 @@ impl TimelineProject {
                         *audio_lead_sec,
                         *audio_lag_sec,
                     )?;
+                    if *clear_speed_end {
+                        self.set_clip_speed_end(id, None)?;
+                    } else if let Some(ve) = speed_end {
+                        self.set_clip_speed_end(id, Some(*ve))?;
+                    }
                     if motion.is_some()
                         || brightness.is_some()
                         || contrast.is_some()
@@ -1555,11 +1679,15 @@ impl TimelineProject {
                     text,
                     style,
                     position,
+                    animation,
                     fade_in_ms,
                     fade_out_ms,
                 } => {
                     let id =
                         self.add_subtitle(*start_sec, *end_sec, text.clone(), *style, *position)?;
+                    if *animation != SubtitleAnimation::None {
+                        self.set_subtitle_animation(&id, *animation)?;
+                    }
                     if fade_in_ms.is_some() || fade_out_ms.is_some() {
                         self.set_subtitle_fade(&id, *fade_in_ms, *fade_out_ms)?;
                     }
@@ -1572,6 +1700,7 @@ impl TimelineProject {
                     end_sec,
                     style,
                     position,
+                    animation,
                     fade_in_ms,
                     fade_out_ms,
                 } => {
@@ -1583,10 +1712,57 @@ impl TimelineProject {
                         *style,
                         *position,
                     )?;
+                    if let Some(anim) = animation {
+                        self.set_subtitle_animation(id, *anim)?;
+                    }
                     if fade_in_ms.is_some() || fade_out_ms.is_some() {
                         self.set_subtitle_fade(id, *fade_in_ms, *fade_out_ms)?;
                     }
                     ids.push(id.clone());
+                }
+                TimelineBatchOp::AddOverlay {
+                    source,
+                    kind,
+                    layer,
+                    in_sec,
+                    out_sec,
+                    timeline_start_sec,
+                    x,
+                    y,
+                    width,
+                    height,
+                    opacity,
+                    fade_in_sec,
+                    fade_out_sec,
+                    blend_mode,
+                    chroma_key,
+                    volume,
+                    mute,
+                    keyframes,
+                } => {
+                    let id = self.add_overlay(OverlayParams {
+                        source: source.clone(),
+                        kind: *kind,
+                        layer: *layer,
+                        in_sec: *in_sec,
+                        out_sec: *out_sec,
+                        timeline_start_sec: *timeline_start_sec,
+                        x: *x,
+                        y: *y,
+                        width: *width,
+                        height: *height,
+                        opacity: *opacity,
+                        fade_in_sec: *fade_in_sec,
+                        fade_out_sec: *fade_out_sec,
+                        blend_mode: *blend_mode,
+                        chroma_key: chroma_key.clone(),
+                        volume: *volume,
+                        mute: *mute,
+                    })?;
+                    for kf in keyframes {
+                        self.add_keyframe(&id, kf.clone())?;
+                    }
+                    ids.push(id);
                 }
                 TimelineBatchOp::SetCinema { cinema } => {
                     self.set_cinema(cinema.clone())?;

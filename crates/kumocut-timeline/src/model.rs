@@ -201,6 +201,9 @@ pub struct VideoClip {
     /// Playback speed multiplier (`0.25..=4.0`, default `1.0`).
     #[serde(default = "default_clip_speed")]
     pub speed: f64,
+    /// Optional ending playback speed for exponential speed ramping (`0.25..=4.0`).
+    #[serde(default)]
+    pub speed_end: Option<f64>,
     /// Subtle Ken Burns camera motion for calm shots.
     #[serde(default)]
     pub motion: ClipMotion,
@@ -240,8 +243,44 @@ impl VideoClip {
         }
     }
 
+    pub fn effective_speed_end(&self) -> f64 {
+        match self.speed_end {
+            Some(ve) if ve.is_finite() && ve > 0.0 => ve.clamp(0.25, 4.0),
+            _ => self.effective_speed(),
+        }
+    }
+
+    pub fn has_speed_ramp(&self) -> bool {
+        (self.effective_speed_end() - self.effective_speed()).abs() > 1e-4
+    }
+
+    /// Output duration in seconds, using the closed-form integral for exponential
+    /// speed ramping `v(s) = v0 * (ve/v0)^(s/ds)`.
     pub fn duration_sec(&self) -> f64 {
-        (self.out_sec - self.in_sec).max(0.0) / self.effective_speed()
+        let ds = (self.out_sec - self.in_sec).max(0.0);
+        let v0 = self.effective_speed();
+        let ve = self.effective_speed_end();
+        if (ve - v0).abs() > 1e-4 {
+            ds * ((1.0 / v0) - (1.0 / ve)) / (ve / v0).ln()
+        } else {
+            ds / v0
+        }
+    }
+
+    /// Maps an output timeline offset `t` within this clip to `(source_offset_sec, inst_speed)`.
+    pub fn map_output_offset_to_source(&self, t_sec: f64) -> (f64, f64) {
+        let ds = (self.out_sec - self.in_sec).max(0.0);
+        let v0 = self.effective_speed();
+        let ve = self.effective_speed_end();
+        if (ve - v0).abs() <= 1e-4 || ds <= 1e-9 {
+            return ((t_sec * v0).clamp(0.0, ds), v0);
+        }
+        let r = ve / v0;
+        let ln_r = r.ln();
+        let inner = (1.0 - t_sec * v0 * ln_r / ds).max(1e-9);
+        let s = (-ds * inner.ln() / ln_r).clamp(0.0, ds);
+        let v_inst = v0 * r.powf(s / ds);
+        (s, v_inst)
     }
 }
 
@@ -292,12 +331,23 @@ fn default_one_f32() -> f32 {
     1.0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayLayer {
+    #[default]
+    UnderCinema,
+    OverCinema,
+    OverSubtitles,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OverlayClip {
     pub id: String,
     pub source: String,
     #[serde(default)]
     pub kind: OverlayKind,
+    #[serde(default)]
+    pub layer: OverlayLayer,
     #[serde(default)]
     pub in_sec: f64,
     pub out_sec: f64,
@@ -313,6 +363,10 @@ pub struct OverlayClip {
     pub height: f64,
     #[serde(default = "default_one_f32")]
     pub opacity: f32,
+    #[serde(default)]
+    pub fade_in_sec: f64,
+    #[serde(default)]
+    pub fade_out_sec: f64,
     #[serde(default)]
     pub blend_mode: BlendMode,
     #[serde(default)]
@@ -503,6 +557,20 @@ pub enum SubtitleStyle {
     Cinema,
     Quote,
     CornerMeta,
+    ChapterTitle,
+    KineticBig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleAnimation {
+    #[default]
+    None,
+    CinemaTracking,
+    GlowReveal,
+    SlideUp,
+    KineticPop,
+    Typewriter,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -528,6 +596,8 @@ pub struct SubtitleItem {
     pub style: SubtitleStyle,
     #[serde(default)]
     pub position: SubtitlePosition,
+    #[serde(default)]
+    pub animation: SubtitleAnimation,
     #[serde(default)]
     pub fade_in_ms: Option<u32>,
     #[serde(default)]
@@ -581,6 +651,21 @@ pub enum EffectKind {
         #[serde(default = "default_flash_opacity")]
         opacity: f32,
     },
+    GlowBloom {
+        duration_sec: f64,
+        #[serde(default = "default_glow_intensity")]
+        intensity: f32,
+    },
+    WhipBlur {
+        duration_sec: f64,
+        #[serde(default = "default_whip_strength")]
+        strength: f32,
+    },
+    FlashExposure {
+        duration_sec: f64,
+        #[serde(default = "default_exposure_intensity")]
+        intensity: f32,
+    },
 }
 
 fn default_flash_opacity() -> f32 {
@@ -607,6 +692,18 @@ fn default_blur_radius() -> f32 {
     6.0
 }
 
+fn default_glow_intensity() -> f32 {
+    0.45
+}
+
+fn default_whip_strength() -> f32 {
+    22.0
+}
+
+fn default_exposure_intensity() -> f32 {
+    0.75
+}
+
 impl EffectKind {
     pub fn duration_sec(&self) -> f64 {
         match *self {
@@ -619,7 +716,10 @@ impl EffectKind {
             | Self::ChromaticAberration { duration_sec, .. }
             | Self::Grayscale { duration_sec }
             | Self::Blur { duration_sec, .. }
-            | Self::FlashRed { duration_sec, .. } => duration_sec,
+            | Self::FlashRed { duration_sec, .. }
+            | Self::GlowBloom { duration_sec, .. }
+            | Self::WhipBlur { duration_sec, .. }
+            | Self::FlashExposure { duration_sec, .. } => duration_sec,
         }
     }
 }

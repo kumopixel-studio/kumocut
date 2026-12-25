@@ -28,11 +28,11 @@ use kumocut_render::{
 use kumocut_timeline::{
     BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig, ClipMotion, DuckingParams,
     EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty, LutConfig,
-    MacroParams, NameplateAlign, OverlayKind, OverlayParams, ProjectPreset, SidechainSource,
-    SubtitlePosition, SubtitleStyle, TimelineBatchOp, TimelineProject, TransitionKind,
-    VectorOverlayKind, WeChatTheme, apply_macro, load_or_init_preview_state, load_project,
-    mutate_preview_state_locked, push_undo_snapshot, redo, save_project, touch_preview_state, undo,
-    validate_project, with_project_lock,
+    MacroParams, NameplateAlign, OverlayKind, OverlayLayer, OverlayParams, ProjectPreset,
+    SidechainSource, SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimelineBatchOp,
+    TimelineProject, TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro,
+    load_or_init_preview_state, load_project, mutate_preview_state_locked, push_undo_snapshot,
+    redo, save_project, touch_preview_state, undo, validate_project, with_project_lock,
 };
 
 #[derive(Debug, Parser)]
@@ -93,6 +93,8 @@ enum CliSubtitleStyle {
     Cinema,
     Quote,
     CornerMeta,
+    ChapterTitle,
+    KineticBig,
 }
 
 impl From<CliSubtitleStyle> for SubtitleStyle {
@@ -104,6 +106,48 @@ impl From<CliSubtitleStyle> for SubtitleStyle {
             CliSubtitleStyle::Cinema => Self::Cinema,
             CliSubtitleStyle::Quote => Self::Quote,
             CliSubtitleStyle::CornerMeta => Self::CornerMeta,
+            CliSubtitleStyle::ChapterTitle => Self::ChapterTitle,
+            CliSubtitleStyle::KineticBig => Self::KineticBig,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliSubtitleAnimation {
+    None,
+    CinemaTracking,
+    GlowReveal,
+    SlideUp,
+    KineticPop,
+    Typewriter,
+}
+
+impl From<CliSubtitleAnimation> for SubtitleAnimation {
+    fn from(v: CliSubtitleAnimation) -> Self {
+        match v {
+            CliSubtitleAnimation::None => Self::None,
+            CliSubtitleAnimation::CinemaTracking => Self::CinemaTracking,
+            CliSubtitleAnimation::GlowReveal => Self::GlowReveal,
+            CliSubtitleAnimation::SlideUp => Self::SlideUp,
+            CliSubtitleAnimation::KineticPop => Self::KineticPop,
+            CliSubtitleAnimation::Typewriter => Self::Typewriter,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliOverlayLayer {
+    UnderCinema,
+    OverCinema,
+    OverSubtitles,
+}
+
+impl From<CliOverlayLayer> for OverlayLayer {
+    fn from(v: CliOverlayLayer) -> Self {
+        match v {
+            CliOverlayLayer::UnderCinema => Self::UnderCinema,
+            CliOverlayLayer::OverCinema => Self::OverCinema,
+            CliOverlayLayer::OverSubtitles => Self::OverSubtitles,
         }
     }
 }
@@ -189,6 +233,9 @@ enum CliEffectKind {
     ChromaticAberration,
     Grayscale,
     Blur,
+    GlowBloom,
+    WhipBlur,
+    FlashExposure,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -694,6 +741,8 @@ struct AddClipArgs {
     audio_lag: f64,
     #[arg(long, default_value_t = 1.0)]
     speed: f64,
+    #[arg(long)]
+    speed_end: Option<f64>,
     #[arg(long, value_enum, default_value_t = CliClipMotion::None)]
     motion: CliClipMotion,
     #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
@@ -725,6 +774,10 @@ struct SetClipArgs {
     mute: Option<bool>,
     #[arg(long)]
     speed: Option<f64>,
+    #[arg(long)]
+    speed_end: Option<f64>,
+    #[arg(long)]
+    clear_speed_end: bool,
     #[arg(long, value_enum)]
     motion: Option<CliClipMotion>,
     #[arg(long, allow_hyphen_values = true)]
@@ -777,6 +830,8 @@ struct SetSubtitleArgs {
     style: Option<CliSubtitleStyle>,
     #[arg(long, value_enum)]
     position: Option<CliSubtitlePosition>,
+    #[arg(long, value_enum)]
+    animation: Option<CliSubtitleAnimation>,
     #[arg(long)]
     fade_in_ms: Option<u32>,
     #[arg(long)]
@@ -805,6 +860,8 @@ struct AddSubtitleArgs {
     style: CliSubtitleStyle,
     #[arg(long, value_enum, default_value_t = CliSubtitlePosition::Bottom)]
     position: CliSubtitlePosition,
+    #[arg(long, value_enum, default_value_t = CliSubtitleAnimation::None)]
+    animation: CliSubtitleAnimation,
     #[arg(long)]
     fade_in_ms: Option<u32>,
     #[arg(long)]
@@ -909,6 +966,8 @@ struct AddOverlayArgs {
     source: String,
     #[arg(long, value_enum, default_value_t = CliOverlayKind::Pip)]
     kind: CliOverlayKind,
+    #[arg(long, value_enum, default_value_t = CliOverlayLayer::UnderCinema)]
+    layer: CliOverlayLayer,
     #[arg(long = "in")]
     in_sec: f64,
     #[arg(long = "out")]
@@ -925,6 +984,10 @@ struct AddOverlayArgs {
     height: f64,
     #[arg(long, default_value_t = 1.0)]
     opacity: f32,
+    #[arg(long, default_value_t = 0.0)]
+    fade_in: f64,
+    #[arg(long, default_value_t = 0.0)]
+    fade_out: f64,
     #[arg(long, alias = "blend-mode", value_enum, default_value_t = CliBlendMode::Normal)]
     blend: CliBlendMode,
     #[arg(long)]
@@ -1678,6 +1741,7 @@ fn handle_tl_add_clip(json_mode: bool, args: AddClipArgs) -> Result<()> {
         audio_lead,
         audio_lag,
         speed,
+        speed_end,
         motion,
         brightness,
         contrast,
@@ -1706,6 +1770,9 @@ fn handle_tl_add_clip(json_mode: bool, args: AddClipArgs) -> Result<()> {
                 Some(audio_lead),
                 Some(audio_lag),
             )?;
+        }
+        if speed_end.is_some() {
+            p.set_clip_speed_end(&id, speed_end)?;
         }
         if m != ClipMotion::None
             || brightness.abs() > 1e-6
@@ -1745,6 +1812,8 @@ fn handle_tl_set_clip(json_mode: bool, args: SetClipArgs) -> Result<()> {
         volume,
         mute,
         speed,
+        speed_end,
+        clear_speed_end,
         motion,
         brightness,
         contrast,
@@ -1756,6 +1825,11 @@ fn handle_tl_set_clip(json_mode: bool, args: SetClipArgs) -> Result<()> {
         p.update_video_clip(
             &id, in_sec, out_sec, volume, mute, speed, audio_lead, audio_lag,
         )?;
+        if clear_speed_end {
+            p.set_clip_speed_end(&id, None)?;
+        } else if let Some(ve) = speed_end {
+            p.set_clip_speed_end(&id, Some(ve))?;
+        }
         if motion.is_some() || brightness.is_some() || contrast.is_some() || saturation.is_some() {
             p.update_video_clip_style(
                 &id,
@@ -1928,11 +2002,16 @@ fn handle_tl_add_subtitle(json_mode: bool, args: AddSubtitleArgs) -> Result<()> 
         text,
         style,
         position,
+        animation,
         fade_in_ms,
         fade_out_ms,
     } = args;
     let (id, p) = mutate_and_save(&project, |p| {
         let id = p.add_subtitle(start, end, text, style.into(), position.into())?;
+        let anim: SubtitleAnimation = animation.into();
+        if anim != SubtitleAnimation::None {
+            p.set_subtitle_animation(&id, anim)?;
+        }
         if fade_in_ms.is_some() || fade_out_ms.is_some() {
             p.set_subtitle_fade(&id, fade_in_ms, fade_out_ms)?;
         }
@@ -1952,6 +2031,7 @@ fn handle_tl_set_subtitle(json_mode: bool, args: SetSubtitleArgs) -> Result<()> 
         end,
         style,
         position,
+        animation,
         fade_in_ms,
         fade_out_ms,
     } = args;
@@ -1964,6 +2044,9 @@ fn handle_tl_set_subtitle(json_mode: bool, args: SetSubtitleArgs) -> Result<()> 
             style.map(Into::into),
             position.map(Into::into),
         )?;
+        if let Some(anim) = animation {
+            p.set_subtitle_animation(&id, anim.into())?;
+        }
         if fade_in_ms.is_some() || fade_out_ms.is_some() {
             p.set_subtitle_fade(&id, fade_in_ms, fade_out_ms)?;
         }
@@ -2023,6 +2106,18 @@ fn handle_tl_add_fx(json_mode: bool, args: AddFxArgs) -> Result<()> {
             duration_sec: duration,
             radius,
         },
+        CliEffectKind::GlowBloom => EffectKind::GlowBloom {
+            duration_sec: duration,
+            intensity: intensity.unwrap_or(0.45),
+        },
+        CliEffectKind::WhipBlur => EffectKind::WhipBlur {
+            duration_sec: duration,
+            strength: intensity.unwrap_or(22.0),
+        },
+        CliEffectKind::FlashExposure => EffectKind::FlashExposure {
+            duration_sec: duration,
+            intensity: intensity.unwrap_or(0.75),
+        },
     };
     let (id, p) = mutate_and_save(&project, |p| Ok(p.add_effect(eff, start)?))?;
     let payload = json!({ "added_id": id, "timeline": p.inspect() });
@@ -2035,6 +2130,7 @@ fn handle_tl_add_overlay(json_mode: bool, args: AddOverlayArgs) -> Result<()> {
         project,
         source,
         kind,
+        layer,
         in_sec,
         out_sec,
         at,
@@ -2043,6 +2139,8 @@ fn handle_tl_add_overlay(json_mode: bool, args: AddOverlayArgs) -> Result<()> {
         width,
         height,
         opacity,
+        fade_in,
+        fade_out,
         blend,
         chroma_color,
         chroma_similarity,
@@ -2069,6 +2167,7 @@ fn handle_tl_add_overlay(json_mode: bool, args: AddOverlayArgs) -> Result<()> {
     let params = OverlayParams {
         source,
         kind: ov_kind,
+        layer: layer.into(),
         in_sec,
         out_sec,
         timeline_start_sec: at,
@@ -2077,6 +2176,8 @@ fn handle_tl_add_overlay(json_mode: bool, args: AddOverlayArgs) -> Result<()> {
         width,
         height,
         opacity,
+        fade_in_sec: fade_in,
+        fade_out_sec: fade_out,
         blend_mode: blend.into(),
         chroma_key,
         volume,

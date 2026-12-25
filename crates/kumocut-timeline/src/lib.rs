@@ -11,10 +11,11 @@ pub use macros::{MacroParams, MacroResult, apply_macro};
 pub use model::{
     BgmClip, BlendMode, CanvasConfig, ChromaKeyConfig, CinemaLook, CinemaStyleConfig, ClipMotion,
     DuckingRule, EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty,
-    LutConfig, NameplateAlign, OverlayClip, OverlayKind, ProjectPreset, SfxClip, SidechainSource,
-    SubtitleItem, SubtitlePosition, SubtitleStyle, TIMELINE_SCHEMA_VERSION, TimelineMarker,
-    TimelineProject, TimelineTransition, TransitionKind, VectorOverlayItem, VectorOverlayKind,
-    VideoClip, VideoEffect, WeChatTheme, effective_transition_overlap_sec, evaluate_keyframes,
+    LutConfig, NameplateAlign, OverlayClip, OverlayKind, OverlayLayer, ProjectPreset, SfxClip,
+    SidechainSource, SubtitleAnimation, SubtitleItem, SubtitlePosition, SubtitleStyle,
+    TIMELINE_SCHEMA_VERSION, TimelineMarker, TimelineProject, TimelineTransition, TransitionKind,
+    VectorOverlayItem, VectorOverlayKind, VideoClip, VideoEffect, WeChatTheme,
+    effective_transition_overlap_sec, evaluate_keyframes,
 };
 pub use ops::{
     ClipSpan, DuckingParams, OverlayParams, SfxPlacement, TimelineBatchOp, TimelineError,

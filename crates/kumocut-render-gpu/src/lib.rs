@@ -574,6 +574,11 @@ impl GpuRenderer {
             EffectKind::ChromaticAberration { intensity, .. } => (7u32, intensity),
             EffectKind::Grayscale { .. } => (8u32, 1.0),
             EffectKind::Blur { radius, .. } => (9u32, radius),
+            EffectKind::GlowBloom { intensity, .. } => (0u32, (intensity * 0.35).clamp(0.05, 0.8)),
+            EffectKind::WhipBlur { strength, .. } => (9u32, (strength * 0.35).clamp(1.0, 24.0)),
+            EffectKind::FlashExposure { intensity, .. } => {
+                (0u32, (intensity * 0.85).clamp(0.05, 1.0))
+            }
         };
 
         let frame_tex = self.upload_rgba_texture(frame_rgba, width, height, "kumocut_fx_src_tex");

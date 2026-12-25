@@ -25,11 +25,11 @@ use kumocut_render::{
 use kumocut_timeline::{
     BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig, ClipMotion, DuckingParams,
     EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty, LutConfig,
-    MacroParams, NameplateAlign, OverlayKind, OverlayParams, ProjectPreset, SidechainSource,
-    SubtitlePosition, SubtitleStyle, TimelineBatchOp, TimelineError, TimelineProject,
-    TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro, load_or_init_preview_state,
-    load_project, mutate_preview_state_locked, push_undo_snapshot, redo, save_project,
-    touch_preview_state, undo, with_project_lock,
+    MacroParams, NameplateAlign, OverlayKind, OverlayLayer, OverlayParams, ProjectPreset,
+    SidechainSource, SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimelineBatchOp,
+    TimelineError, TimelineProject, TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro,
+    load_or_init_preview_state, load_project, mutate_preview_state_locked, push_undo_snapshot,
+    redo, save_project, touch_preview_state, undo, with_project_lock,
 };
 
 pub fn run_stdio_server() -> Result<()> {
@@ -279,7 +279,30 @@ fn parse_subtitle_style(raw: Option<&str>) -> Result<SubtitleStyle> {
         "cinema" => Ok(SubtitleStyle::Cinema),
         "quote" => Ok(SubtitleStyle::Quote),
         "corner_meta" | "corner-meta" => Ok(SubtitleStyle::CornerMeta),
+        "chapter_title" | "chapter-title" => Ok(SubtitleStyle::ChapterTitle),
+        "kinetic_big" | "kinetic-big" => Ok(SubtitleStyle::KineticBig),
         other => Err(anyhow!("unknown subtitle style: {other}")),
+    }
+}
+
+fn parse_subtitle_animation(raw: Option<&str>) -> Result<SubtitleAnimation> {
+    match raw.unwrap_or("none") {
+        "none" => Ok(SubtitleAnimation::None),
+        "cinema_tracking" | "cinema-tracking" => Ok(SubtitleAnimation::CinemaTracking),
+        "glow_reveal" | "glow-reveal" => Ok(SubtitleAnimation::GlowReveal),
+        "slide_up" | "slide-up" => Ok(SubtitleAnimation::SlideUp),
+        "kinetic_pop" | "kinetic-pop" => Ok(SubtitleAnimation::KineticPop),
+        "typewriter" => Ok(SubtitleAnimation::Typewriter),
+        other => Err(anyhow!("unknown subtitle animation: {other}")),
+    }
+}
+
+fn parse_overlay_layer(raw: Option<&str>) -> Result<OverlayLayer> {
+    match raw.unwrap_or("under_cinema") {
+        "under_cinema" | "under-cinema" => Ok(OverlayLayer::UnderCinema),
+        "over_cinema" | "over-cinema" => Ok(OverlayLayer::OverCinema),
+        "over_subtitles" | "over-subtitles" => Ok(OverlayLayer::OverSubtitles),
+        other => Err(anyhow!("unknown overlay layer: {other}")),
     }
 }
 
@@ -564,6 +587,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let audio_lead_sec = opt_f64(args, "audio_lead_sec").unwrap_or(0.0);
             let audio_lag_sec = opt_f64(args, "audio_lag_sec").unwrap_or(0.0);
             let speed = opt_f64(args, "speed").unwrap_or(1.0);
+            let speed_end = opt_f64(args, "speed_end");
             let snap_cuts = opt_bool(args, "snap_cuts", false);
             let snap_threshold = opt_f64(args, "snap_threshold").unwrap_or(0.25);
             let snap_tolerance_sec = opt_f64(args, "snap_tolerance_sec").unwrap_or(0.40);
@@ -587,6 +611,9 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                         Some(audio_lag_sec),
                     )?;
                 }
+                if speed_end.is_some() {
+                    p.set_clip_speed_end(&id, speed_end)?;
+                }
                 Ok(id)
             })?;
             Ok(json!({
@@ -608,6 +635,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let volume = opt_f64(args, "volume").map(|v| v as f32);
             let mute = args.get("mute").and_then(Value::as_bool);
             let speed = opt_f64(args, "speed");
+            let speed_end = opt_f64(args, "speed_end");
+            let clear_speed_end = opt_bool(args, "clear_speed_end", false);
             let motion = opt_str(args, "motion").map(parse_clip_motion).transpose()?;
             let brightness = opt_f64(args, "brightness").map(|v| v as f32);
             let contrast = opt_f64(args, "contrast").map(|v| v as f32);
@@ -625,6 +654,11 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                     audio_lead_sec,
                     audio_lag_sec,
                 )?;
+                if clear_speed_end {
+                    p.set_clip_speed_end(id, None)?;
+                } else if let Some(ve) = speed_end {
+                    p.set_clip_speed_end(id, Some(ve))?;
+                }
                 if motion.is_some()
                     || brightness.is_some()
                     || contrast.is_some()
@@ -682,6 +716,10 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 Some(s) => Some(parse_subtitle_position(Some(s))?),
                 None => None,
             };
+            let animation = match opt_str(args, "animation") {
+                Some(s) => Some(parse_subtitle_animation(Some(s))?),
+                None => None,
+            };
             let fade_in_ms = args
                 .get("fade_in_ms")
                 .and_then(Value::as_u64)
@@ -692,6 +730,9 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 .map(|v| v as u32);
             let (_, inspection) = mutate_project(project_path, |p| {
                 p.update_subtitle(id, text, start_sec, end_sec, style, position)?;
+                if let Some(anim) = animation {
+                    p.set_subtitle_animation(id, anim)?;
+                }
                 if fade_in_ms.is_some() || fade_out_ms.is_some() {
                     p.set_subtitle_fade(id, fade_in_ms, fade_out_ms)?;
                 }
@@ -786,8 +827,24 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let text = req_str(args, "text")?;
             let style = parse_subtitle_style(opt_str(args, "style"))?;
             let position = parse_subtitle_position(opt_str(args, "position"))?;
+            let animation = parse_subtitle_animation(opt_str(args, "animation"))?;
+            let fade_in_ms = args
+                .get("fade_in_ms")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
+            let fade_out_ms = args
+                .get("fade_out_ms")
+                .and_then(Value::as_u64)
+                .map(|v| v as u32);
             let (id, inspection) = mutate_project(project_path, |p| {
-                Ok(p.add_subtitle(start_sec, end_sec, text, style, position)?)
+                let id = p.add_subtitle(start_sec, end_sec, text, style, position)?;
+                if animation != SubtitleAnimation::None {
+                    p.set_subtitle_animation(&id, animation)?;
+                }
+                if fade_in_ms.is_some() || fade_out_ms.is_some() {
+                    p.set_subtitle_fade(&id, fade_in_ms, fade_out_ms)?;
+                }
+                Ok(id)
             })?;
             Ok(json!({ "added_id": id, "timeline": inspection }))
         }
@@ -829,6 +886,22 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 "blur" => EffectKind::Blur {
                     duration_sec,
                     radius: opt_f64(args, "radius").unwrap_or(6.0) as f32,
+                },
+                "glow_bloom" | "glow-bloom" => EffectKind::GlowBloom {
+                    duration_sec,
+                    intensity: opt_f64(args, "intensity").unwrap_or(0.45) as f32,
+                },
+                "whip_blur" | "whip-blur" => EffectKind::WhipBlur {
+                    duration_sec,
+                    strength: opt_f64(args, "intensity")
+                        .or_else(|| opt_f64(args, "strength"))
+                        .unwrap_or(22.0) as f32,
+                },
+                "flash_exposure" | "flash-exposure" => EffectKind::FlashExposure {
+                    duration_sec,
+                    intensity: opt_f64(args, "intensity")
+                        .or_else(|| opt_f64(args, "opacity"))
+                        .unwrap_or(0.75) as f32,
                 },
                 other => return Err(anyhow!("unknown effect kind: {other}")),
             };
@@ -881,6 +954,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let project_path = Path::new(req_str(args, "project")?);
             let source = req_str(args, "source")?.to_string();
             let kind = parse_overlay_kind(opt_str(args, "kind"))?;
+            let layer = parse_overlay_layer(opt_str(args, "layer"))?;
             let in_sec = req_f64(args, "in_sec")?;
             let out_sec = req_f64(args, "out_sec")?;
             let timeline_start_sec = opt_f64(args, "timeline_start_sec")
@@ -891,6 +965,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let width = opt_f64(args, "width").unwrap_or(1.0);
             let height = opt_f64(args, "height").unwrap_or(1.0);
             let opacity = opt_f64(args, "opacity").unwrap_or(1.0) as f32;
+            let fade_in_sec = opt_f64(args, "fade_in_sec").unwrap_or(0.0);
+            let fade_out_sec = opt_f64(args, "fade_out_sec").unwrap_or(0.0);
             let blend_mode = parse_blend_mode(opt_str(args, "blend_mode"))?;
             let volume = opt_f64(args, "volume").unwrap_or(1.0) as f32;
             let mute = opt_bool(args, "mute", true);
@@ -916,6 +992,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let params = OverlayParams {
                 source,
                 kind,
+                layer,
                 in_sec,
                 out_sec,
                 timeline_start_sec,
@@ -924,6 +1001,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 width,
                 height,
                 opacity,
+                fade_in_sec,
+                fade_out_sec,
                 blend_mode,
                 chroma_key,
                 volume,
@@ -1513,6 +1592,7 @@ fn tool_definitions() -> Value {
                     "mute": { "type": "boolean" },
                     "fit_mode": { "type": "string", "enum": ["cover", "contain"] },
                     "speed": { "type": "number" },
+                    "speed_end": { "type": "number" },
                     "audio_lead_sec": { "type": "number" },
                     "audio_lag_sec": { "type": "number" },
                     "snap_cuts": { "type": "boolean" },
@@ -1535,6 +1615,8 @@ fn tool_definitions() -> Value {
                     "volume": { "type": "number" },
                     "mute": { "type": "boolean" },
                     "speed": { "type": "number" },
+                    "speed_end": { "type": "number" },
+                    "clear_speed_end": { "type": "boolean" },
                     "motion": { "type": "string", "enum": ["none", "slow_zoom_in", "slow_zoom_out", "pan_left", "pan_right"] },
                     "brightness": { "type": "number" },
                     "contrast": { "type": "number" },
@@ -1576,8 +1658,9 @@ fn tool_definitions() -> Value {
                     "text": { "type": "string" },
                     "start_sec": { "type": "number" },
                     "end_sec": { "type": "number" },
-                    "style": { "type": "string", "enum": ["default", "punch", "title_card", "cinema", "quote", "corner_meta"] },
+                    "style": { "type": "string", "enum": ["default", "punch", "title_card", "cinema", "quote", "corner_meta", "chapter_title", "kinetic_big"] },
                     "position": { "type": "string", "enum": ["bottom", "center", "top", "bottom_left", "bottom_right", "top_left", "top_right"] },
+                    "animation": { "type": "string", "enum": ["none", "cinema_tracking", "glow_reveal", "slide_up", "kinetic_pop", "typewriter"] },
                     "fade_in_ms": { "type": "integer" },
                     "fade_out_ms": { "type": "integer" }
                 },
@@ -1670,15 +1753,18 @@ fn tool_definitions() -> Value {
                     "start_sec": { "type": "number" },
                     "end_sec": { "type": "number" },
                     "text": { "type": "string" },
-                    "style": { "type": "string", "enum": ["default", "punch", "title_card"] },
-                    "position": { "type": "string", "enum": ["bottom", "center", "top"] }
+                    "style": { "type": "string", "enum": ["default", "punch", "title_card", "cinema", "quote", "corner_meta", "chapter_title", "kinetic_big"] },
+                    "position": { "type": "string", "enum": ["bottom", "center", "top", "bottom_left", "bottom_right", "top_left", "top_right"] },
+                    "animation": { "type": "string", "enum": ["none", "cinema_tracking", "glow_reveal", "slide_up", "kinetic_pop", "typewriter"] },
+                    "fade_in_ms": { "type": "integer" },
+                    "fade_out_ms": { "type": "integer" }
                 },
                 "required": ["project", "start_sec", "end_sec", "text"]
             }
         }),
         json!({
             "name": "timeline_add_effect",
-            "description": "Add a timeline visual effect (flash_white, flash_red, shake, fade_in, fade_out, zoom_punch, vignette, chromatic_aberration, grayscale, blur).",
+            "description": "Add a timeline visual effect (flash_white, flash_red, flash_exposure, glow_bloom, whip_blur, shake, fade_in, fade_out, zoom_punch, vignette, chromatic_aberration, grayscale, blur).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1688,6 +1774,9 @@ fn tool_definitions() -> Value {
                         "enum": [
                             "flash_white",
                             "flash_red",
+                            "flash_exposure",
+                            "glow_bloom",
+                            "whip_blur",
                             "shake",
                             "fade_in",
                             "fade_out",
@@ -1702,6 +1791,7 @@ fn tool_definitions() -> Value {
                     "duration_sec": { "type": "number" },
                     "opacity": { "type": "number" },
                     "intensity": { "type": "number" },
+                    "strength": { "type": "number" },
                     "scale": { "type": "number" },
                     "radius": { "type": "number" }
                 },
@@ -1753,13 +1843,14 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "timeline_add_overlay",
-            "description": "Add a multi-track PiP, light leak, film scratch, chroma-key, or blend-mode overlay clip.",
+            "description": "Add a multi-track PiP, still-image/Nano Banana VFX plate, light leak, film scratch, chroma-key, or blend-mode overlay clip with Z-layering and alpha fades.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" },
                     "source": { "type": "string" },
                     "kind": { "type": "string", "enum": ["pip", "light_leak", "film_scratch", "chroma_key", "video_overlay"] },
+                    "layer": { "type": "string", "enum": ["under_cinema", "over_cinema", "over_subtitles"] },
                     "in_sec": { "type": "number" },
                     "out_sec": { "type": "number" },
                     "timeline_start_sec": { "type": "number" },
@@ -1768,6 +1859,8 @@ fn tool_definitions() -> Value {
                     "width": { "type": "number" },
                     "height": { "type": "number" },
                     "opacity": { "type": "number" },
+                    "fade_in_sec": { "type": "number" },
+                    "fade_out_sec": { "type": "number" },
                     "blend_mode": { "type": "string", "enum": ["normal", "screen", "add", "multiply", "overlay"] },
                     "chroma_color": { "type": "string" },
                     "chroma_similarity": { "type": "number" },

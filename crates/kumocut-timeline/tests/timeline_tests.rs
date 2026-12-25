@@ -389,6 +389,7 @@ fn all_new_tracks_add_validate_and_remove_by_id() {
             }),
             volume: 1.0,
             mute: true,
+            ..OverlayParams::default()
         })
         .unwrap();
     assert_eq!(ov1, "ov1");
@@ -862,6 +863,7 @@ fn speed_update_clip_bgm_and_atomic_batch_ops() {
             mute: false,
             fit_mode: FitMode::Cover,
             speed: 0.5,
+            speed_end: None,
             motion: kumocut_timeline::ClipMotion::SlowZoomIn,
             brightness: 0.0,
             contrast: 1.0,
@@ -877,6 +879,7 @@ fn speed_update_clip_bgm_and_atomic_batch_ops() {
             mute: false,
             fit_mode: FitMode::Cover,
             speed: 2.0,
+            speed_end: None,
             motion: kumocut_timeline::ClipMotion::None,
             brightness: 0.0,
             contrast: 1.0,
@@ -901,6 +904,7 @@ fn speed_update_clip_bgm_and_atomic_batch_ops() {
             text: "初稿".into(),
             style: SubtitleStyle::Default,
             position: SubtitlePosition::Bottom,
+            animation: kumocut_timeline::SubtitleAnimation::None,
             fade_in_ms: None,
             fade_out_ms: None,
         },
@@ -1039,4 +1043,153 @@ fn cinema_subtitles_fade_highlights_source_in_and_look_validation() {
         }))
         .is_err()
     );
+}
+
+#[test]
+fn v06_ae_engine_speed_ramp_layers_and_kinetic_ass() {
+    use kumocut_timeline::{OverlayLayer, SubtitleAnimation, TimelineBatchOp};
+
+    let mut p = TimelineProject::new_with_preset("v06_ae", ProjectPreset::Landscape16x9);
+    // 1. Speed ramp closed-form duration: ds=4.0, v0=2.0 -> ve=0.5
+    let v1 = p
+        .add_video_clip("launch.mp4", 0.0, 4.0, 1.0, true, FitMode::Cover)
+        .unwrap();
+    p.update_video_clip(&v1, None, None, None, None, Some(2.0), None, None)
+        .unwrap();
+    p.set_clip_speed_end(&v1, Some(0.5)).unwrap();
+    let expected_dur = 4.0 * ((1.0 / 2.0_f64) - (1.0 / 0.5_f64)) / (0.5_f64 / 2.0_f64).ln();
+    let actual_dur = p.video_track[0].duration_sec();
+    assert!((actual_dur - expected_dur).abs() < 1e-6);
+
+    // Invalid speed_end rejected
+    assert!(p.set_clip_speed_end(&v1, Some(10.0)).is_err());
+
+    // Exact speed-ramped split preserves total duration & continuous instantaneous speed
+    let (left_id, right_id) = p.split_video_clip(&v1, 1.5).unwrap();
+    let left = p.video_track.iter().find(|c| c.id == left_id).unwrap();
+    let right = p.video_track.iter().find(|c| c.id == right_id).unwrap();
+    assert!((left.duration_sec() + right.duration_sec() - expected_dur).abs() < 1e-5);
+    assert!((left.effective_speed_end() - right.effective_speed()).abs() < 1e-5);
+
+    // 2. TimelineBatchOp::AddOverlay with layer, fades, and keyframes
+    let batch_ops = vec![TimelineBatchOp::AddOverlay {
+        source: "vfx_flare.png".into(),
+        kind: OverlayKind::LightLeak,
+        layer: OverlayLayer::OverCinema,
+        in_sec: 0.0,
+        out_sec: 3.0,
+        timeline_start_sec: 0.2,
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+        opacity: 0.8,
+        fade_in_sec: 0.4,
+        fade_out_sec: 0.5,
+        blend_mode: BlendMode::Screen,
+        chroma_key: None,
+        volume: 1.0,
+        mute: true,
+        keyframes: vec![Keyframe {
+            time_sec: 0.0,
+            property: KeyframeProperty::X,
+            value: -0.05,
+            easing: EasingKind::EaseOut,
+        }],
+    }];
+    let ids = p.apply_batch(&batch_ops).unwrap();
+    assert_eq!(ids.len(), 1);
+    assert_eq!(p.overlay_track[0].layer, OverlayLayer::OverCinema);
+    assert!((p.overlay_track[0].fade_in_sec - 0.4).abs() < 1e-6);
+    assert_eq!(p.overlay_track[0].keyframes.len(), 1);
+
+    // Invalid overlay fades rejected
+    assert!(
+        p.add_overlay(OverlayParams {
+            source: "x.png".into(),
+            in_sec: 0.0,
+            out_sec: 2.0,
+            fade_in_sec: -0.2,
+            ..OverlayParams::default()
+        })
+        .is_err()
+    );
+
+    // 3. ChapterTitle, KineticBig, and all 5 SubtitleAnimation ASS generators
+    let s_glow = p
+        .add_subtitle(
+            0.0,
+            3.0,
+            "很荣幸走过 **2026**",
+            SubtitleStyle::ChapterTitle,
+            SubtitlePosition::Center,
+        )
+        .unwrap();
+    p.set_subtitle_animation(&s_glow, SubtitleAnimation::GlowReveal)
+        .unwrap();
+
+    let s_track = p
+        .add_subtitle(
+            0.2,
+            2.5,
+            "告诉我 你看到了什么",
+            SubtitleStyle::TitleCard,
+            SubtitlePosition::Top,
+        )
+        .unwrap();
+    p.set_subtitle_animation(&s_track, SubtitleAnimation::CinemaTracking)
+        .unwrap();
+
+    let s_slide = p
+        .add_subtitle(
+            0.5,
+            2.5,
+            "每一次仰望星空",
+            SubtitleStyle::Cinema,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    p.set_subtitle_animation(&s_slide, SubtitleAnimation::SlideUp)
+        .unwrap();
+
+    let s_pop = p
+        .add_subtitle(
+            1.0,
+            3.0,
+            "2026",
+            SubtitleStyle::KineticBig,
+            SubtitlePosition::Center,
+        )
+        .unwrap();
+    p.set_subtitle_animation(&s_pop, SubtitleAnimation::KineticPop)
+        .unwrap();
+
+    let s_tw = p
+        .add_subtitle(
+            3.0,
+            5.0,
+            "你好 **2027** 曙光",
+            SubtitleStyle::Quote,
+            SubtitlePosition::BottomLeft,
+        )
+        .unwrap();
+    p.set_subtitle_animation(&s_tw, SubtitleAnimation::Typewriter)
+        .unwrap();
+
+    let ass = generate_ass(&p, Some("Noto Serif SC"));
+    assert!(ass.contains("Style: ChapterTitle,Noto Serif SC,"));
+    assert!(ass.contains("Style: KineticBig,Noto Serif SC,"));
+    // GlowReveal emits two synchronized layers (Layer 0 halo + Layer 1 crisp fg)
+    assert!(ass.contains("Dialogue: 0,0:00:00.00,0:00:03.00,ChapterTitle,"));
+    assert!(ass.contains("Dialogue: 1,0:00:00.00,0:00:03.00,ChapterTitle,"));
+    assert!(ass.contains("\\blur16\\1a&HFF&\\3a&H86&"));
+    // CinemaTracking
+    assert!(ass.contains("\\blur6\\fsp2\\t("));
+    // SlideUp
+    assert!(ass.contains("\\move("));
+    // KineticPop
+    assert!(ass.contains("\\fscx128\\fscy128\\blur3\\t("));
+    // Typewriter preserves UTF-8 CJK + ASCII highlight tags
+    assert!(ass.contains("\\alpha&HFF&\\t(") && ass.contains("}你") && ass.contains("}2"));
+    assert!(ass.contains("\\c&H68D4FF&\\fscx108\\fscy108\\alpha&HFF&"));
 }
