@@ -1,11 +1,11 @@
 ---
 name: kumocut
-description: Use kumocut (CLI or MCP) as a native-multimodal-first AI video director across all major genres (tech explainers, commercial TVCs, 9:16 vertical short dramas, cinematic healing vlogs, and annual recaps): synthesize voice spines, ingest media cleanly with zero manual ffmpeg, watch and listen natively, snap cuts to real 20ms audio onsets/BPM, match exposure with signalstats color probes, reframe 16:9→9:16 via crop_x/crop_y, add broadcast cards and procedural gbrp optical VFX, audit cut continuity, self-review lightweight watch proxies SOLO, and collaborate live in kumocut-ui.
+description: Use kumocut v2.0 (CLI, 60-tool MCP server, or kumocut-ui --web AI Studio) as a native-multimodal-first AI video director across 9 built-in genre presets (10 verified dogfood genres: explainer, TVC, 9:16 short drama, healing vlog, annual recap, smart reframe, comparison, hype montage, podcast clip, knowledge talk, and documentary): run director auto-edit/polish/review-pack, track subjects dynamically with auto-reframe, match low-key exposure with auto-grade, snap cuts to 20ms onsets/bars/phrases, compose split-screens, animated BarCharts, bordered PiP, KaraokePop captions, native AudioVisualizers, and gbrp optical/glitch VFX, audit cut continuity, self-review lightweight proxies SOLO, and collaborate live in kumocut-ui.
 ---
 
-# kumocut v1.0 AI Director & Editor Playbook
+# kumocut v2.0 AI Director & Editor Playbook
 
-Editing is **emotion, story progression, audio-visual continuity, and restraint** — never pasting static PNG stickers, mismatched songs, or loud glowing subtitles onto footage. Use `kumocut` CLI/MCP end-to-end instead of shelling out to raw `ffmpeg`.
+Editing is **emotion, story progression, audio-visual continuity, and restraint** — never pasting static stickers, mismatched music, or cluttered captions onto footage. Use `kumocut` CLI/MCP end-to-end instead of shelling out to raw `ffmpeg`.
 
 ## Core Editing Philosophy — Walter Murch's Rule of Six
 1. **Emotion (51%)** — Does the cut serve the true feeling of this moment?
@@ -15,67 +15,84 @@ Editing is **emotion, story progression, audio-visual continuity, and restraint*
 5. **2D Plane (5%)** — Are luminance (`ΔY`), motion vector, and framing scale smooth?
 6. **3D Space (4%)** — Is spatial continuity/eyeline preserved?
 
-## Multi-Genre Craft Matrix
+## Multi-Genre Craft Matrix (9 Director Presets · 10 Verified Dogfood Genres)
 
-| Dimension | Tech Explainer (影视飓风风) | Commercial TVC | 9:16 Vertical Short Drama | Healing Vlog (Links 风) | Annual Recap |
-| --- | --- | --- | --- | --- | --- |
-| **Spine** | Clear narrated voice (`voice_polish: true`) + visual evidence | Real 20ms drum transients + physical Foley | 3s cold-open hook + dialogue shot/reverse-shot | Pure natural ambience bed + whispered VO gaps | 3-act voice spine + musical climax arc |
-| **Shot Length** | `2.0–4.5s` | `0.5–1.9s` (varied tension/release!) | `1.5–4.5s` (tight on conflict, hold on reveal) | `3.5–6.5s` (unhurried breathing) | Contrast `0.6–1.5s` bursts vs `3.5–5.5s` holds |
-| **Music Rule** | **1 cohesive track**, duck `-11 to -15 dB` under VO | **1 driving track**, `0.25–0.35s` breath before drop | **1 subtle underscore**, duck `-10 to -12 dB` under dialogue | **ZERO music** during opening 5–7s pure ambience, then **1 warm score** blooms | **1 continuous score** with `VolumeDb` swells (NO multi-song patchwork!) |
-| **Typography** | Clean white thin-outline sans (`<=14 chars`) + `LowerThird`/`InfoCard`/`StatCallout` | Minimal bold brand lockups (`2–4 words`) | Mobile safe zone (`<=13` units auto-wrapped), NEVER cover eyes or baked text | Quiet understated `Cinema` lines or text-free breathing | Clean sans captions + broadcast anchor cards + restrained closing lockup |
-| **Color / Matte** | Neutral balanced exposure, NO forced 2.35 bars | Tight luminance band (`ΔY < 35`) via `probe-color` | Stable face exposure + `crop_x` single-person framing | Natural silk crossfades across dusk/night/dawn | Chronological tonal arc (`ΔY` checked by `audit cut`) |
+| Genre (`--genre`) | Spine & Pacing | Signature Packaging & Motion | Audio & Music Rule |
+| --- | --- | --- | --- |
+| `explainer` (科技测评/影视飓风风) | `voice_polish` VO + evidence cuts (`2.0–4.5s`) | `LowerThird` / `InfoCard` / `StatCallout`, clean `cover` | 1 cohesive track, duck `-11 to -15 dB` |
+| `tvc` (商业广告) | `20ms` drum transients (`0.5–1.9s` tension/release) | Minimal bold lockups, `FlashExposure` / `ZoomPunchIn` | 1 driving track, `0.25–0.35s` pre-drop breath |
+| `short-drama` (9:16 竖屏短剧) | 3s cold-open hook + shot/reverse-shot (`1.5–4.5s`) | `auto-reframe` / `crop_x`, `WeChatPopup` / `CharacterNameplate` | 1 underscore, duck `-10 to -12 dB` |
+| `vlog` (治愈纪实/Links 风) | Unhurried breathing (`3.5–6.5s`), silk crossfades | Quiet `CinemaTracking` lines or text-free holds | **Zero music** for opening 5–7s ambience, then 1 warm score |
+| `compare` (硬核对比) | Alternating thesis + metric proof | `add-split-screen` + `CompareLabel` + animated `BarChart` + bordered PiP | Clean VO + `-14.5 dB` ducked underscore |
+| `hype-montage` (高燃卡点混剪) | `snap-beats --prefer-bars` + speed ramps (`1.55 -> 0.58`) | `CameraImpact` / `RgbGlitch` / `ColorPulse` / `FlashExposure` | Drop aligned via `bgm_source_in` + riser/sub-drop |
+| `podcast-clip` (9:16 播客金句切片) | `director auto-edit` + punctuation-first CJK split | `AudioVisualizer` (`y=0.56, h=0.07`) + dual `QuoteCard` + `KaraokePop` | `voice_polish` + ducked warm piano bed |
+| `knowledge-talk` (知识口播/科普) | Clear voice explanation + visual proof | `ChapterBar` + `StatCallout` + animated `BarChart` + clean PiP (clear of faces/headsets) | Crisp VO (`+4%`) + `-15 dB` ducked track |
+| `documentary` (人文纪录片) | 5s natural ambience cold-open + L-cut (`audio_lag=1.0–1.6s`) | `FilmHalation` + `QuoteCard` + minimal bottom captions | Restrained piano bloom after natural sound |
 
-## End-to-End v1.0 Pipeline
+*(Annual recap and standalone 16:9→9:16 smart-reframe pipelines are also verified using combinations of these primitives.)*
 
-### 1. Ingest & Watch Sources SOLO (Zero Manual `ffmpeg`)
-- CLI: `kumocut media ingest <input> --out-dir <dir> [--max-width 960 --fps 24 --crf 28]`
-- MCP: `media_ingest`
-- **Always watch video proxies strictly ONE file per turn** with frames + audio enabled to capture exact speech timings, facial coordinates, baked captions/watermarks, and peak moments.
+## End-to-End v2.0 Pipeline
 
-### 2. Build Voice Spine & Audio Beds (v0.7+)
-- Synthesize crisp narration (+ WebVTT cue timings) with `edge-tts` primary and Windows SAPI offline fallback:
-  - CLI: `kumocut voice synth --text-file vo.txt --voice zh-CN-YunjianNeural --rate "+5%" --out-wav vo.wav --out-vtt vo.vtt`
-  - MCP: `voice_synth`
-- Attach `Voiceover`, `Ambience`, or `MusicStem` beds via `timeline add-audio-bed` (`timeline_add_audio_bed`):
-  - Pass `--voice-polish` for broadcast vocal chain (`highpass 85Hz -> afftdn -> +2.5dB @ 3.2kHz -> compressor`).
-  - `AudioBedKind::Voiceover` automatically mixes into the **`MainDialogue` sidechain ducking trigger**!
-- Use `BgmClip` `VolumeDb` keyframes (`timeline add-keyframe --property volume-db`) for outro swells and pre-drop silence breaths.
+### 1. Fast Path: AI Director Engine (`director.rs`, 4 CLI Commands / 4 MCP Tools)
+- Analyze library: `kumocut --json director analyze <media...>` (`director_analyze`)
+- One-command edit:
+  `kumocut --json director auto-edit <project> --genre <preset> --media <m1> --media <m2> [--voice-file vo.txt] [--bgm bgm.wav] [--bgm-source-in 0.0] [--title "..."] [--chapters "A,B,C"]`
+  (`director_auto_edit`)
+- Auto-polish (reframe + low-key-preserving grade + seam softening):
+  `kumocut --json director polish <project>` (`director_polish`)
+- Generate review bundle:
+  `kumocut --json director review-pack <project>` (`director_review_pack`)
 
-### 3. Measure Real 20ms Beat Onsets & Color Exposure (v0.8+)
-- **Beats / BPM / 20ms Onsets**:
-  - CLI: `kumocut --json audit beats <bgm.wav> --window 0.25 --top 36 --min-spacing 0.35`
-  - MCP: `audit_beats`
-  - Returns `bpm`, `onsets_sec` (high-pass pre-emphasized 20ms frame / 10ms hop transient detector), `beat_grid_sec`, `climax_sec`, and `recommended_bgm_gain_db`. Align TVC/montage hard cuts and SFX hits strictly to `onsets_sec` (avoid `xfade` overlaps when you need ±0ms cumulative beat lock!).
-- **Exposure & Chroma Matching**:
-  - CLI: `kumocut media probe-color <clip.mp4> --in <s> --out <e>`
-  - MCP: `media_probe_color`
-  - Reads FFmpeg `signalstats` (`YAVG/YMIN/YMAX/UAVG/VAVG/SATAVG`) and returns `recommended_brightness_offset` + `recommended_contrast` so adjacent cuts stay in a smooth luminance world.
+### 2. Ingest & Watch Sources SOLO (Zero Manual `ffmpeg`)
+- `kumocut media ingest <input> --out-dir <dir> [--max-width 960 --fps 24 --crf 28]` (`media_ingest`)
+- **Always watch video proxies strictly ONE file per turn** with frames + audio enabled to record exact speech timings, focal coordinates, baked text/watermarks, and peak moments.
 
-### 4. Compose Timelines Atomically (`timeline batch` & Smart Framing v0.9+)
-- **Focal-point reframing (`crop_x`, `crop_y` in `-1.0..=1.0`)**: convert 16:9 two-shots into crisp 9:16 vertical shot/reverse-shot close-ups via `--crop-x -0.60` / `+0.60` on `add-clip` / `set-clip` (`timeline_add_clip` / `timeline_update_clip`).
-- **Aspect-ratio rescue**: use `--fit-mode blur-fill` for 2.4:1 ultra-wide inserts inside 16:9 frames, and `OverlayClip.fit_mode` (`--fit-mode cover|contain`) on overlays so images never stretch.
-- **Motions**: `slow-zoom-in`, `slow-zoom-out`, `pan-left`, `pan-right`, `handheld` (organic multi-sine micro-drift), `zoom-punch-in` (0.28s ease-out impact snap).
-- **Speed ramping**: `--speed` + `--speed-end` (`0.25..=4.0` exponential ramp).
-- **Broadcast vector cards**: `timeline add-vector --kind lower-third|info-card|stat-callout` (`--title/--subtitle`, `--heading/--body/--badge`, `--value/--label/--badge`).
-- **Procedural optical VFX (planar `gbrp` screen blend — zero magenta cast!)**:
-  - `timeline add-fx --kind light-sweep --start <s> --duration <d> --intensity 0.24 --angle-deg 25`
-  - `timeline add-fx --kind film-halation --start <s> --duration <d> --intensity 0.26`
-  - Plus `glow-bloom`, `whip-blur`, `flash-exposure`, `shake`, `fade-in`, `fade-out`.
-- **Automatic CJK-aware subtitle wrapping**: subtitles without manual `\n` auto-wrap cleanly at `13.0` units (`9:16`) or `21.0` units (`16:9`) while preserving `**highlight**` spans. Keep spoken lines `<=14` chars/cue for clean readability.
+### 3. Build Voice Spine & Audio Beds
+- `kumocut voice synth --text-file vo.txt --voice zh-CN-YunxiNeural --rate "+4%" --out-wav vo.wav --out-vtt vo.vtt` (`voice_synth`; `edge-tts` primary, Windows SAPI fallback).
+- Attach `Voiceover`, `Ambience`, or `MusicStem` via `timeline add-audio-bed` (`timeline_add_audio_bed`) with `--voice-polish` so speech automatically drives **`MainDialogue` sidechain ducking**.
+- Add `BgmClip` `VolumeDb` keyframes for swells and pre-drop silence breaths.
+- For documentary L-cuts / J-cuts, use `timeline set-audio-overlap` (`--audio-lag`).
 
-### 5. Render, Run `audit cut`, & Self-Review Watch Proxies SOLO
-- Render with loudness mastering: `kumocut render <project> --out <out.mp4> --target-lufs -16.0` (or `-14.5` for punchy TVCs).
-- Automated continuity & quality critic:
-  - CLI: `kumocut audit cut <project> --video <out.mp4>`
-  - MCP: `audit_cut`
-  - Verifies audio clipping/quietness, cut-boundary `ΔY` luma jumps (`>42` flagged unless softened by `Crossfade >=0.3s`, `BurnBlack`, or `FlashCut`), robotic equal-length monotony (`>=4` near-identical clips), ultra-short flashes, overly long static shots, and subtitle density/CPS/overlaps. Aim for **0 warnings**.
-- **Mandatory SOLO Self-Review**: ingest a lightweight `960px` (`16:9`) or `640px` (`9:16`) watch proxy (`--crf 28 --fps 24`), watch EVERY second with frames + audio, log honest timestamped flaws in `critique.md`, and iterate `v1 -> v2` until the film truly holds up.
+### 4. Beat Engine, Smart Reframe & Low-Key-Preserving Grade
+- **Beats / Bars / Phrases / Sections**:
+  - `kumocut --json audit beats <bgm.wav> --window 0.25 --top 36 --min-spacing 0.35` (`audit_beats`)
+  - `kumocut --json timeline snap-beats <project> --bgm <bgm.wav> --source-in <s> --max-shift 0.25 [--prefer-bars]` (`timeline_snap_beats`)
+- **Dynamic 16:9 → 9:16 Subject Tracking**:
+  - `kumocut --json media track-subject <clip.mp4> --in <s> --out <e> --sample-fps 4` (`media_track_subject`)
+  - `kumocut --json timeline auto-reframe <project> --sample-fps 4 --dynamic true` (`timeline_auto_reframe`)
+  - Uses horizontal sliding-window attention density (skin/motion weighted) and gracefully skips still `.jpg`/`.png` inserts.
+- **Exposure & Low-Key Matching**:
+  - `kumocut --json media probe-color <clip.mp4> --in <s> --out <e>` (`media_probe_color`)
+  - `kumocut --json timeline auto-grade <project> --soften-seams true` (`timeline_auto_grade`)
+  - Clamps median target luminance to `48.0..=125.0` so night/noir scenes stay rich instead of turning muddy gray.
 
-### 6. Live Human-AI Collaboration (`kumocut-ui`)
-- Every CLI/MCP mutation notifies the running `kumocut-ui` window via `<project>.preview.json`. Always inspect user `markers` and preserve atomic undo snapshots in `<project>.history.json`.
+### 5. Composition, Vector Cards, Visualizers & Planar `gbrp` VFX
+- **Split-Screen & Bordered PiP**:
+  - `timeline add-split-screen <project> --left-source a.mp4 --right-source b.mp4 --at 0 --duration 4.5 --layout side-by-side|top-bottom --border-width 4 --left-label "..." --right-label "..."` (`timeline_add_split_screen`)
+  - `OverlayClip` supports `fit_mode` (`cover`/`contain`) plus `border_width`/`border_color` for clean B-roll PiP frames.
+- **10 Vector Components (`cosmic-text` + `tiny-skia`)**:
+  - `WeChatPopup`, `CharacterNameplate`, `FancyCaption`, `LowerThird`, `InfoCard`, `StatCallout`, `ChapterBar`, `CompareLabel`, `QuoteCard`, and animated `BarChart` (`timeline add-bar-chart`, `timeline_add_bar_chart`).
+- **Native FFmpeg `AudioVisualizer`**:
+  - `timeline set-audio-visualizer <project> --style waveform|spectrum-bars --x 0.10 --y 0.56 --width 0.80 --height 0.07 --color "#38BDF8" --opacity 0.78` (`timeline_set_audio_visualizer`). Leave clear vertical headroom above subtitles!
+- **7 Subtitle Animations**: `KaraokePop`, `CinemaTracking`, `GlowReveal`, `SlideUp`, `KineticPop`, `Typewriter`, `None`. Automatic CJK wrapping at `13.0` (`9:16`) / `21.0` (`16:9`) units preserves `**highlight**` spans.
+- **18 Effects (planar `gbrp` blend — zero magenta cast!)**:
+  - Optical & beat VFX: `LightSweep`, `FilmHalation`, `RgbGlitch`, `CameraImpact`, `ColorPulse`, `GlowBloom`, `WhipBlur`, `FlashExposure`, `Shake`, `ZoomPunch`, `FadeIn`, `FadeOut`, `FlashWhite`, `FlashRed`, `Vignette`, `ChromaticAberration`, `Grayscale`, `Blur`.
+- **18 GPU Transitions**: `Crossfade`, `Wipe*`, `Slide*`, `ZoomIn`, `RadialWipe`, `CircleOpen/Close`, `Pixelize`, `DirectionalBlur`, `GlitchSlice`, `FlashCut`, `BurnBlack`, `DreamyDissolve`, `SpinSwirl`.
+- **7 Clip Motions**: `None`, `SlowZoomIn`, `SlowZoomOut`, `PanLeft`, `PanRight`, `Handheld`, `ZoomPunchIn` + exponential speed ramping (`--speed` / `--speed-end`).
 
-## Asset Compliance & Safety Rules
-- Never commit or redistribute external non-CC0 assets (`redistribute_allowed: false`).
-- Keep all downloaded/generated/rendered scratch media outside the Git repository.
-- When working with `blend` filters on FFmpeg 9.1, always route through planar **`format=gbrp`** (never packed `rgb24`).
-- Remember: `kumocut-render`'s `maybe_externalize_filter_complex()` automatically uses `-/filter_complex <file>` to avoid Windows 32KB command-line limits.
+### 6. Render, `audit cut` & SOLO Self-Review
+- `kumocut --json render <project> --out <out.mp4> --target-lufs -16.0` (use `-14.5` for punchy TVC/hype edits).
+- `kumocut --json audit cut <project> --video <out.mp4>` (`audit_cut`): checks audio clipping/silence, cut `ΔY` jumps (`>42` unless softened), robotic equal-length monotony, flash cuts, static holds, and subtitle density/CPS/overlaps. Target **0 warnings**.
+- **Mandatory SOLO Self-Review**: ingest a lightweight proxy (`960px` 16:9 or `640px` 9:16, `--crf 28 --fps 24`), watch EVERY second with frames + audio, log honest timestamped issues in `critique.md`, and refine `v1 -> v2`.
+
+### 7. Dual-Mode Collaboration (`kumocut-ui` Desktop & `--web` Studio)
+- Desktop: `kumocut preview ui <project>`
+- Browser AI Studio: `kumocut-ui --web --project <project>` (prints `UI_URL=http://127.0.0.1:<port>/`).
+- Direct HTTP routes (**no `/api` prefix**): `/state`, `/audit/cut`, `/media?path=...` (`206` Range), `/waveform?path=...`, `/thumb?path=...`, `/vector-meta`, `/vector-png`, `/director/{auto-edit,auto-reframe,auto-grade,snap-beats,polish}`, `/undo`, `/redo`, `/split`, `/clip/update`, `/subtitle/add`, `/effect/add`, `/transition/add`, `/demo-clip`, `/remove`, `/export`, `/seek`, `/marker`, `/notify`.
+- Every CLI/MCP mutation syncs via `<project>.preview.json` and records atomic undo snapshots in `<project>.history.json`.
+
+## Compliance & Engineering Guardrails
+- Never commit or redistribute non-CC0 assets (`redistribute_allowed: false`); keep all scratch/rendered media outside the Git repository.
+- On FFmpeg 9.1, always route `blend` filters through planar **`format=gbrp`** (never packed `rgb24`).
+- `kumocut-render` automatically externalizes long graphs via `-/filter_complex <file>` to avoid Windows 32 KB command-line limits, and `kumocut-cli` runs on an 8 MB main-thread stack on Windows.
+- Be honest about limits: `auto-reframe` is heuristic (not neural face/pose tracking), and there is no word-level transcript timeline deletion or built-in stock marketplace.
