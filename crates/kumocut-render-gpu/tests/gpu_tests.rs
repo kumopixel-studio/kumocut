@@ -332,6 +332,7 @@ fn test_render_project_frame_rgba_with_transitions_overlays_fx_and_vectors() {
         transitions: Vec::new(),
         ducking: Vec::new(),
         vector_overlays: Vec::new(),
+        audio_visualizer: None,
         markers: Vec::new(),
     };
 

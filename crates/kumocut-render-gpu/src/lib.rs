@@ -583,6 +583,13 @@ impl GpuRenderer {
             EffectKind::FilmHalation { intensity, .. } => {
                 (0u32, (intensity * 0.4).clamp(0.05, 0.7))
             }
+            EffectKind::RgbGlitch { intensity, .. } => (7u32, intensity),
+            EffectKind::CameraImpact { intensity, .. } => {
+                (2u32, (intensity * 120.0).clamp(4.0, 28.0))
+            }
+            EffectKind::ColorPulse { intensity, .. } => {
+                (0u32, (intensity * 0.45).clamp(0.05, 0.85))
+            }
         };
 
         let frame_tex = self.upload_rgba_texture(frame_rgba, width, height, "kumocut_fx_src_tex");

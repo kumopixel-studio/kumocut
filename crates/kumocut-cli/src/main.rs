@@ -28,14 +28,14 @@ use kumocut_render::{
     synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
-    AudioBedKind, AudioBedParams, BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig,
-    ClipMotion, DuckingParams, EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe,
-    KeyframeProperty, LutConfig, MacroParams, NameplateAlign, OverlayKind, OverlayLayer,
-    OverlayParams, ProjectPreset, SidechainSource, SubtitleAnimation, SubtitlePosition,
-    SubtitleStyle, TimelineBatchOp, TimelineProject, TransitionKind, VectorOverlayKind,
-    WeChatTheme, apply_macro, load_or_init_preview_state, load_project,
-    mutate_preview_state_locked, push_undo_snapshot, redo, save_project, touch_preview_state, undo,
-    validate_project, with_project_lock,
+    AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
+    BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig, ClipMotion, DuckingParams,
+    EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty, LutConfig,
+    MacroParams, NameplateAlign, OverlayKind, OverlayLayer, OverlayParams, ProjectPreset,
+    SidechainSource, SplitScreenLayout, SubtitleAnimation, SubtitlePosition, SubtitleStyle,
+    TimelineBatchOp, TimelineProject, TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro,
+    load_or_init_preview_state, load_project, mutate_preview_state_locked, push_undo_snapshot,
+    redo, save_project, touch_preview_state, undo, validate_project, with_project_lock,
 };
 
 #[derive(Debug, Parser)]
@@ -266,6 +266,9 @@ enum CliEffectKind {
     FlashExposure,
     LightSweep,
     FilmHalation,
+    RgbGlitch,
+    CameraImpact,
+    ColorPulse,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -754,6 +757,73 @@ enum TimelineCommands {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         soften_seams: bool,
     },
+    /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
+    AddSplitScreen {
+        project: PathBuf,
+        #[arg(long)]
+        left_source: String,
+        #[arg(long)]
+        right_source: String,
+        #[arg(long, default_value_t = 0.0)]
+        left_in: f64,
+        #[arg(long, default_value_t = 0.0)]
+        right_in: f64,
+        #[arg(long, default_value_t = 0.0)]
+        at: f64,
+        #[arg(long)]
+        duration: f64,
+        #[arg(long, default_value = "side-by-side")]
+        layout: String,
+        #[arg(long, default_value_t = 4)]
+        border_width: u32,
+        #[arg(long)]
+        border_color: Option<String>,
+        #[arg(long)]
+        left_label: Option<String>,
+        #[arg(long)]
+        right_label: Option<String>,
+        #[arg(long)]
+        accent_color: Option<String>,
+    },
+    /// Add an animated horizontal BarChart vector overlay.
+    AddBarChart {
+        project: PathBuf,
+        #[arg(long)]
+        start: f64,
+        #[arg(long)]
+        end: f64,
+        #[arg(long, default_value_t = 0.5)]
+        x: f64,
+        #[arg(long, default_value_t = 0.52)]
+        y: f64,
+        #[arg(long)]
+        title: String,
+        /// Semicolon-separated items: `Label:Value:ValueText[:#Hex]`
+        #[arg(long)]
+        items: String,
+        #[arg(long, default_value = "#38BDF8")]
+        accent_color: String,
+        #[arg(long, value_enum, default_value_t = CliWeChatTheme::Dark)]
+        theme: CliWeChatTheme,
+    },
+    /// Enable or clear the native FFmpeg AudioVisualizer (waveform, spectrum-bars, or none).
+    SetAudioVisualizer {
+        project: PathBuf,
+        #[arg(long)]
+        style: String,
+        #[arg(long, default_value_t = 0.10)]
+        x: f32,
+        #[arg(long, default_value_t = 0.76)]
+        y: f32,
+        #[arg(long, default_value_t = 0.80)]
+        width: f32,
+        #[arg(long, default_value_t = 0.10)]
+        height: f32,
+        #[arg(long, default_value = "#38BDF8")]
+        color: String,
+        #[arg(long, default_value_t = 0.85)]
+        opacity: f32,
+    },
     AddMarker(Box<AddMarkerArgs>),
     SetLut {
         project: PathBuf,
@@ -1086,6 +1156,10 @@ struct AddOverlayArgs {
     volume: f32,
     #[arg(long)]
     mute: bool,
+    #[arg(long, default_value_t = 0)]
+    border_width: u32,
+    #[arg(long)]
+    border_color: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -2329,6 +2403,18 @@ fn handle_tl_add_fx(json_mode: bool, args: AddFxArgs) -> Result<()> {
             duration_sec: duration,
             intensity: intensity.unwrap_or(0.38),
         },
+        CliEffectKind::RgbGlitch => EffectKind::RgbGlitch {
+            duration_sec: duration,
+            intensity: intensity.unwrap_or(10.0),
+        },
+        CliEffectKind::CameraImpact => EffectKind::CameraImpact {
+            duration_sec: duration,
+            intensity: intensity.unwrap_or(0.10),
+        },
+        CliEffectKind::ColorPulse => EffectKind::ColorPulse {
+            duration_sec: duration,
+            intensity: intensity.unwrap_or(0.35),
+        },
     };
     let (id, p) = mutate_and_save(&project, |p| Ok(p.add_effect(eff, start)?))?;
     let payload = json!({ "added_id": id, "timeline": p.inspect() });
@@ -2359,6 +2445,8 @@ fn handle_tl_add_overlay(json_mode: bool, args: AddOverlayArgs) -> Result<()> {
         chroma_blend,
         volume,
         mute,
+        border_width,
+        border_color,
     } = args;
     let ov_kind: OverlayKind = kind.into();
     let chroma_key = if let Some(color) = chroma_color {
@@ -2395,6 +2483,8 @@ fn handle_tl_add_overlay(json_mode: bool, args: AddOverlayArgs) -> Result<()> {
         chroma_key,
         volume,
         mute,
+        border_width,
+        border_color,
     };
     let (id, p) = mutate_and_save(&project, |p| Ok(p.add_overlay(params)?))?;
     let payload = json!({ "added_id": id, "timeline": p.inspect() });
@@ -2455,6 +2545,167 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                 report.clips_graded, report.target_y, report.seams_softened
             );
             emit(json_mode, &report, &msg)
+        }
+        TimelineCommands::AddSplitScreen {
+            project,
+            left_source,
+            right_source,
+            left_in,
+            right_in,
+            at,
+            duration,
+            layout,
+            border_width,
+            border_color,
+            left_label,
+            right_label,
+            accent_color,
+        } => {
+            let lay = match layout.to_ascii_lowercase().as_str() {
+                "side-by-side" | "side_by_side" | "horizontal" => SplitScreenLayout::SideBySide,
+                "top-bottom" | "top_bottom" | "vertical" => SplitScreenLayout::TopBottom,
+                other => {
+                    return Err(anyhow!(
+                        "invalid split-screen layout '{other}' (expected side-by-side or top-bottom)"
+                    ));
+                }
+            };
+            let (ids, p) = mutate_and_save(&project, |p| {
+                Ok(p.add_split_screen(
+                    left_source,
+                    right_source,
+                    left_in,
+                    right_in,
+                    at,
+                    duration,
+                    lay,
+                    border_width,
+                    border_color,
+                    left_label,
+                    right_label,
+                    accent_color,
+                )?)
+            })?;
+            let payload = json!({ "added_ids": ids, "timeline": p.inspect() });
+            emit(
+                json_mode,
+                &payload,
+                &format!("Added split-screen ({} items)", ids.len()),
+            )
+        }
+        TimelineCommands::AddBarChart {
+            project,
+            start,
+            end,
+            x,
+            y,
+            title,
+            items,
+            accent_color,
+            theme,
+        } => {
+            let mut parsed = Vec::new();
+            for chunk in items.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+                let parts: Vec<&str> = chunk.split(':').map(str::trim).collect();
+                if parts.len() < 2 {
+                    return Err(anyhow!(
+                        "invalid bar chart item '{chunk}' (expected Label:Value[:ValueText[:#Hex]])"
+                    ));
+                }
+                let val: f64 = parts[1]
+                    .parse()
+                    .with_context(|| format!("invalid bar chart value '{}'", parts[1]))?;
+                let value_text = parts
+                    .get(2)
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("{val:.0}"));
+                let color = parts
+                    .get(3)
+                    .map(|s| s.to_string())
+                    .filter(|s| !s.is_empty());
+                parsed.push(BarChartItem {
+                    label: parts[0].to_string(),
+                    value: val,
+                    value_text,
+                    color,
+                });
+            }
+            let (id, p) = mutate_and_save(&project, |p| {
+                Ok(p.add_vector_overlay(
+                    start,
+                    end,
+                    x,
+                    y,
+                    VectorOverlayKind::BarChart {
+                        title,
+                        items: parsed,
+                        accent_color,
+                        theme: theme.into(),
+                    },
+                )?)
+            })?;
+            let payload = json!({ "added_id": id, "timeline": p.inspect() });
+            emit(json_mode, &payload, &format!("Added bar chart {id}"))
+        }
+        TimelineCommands::SetAudioVisualizer {
+            project,
+            style,
+            x,
+            y,
+            width,
+            height,
+            color,
+            opacity,
+        } => {
+            let cfg = match style.to_ascii_lowercase().as_str() {
+                "none" | "off" | "clear" => None,
+                "waveform" | "wave" => Some(AudioVisualizerConfig {
+                    style: AudioVisualizerStyle::Waveform,
+                    x_ratio: x,
+                    y_ratio: y,
+                    width_ratio: width,
+                    height_ratio: height,
+                    color,
+                    opacity,
+                }),
+                "spectrum-bars" | "spectrum_bars" | "bars" | "spectrum" => {
+                    Some(AudioVisualizerConfig {
+                        style: AudioVisualizerStyle::SpectrumBars,
+                        x_ratio: x,
+                        y_ratio: y,
+                        width_ratio: width,
+                        height_ratio: height,
+                        color,
+                        opacity,
+                    })
+                }
+                other => {
+                    return Err(anyhow!(
+                        "invalid audio visualizer style '{other}' (expected waveform, spectrum-bars, or none)"
+                    ));
+                }
+            };
+            let (_, p) = mutate_and_save(&project, |p| {
+                p.audio_visualizer = cfg;
+                Ok(())
+            })?;
+            let payload = json!({
+                "audio_visualizer": p.audio_visualizer,
+                "timeline": p.inspect()
+            });
+            emit(
+                json_mode,
+                &payload,
+                &format!(
+                    "Set audio visualizer ({})",
+                    if p.audio_visualizer.is_some() {
+                        "enabled"
+                    } else {
+                        "cleared"
+                    }
+                ),
+            )
         }
         TimelineCommands::AddMarker(args) => {
             let AddMarkerArgs {

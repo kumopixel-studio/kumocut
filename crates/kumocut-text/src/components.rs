@@ -261,6 +261,27 @@ pub(crate) fn rasterize_item(
             kf_scale as f32,
             kf_opacity as f32,
         ),
+        VectorOverlayKind::BarChart {
+            title,
+            items,
+            accent_color,
+            theme,
+        } => render_bar_chart(
+            font_system,
+            swash_cache,
+            title,
+            items,
+            accent_color,
+            *theme,
+            canvas_w,
+            canvas_h,
+            norm_x,
+            norm_y,
+            kf_scale as f32,
+            kf_opacity as f32,
+            local_t,
+            total_dur,
+        ),
     }
 }
 
@@ -2245,6 +2266,223 @@ fn render_quote_card(
             cur_y + q_h + 14.0 * s,
             author_col,
         );
+    }
+
+    let x_px = (norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;
+    let y_px = (norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+    Ok(RasterizedOverlay {
+        width: pix_w,
+        height: pix_h,
+        x_px,
+        y_px,
+        rgba: pixmap_to_straight_rgba(&pixmap, kf_opacity),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_bar_chart(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    title: &str,
+    items: &[kumocut_timeline::BarChartItem],
+    accent_color: &str,
+    theme: WeChatTheme,
+    canvas_w: u32,
+    canvas_h: u32,
+    norm_x: f64,
+    norm_y: f64,
+    kf_scale: f32,
+    kf_opacity: f32,
+    local_t: f64,
+    total_dur: f64,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    let base_scale = (canvas_w.min(canvas_h) as f32 / 1080.0).clamp(0.45, 2.0);
+    let s = (base_scale * kf_scale).clamp(0.25, 4.0);
+    let accent = parse_hex_color(accent_color, [56, 189, 248, 255]);
+    let (card_bg, title_col, label_col, track_bg, border_col) = match theme {
+        WeChatTheme::Dark => (
+            [11, 16, 28, 224],
+            [248, 250, 252, 255],
+            [203, 213, 225, 255],
+            [30, 41, 59, 210],
+            [accent[0], accent[1], accent[2], 110],
+        ),
+        WeChatTheme::Light => (
+            [252, 252, 250, 238],
+            [15, 23, 42, 255],
+            [51, 65, 85, 255],
+            [226, 232, 240, 220],
+            [15, 23, 42, 48],
+        ),
+    };
+
+    let card_w =
+        (canvas_w as f32 * if canvas_h > canvas_w { 0.88 } else { 0.62 }).clamp(260.0, 1180.0);
+    let pad_x = 32.0 * s;
+    let pad_y = 26.0 * s;
+    let row_gap = 20.0 * s;
+    let row_h = 54.0 * s;
+    let title_h = if title.trim().is_empty() {
+        0.0
+    } else {
+        46.0 * s
+    };
+    let n_rows = items.len().max(1);
+    let card_h =
+        pad_y * 2.0 + title_h + n_rows as f32 * row_h + (n_rows.saturating_sub(1)) as f32 * row_gap;
+    let margin = (14.0 * s).ceil().max(5.0);
+    let pix_w = (card_w + margin * 2.0).ceil().max(1.0) as u32;
+    let pix_h = (card_h + margin * 2.0).ceil().max(1.0) as u32;
+    let mut pixmap = new_pixmap(pix_w, pix_h)?;
+
+    let r = 18.0 * s;
+    draw_soft_shadow(
+        &mut pixmap,
+        margin,
+        margin,
+        card_w,
+        card_h,
+        r,
+        14.0 * s,
+        4.0 * s,
+        110,
+    );
+    fill_rounded_rect(&mut pixmap, margin, margin, card_w, card_h, r, card_bg);
+    stroke_rounded_rect(
+        &mut pixmap,
+        margin,
+        margin,
+        card_w,
+        card_h,
+        r,
+        (1.5 * s).max(1.0),
+        border_col,
+    );
+
+    let mut cur_y = margin + pad_y;
+    let inner_w = (card_w - pad_x * 2.0).max(100.0);
+    if !title.trim().is_empty() {
+        let mut t_buf = Buffer::new(font_system, Metrics::new((28.0 * s).max(12.0), 36.0 * s));
+        {
+            let attrs = Attrs::new()
+                .family(Family::SansSerif)
+                .weight(Weight::BOLD)
+                .color(to_cosmic_color(title_col));
+            let mut b = t_buf.borrow_with(font_system);
+            b.set_wrap(Wrap::None);
+            b.set_size(Some(inner_w), None);
+            b.set_text(title.trim(), &attrs, Shaping::Advanced, Some(Align::Left));
+        }
+        draw_buffer(
+            font_system,
+            swash_cache,
+            &mut t_buf,
+            &mut pixmap,
+            margin + pad_x,
+            cur_y,
+            title_col,
+        );
+        cur_y += title_h;
+    }
+
+    let max_val = items
+        .iter()
+        .map(|it| it.value.max(0.0))
+        .fold(1.0_f64, f64::max);
+    let anim_dur = (0.75_f64).min((total_dur * 0.45).max(0.15));
+    let u = (local_t / anim_dur).clamp(0.0, 1.0) as f32;
+    let ease = 1.0 - (1.0 - u).powi(3);
+
+    for (idx, item) in items.iter().enumerate() {
+        let label_y = cur_y;
+        let mut l_buf = Buffer::new(font_system, Metrics::new((21.0 * s).max(10.0), 26.0 * s));
+        {
+            let attrs = Attrs::new()
+                .family(Family::SansSerif)
+                .weight(Weight::MEDIUM)
+                .color(to_cosmic_color(label_col));
+            let mut b = l_buf.borrow_with(font_system);
+            b.set_wrap(Wrap::None);
+            b.set_size(Some(inner_w * 0.65), None);
+            b.set_text(&item.label, &attrs, Shaping::Advanced, Some(Align::Left));
+        }
+        draw_buffer(
+            font_system,
+            swash_cache,
+            &mut l_buf,
+            &mut pixmap,
+            margin + pad_x,
+            label_y,
+            label_col,
+        );
+
+        let val_str = if item.value_text.trim().is_empty() {
+            format!("{:.0}", item.value)
+        } else {
+            item.value_text.clone()
+        };
+        let bar_col = item
+            .color
+            .as_deref()
+            .map(|c| parse_hex_color(c, accent))
+            .unwrap_or_else(|| {
+                if idx == 0 {
+                    accent
+                } else {
+                    [
+                        (accent[0] as f32 * 0.78 + 45.0).min(255.0) as u8,
+                        (accent[1] as f32 * 0.78 + 45.0).min(255.0) as u8,
+                        (accent[2] as f32 * 0.78 + 55.0).min(255.0) as u8,
+                        255,
+                    ]
+                }
+            });
+        let mut v_buf = Buffer::new(font_system, Metrics::new((21.0 * s).max(10.0), 26.0 * s));
+        {
+            let attrs = Attrs::new()
+                .family(Family::SansSerif)
+                .weight(Weight::BOLD)
+                .color(to_cosmic_color(bar_col));
+            let mut b = v_buf.borrow_with(font_system);
+            b.set_wrap(Wrap::None);
+            b.set_size(Some(inner_w * 0.45), None);
+            b.set_text(&val_str, &attrs, Shaping::Advanced, Some(Align::Right));
+        }
+        draw_buffer(
+            font_system,
+            swash_cache,
+            &mut v_buf,
+            &mut pixmap,
+            margin + pad_x + inner_w * 0.55,
+            label_y,
+            bar_col,
+        );
+
+        let bar_y = label_y + 29.0 * s;
+        let bar_h = (16.0 * s).max(8.0);
+        let bar_r = bar_h * 0.5;
+        fill_rounded_rect(
+            &mut pixmap,
+            margin + pad_x,
+            bar_y,
+            inner_w,
+            bar_h,
+            bar_r,
+            track_bg,
+        );
+        let frac = ((item.value / max_val) as f32).clamp(0.02, 1.0) * ease;
+        let fill_w = (inner_w * frac).max(bar_h);
+        fill_rounded_rect(
+            &mut pixmap,
+            margin + pad_x,
+            bar_y,
+            fill_w,
+            bar_h,
+            bar_r,
+            bar_col,
+        );
+
+        cur_y += row_h + row_gap;
     }
 
     let x_px = (norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;

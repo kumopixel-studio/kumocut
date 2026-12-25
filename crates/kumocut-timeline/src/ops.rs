@@ -8,10 +8,10 @@ use thiserror::Error;
 use crate::model::{
     AudioBedClip, AudioBedKind, BgmClip, BlendMode, ChromaKeyConfig, CinemaStyleConfig, ClipMotion,
     DuckingRule, EffectKind, FitMode, Keyframe, KeyframeProperty, LutConfig, OverlayClip,
-    OverlayKind, OverlayLayer, ProjectPreset, SfxClip, SidechainSource, SubtitleAnimation,
-    SubtitleItem, SubtitlePosition, SubtitleStyle, TIMELINE_SCHEMA_VERSION, TimelineMarker,
-    TimelineProject, TimelineTransition, TransitionKind, VectorOverlayItem, VectorOverlayKind,
-    VideoClip, VideoEffect, effective_transition_overlap_sec,
+    OverlayKind, OverlayLayer, ProjectPreset, SfxClip, SidechainSource, SplitScreenLayout,
+    SubtitleAnimation, SubtitleItem, SubtitlePosition, SubtitleStyle, TIMELINE_SCHEMA_VERSION,
+    TimelineMarker, TimelineProject, TimelineTransition, TransitionKind, VectorOverlayItem,
+    VectorOverlayKind, VideoClip, VideoEffect, WeChatTheme, effective_transition_overlap_sec,
 };
 use crate::preview_state::{acquire_project_lock, atomic_write_file};
 use crate::validate::{ValidationIssue, validate_project};
@@ -311,6 +311,10 @@ pub enum TimelineBatchOp {
         #[serde(default = "default_batch_true")]
         mute: bool,
         #[serde(default)]
+        border_width: u32,
+        #[serde(default)]
+        border_color: Option<String>,
+        #[serde(default)]
         keyframes: Vec<Keyframe>,
     },
     AddAudioBed {
@@ -484,6 +488,8 @@ pub struct OverlayParams {
     pub chroma_key: Option<ChromaKeyConfig>,
     pub volume: f32,
     pub mute: bool,
+    pub border_width: u32,
+    pub border_color: Option<String>,
 }
 
 impl Default for OverlayParams {
@@ -507,6 +513,8 @@ impl Default for OverlayParams {
             chroma_key: None,
             volume: 1.0,
             mute: true,
+            border_width: 0,
+            border_color: None,
         }
     }
 }
@@ -586,6 +594,7 @@ impl TimelineProject {
             transitions: Vec::new(),
             ducking: Vec::new(),
             vector_overlays: Vec::new(),
+            audio_visualizer: None,
             markers: Vec::new(),
         }
     }
@@ -816,9 +825,99 @@ impl TimelineProject {
             chroma_key: params.chroma_key,
             volume: params.volume,
             mute: params.mute,
+            border_width: params.border_width,
+            border_color: params.border_color,
             keyframes: Vec::new(),
         });
         Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_split_screen(
+        &mut self,
+        left_source: impl Into<String>,
+        right_source: impl Into<String>,
+        left_in_sec: f64,
+        right_in_sec: f64,
+        timeline_start_sec: f64,
+        duration_sec: f64,
+        layout: SplitScreenLayout,
+        border_width: u32,
+        border_color: Option<String>,
+        left_label: Option<String>,
+        right_label: Option<String>,
+        accent_color: Option<String>,
+    ) -> Result<Vec<String>, TimelineError> {
+        if duration_sec <= 0.0 || !duration_sec.is_finite() {
+            return Err(TimelineError::InvalidParam(
+                "split-screen duration_sec must be finite and > 0".to_string(),
+            ));
+        }
+        let bw = border_width.min(24);
+        let bcol = border_color.or_else(|| Some("#FFFFFF".to_string()));
+        let (x1, y1, w1, h1, x2, y2, w2, h2) = match layout {
+            SplitScreenLayout::SideBySide => (0.0, 0.0, 0.495, 1.0, 0.505, 0.0, 0.495, 1.0),
+            SplitScreenLayout::TopBottom => (0.0, 0.0, 1.0, 0.495, 0.0, 0.505, 1.0, 0.495),
+        };
+        let mut ids = Vec::new();
+        ids.push(self.add_overlay(OverlayParams {
+            source: left_source.into(),
+            kind: OverlayKind::Pip,
+            layer: OverlayLayer::UnderCinema,
+            in_sec: left_in_sec.max(0.0),
+            out_sec: left_in_sec.max(0.0) + duration_sec,
+            timeline_start_sec: timeline_start_sec.max(0.0),
+            x: x1,
+            y: y1,
+            width: w1,
+            height: h1,
+            fit_mode: Some(FitMode::Cover),
+            border_width: bw,
+            border_color: bcol.clone(),
+            mute: true,
+            ..Default::default()
+        })?);
+        ids.push(self.add_overlay(OverlayParams {
+            source: right_source.into(),
+            kind: OverlayKind::Pip,
+            layer: OverlayLayer::UnderCinema,
+            in_sec: right_in_sec.max(0.0),
+            out_sec: right_in_sec.max(0.0) + duration_sec,
+            timeline_start_sec: timeline_start_sec.max(0.0),
+            x: x2,
+            y: y2,
+            width: w2,
+            height: h2,
+            fit_mode: Some(FitMode::Cover),
+            border_width: bw,
+            border_color: bcol,
+            mute: true,
+            ..Default::default()
+        })?);
+
+        if let (Some(ll), Some(rl)) = (left_label, right_label)
+            && !ll.trim().is_empty()
+            && !rl.trim().is_empty()
+        {
+            let lbl_y = match layout {
+                SplitScreenLayout::SideBySide => 0.14,
+                SplitScreenLayout::TopBottom => 0.50,
+            };
+            ids.push(self.add_vector_overlay(
+                timeline_start_sec.max(0.0),
+                timeline_start_sec.max(0.0) + duration_sec,
+                0.5,
+                lbl_y,
+                VectorOverlayKind::CompareLabel {
+                    left_label: ll,
+                    right_label: rl,
+                    accent_color: accent_color.unwrap_or_else(|| "#38BDF8".to_string()),
+                    theme: WeChatTheme::Dark,
+                },
+            )?);
+        }
+
+        Ok(ids)
     }
 
     pub fn add_keyframe(
@@ -1029,6 +1128,21 @@ impl TimelineProject {
                     return Err(TimelineError::InvalidParam(
                         "quote_card quote cannot be empty".to_string(),
                     ));
+                }
+            }
+            VectorOverlayKind::BarChart { items, .. } => {
+                if items.is_empty() {
+                    return Err(TimelineError::InvalidParam(
+                        "bar_chart requires at least one item".to_string(),
+                    ));
+                }
+                for bi in items {
+                    if !bi.value.is_finite() || bi.value < 0.0 {
+                        return Err(TimelineError::InvalidParam(format!(
+                            "bar_chart item '{}' value must be finite and >= 0",
+                            bi.label
+                        )));
+                    }
                 }
             }
         }
@@ -1961,6 +2075,8 @@ impl TimelineProject {
                     chroma_key,
                     volume,
                     mute,
+                    border_width,
+                    border_color,
                     keyframes,
                 } => {
                     let id = self.add_overlay(OverlayParams {
@@ -1982,6 +2098,8 @@ impl TimelineProject {
                         chroma_key: chroma_key.clone(),
                         volume: *volume,
                         mute: *mute,
+                        border_width: *border_width,
+                        border_color: border_color.clone(),
                     })?;
                     for kf in keyframes {
                         self.add_keyframe(&id, kf.clone())?;

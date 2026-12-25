@@ -1091,6 +1091,8 @@ fn v06_ae_engine_speed_ramp_layers_and_kinetic_ass() {
         chroma_key: None,
         volume: 1.0,
         mute: true,
+        border_width: 0,
+        border_color: None,
         keyframes: vec![Keyframe {
             time_sec: 0.0,
             property: KeyframeProperty::X,

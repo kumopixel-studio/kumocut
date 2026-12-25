@@ -25,12 +25,13 @@ use kumocut_render::{
     synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
-    AudioBedKind, AudioBedParams, BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig,
-    ClipMotion, DuckingParams, EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe,
-    KeyframeProperty, LutConfig, MacroParams, NameplateAlign, OverlayKind, OverlayLayer,
-    OverlayParams, ProjectPreset, SidechainSource, SubtitleAnimation, SubtitlePosition,
-    SubtitleStyle, TimelineBatchOp, TimelineError, TimelineProject, TransitionKind,
-    VectorOverlayKind, WeChatTheme, apply_macro, load_or_init_preview_state, load_project,
+    AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
+    BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig, ClipMotion, DuckingParams,
+    EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty, LutConfig,
+    MacroParams, NameplateAlign, OverlayKind, OverlayLayer, OverlayParams, ProjectPreset,
+    SidechainSource, SplitScreenLayout, SubtitleAnimation, SubtitlePosition, SubtitleStyle,
+    TimelineBatchOp, TimelineError, TimelineProject, TransitionKind, VectorOverlayKind,
+    WeChatTheme, apply_macro, load_or_init_preview_state, load_project,
     mutate_preview_state_locked, push_undo_snapshot, redo, save_project, touch_preview_state, undo,
     with_project_lock,
 };
@@ -940,6 +941,18 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                     duration_sec,
                     intensity: opt_f64(args, "intensity").unwrap_or(0.38) as f32,
                 },
+                "rgb_glitch" | "rgb-glitch" => EffectKind::RgbGlitch {
+                    duration_sec,
+                    intensity: opt_f64(args, "intensity").unwrap_or(10.0) as f32,
+                },
+                "camera_impact" | "camera-impact" => EffectKind::CameraImpact {
+                    duration_sec,
+                    intensity: opt_f64(args, "intensity").unwrap_or(0.10) as f32,
+                },
+                "color_pulse" | "color-pulse" => EffectKind::ColorPulse {
+                    duration_sec,
+                    intensity: opt_f64(args, "intensity").unwrap_or(0.35) as f32,
+                },
                 other => return Err(anyhow!("unknown effect kind: {other}")),
             };
             let (id, inspection) =
@@ -1048,6 +1061,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 chroma_key,
                 volume,
                 mute,
+                border_width: opt_u32(args, "border_width", 0),
+                border_color: opt_str(args, "border_color").map(ToString::to_string),
             };
             let (id, inspection) = mutate_project(project_path, |p| Ok(p.add_overlay(params)?))?;
             Ok(json!({ "added_id": id, "timeline": inspection }))
@@ -1745,6 +1760,106 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             })?;
             Ok(serde_json::to_value(report)?)
         }
+        "timeline_add_split_screen" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let left_source = req_str(args, "left_source")?.to_string();
+            let right_source = req_str(args, "right_source")?.to_string();
+            let left_in = opt_f64(args, "left_in_sec").unwrap_or(0.0);
+            let right_in = opt_f64(args, "right_in_sec").unwrap_or(0.0);
+            let at = opt_f64(args, "timeline_start_sec").unwrap_or(0.0);
+            let dur = req_f64(args, "duration_sec")?;
+            let layout = match opt_str(args, "layout").unwrap_or("side_by_side") {
+                "top_bottom" | "top-bottom" | "vertical" => SplitScreenLayout::TopBottom,
+                _ => SplitScreenLayout::SideBySide,
+            };
+            let border_width = opt_u32(args, "border_width", 4);
+            let border_color = opt_str(args, "border_color").map(ToString::to_string);
+            let left_label = opt_str(args, "left_label").map(ToString::to_string);
+            let right_label = opt_str(args, "right_label").map(ToString::to_string);
+            let accent_color = opt_str(args, "accent_color").map(ToString::to_string);
+            let (ids, inspection) = mutate_project(proj_path, |p| {
+                Ok(p.add_split_screen(
+                    left_source,
+                    right_source,
+                    left_in,
+                    right_in,
+                    at,
+                    dur,
+                    layout,
+                    border_width,
+                    border_color,
+                    left_label,
+                    right_label,
+                    accent_color,
+                )?)
+            })?;
+            Ok(json!({ "added_ids": ids, "timeline": inspection }))
+        }
+        "timeline_add_bar_chart" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let start_sec = req_f64(args, "start_sec")?;
+            let end_sec = req_f64(args, "end_sec")?;
+            let x = opt_f64(args, "x").unwrap_or(0.5);
+            let y = opt_f64(args, "y").unwrap_or(0.52);
+            let title = req_str(args, "title")?.to_string();
+            let accent_color = opt_str(args, "accent_color")
+                .unwrap_or("#38BDF8")
+                .to_string();
+            let theme = match opt_str(args, "theme").unwrap_or("dark") {
+                "light" => WeChatTheme::Light,
+                _ => WeChatTheme::Dark,
+            };
+            let items: Vec<BarChartItem> = serde_json::from_value(
+                args.get("items")
+                    .cloned()
+                    .ok_or_else(|| anyhow!("missing required array 'items'"))?,
+            )?;
+            let (id, inspection) = mutate_project(proj_path, |p| {
+                Ok(p.add_vector_overlay(
+                    start_sec,
+                    end_sec,
+                    x,
+                    y,
+                    VectorOverlayKind::BarChart {
+                        title,
+                        items,
+                        accent_color,
+                        theme,
+                    },
+                )?)
+            })?;
+            Ok(json!({ "added_id": id, "timeline": inspection }))
+        }
+        "timeline_set_audio_visualizer" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let style = opt_str(args, "style").unwrap_or("spectrum_bars");
+            let cfg = match style {
+                "none" | "off" | "clear" => None,
+                "waveform" | "wave" => Some(AudioVisualizerConfig {
+                    style: AudioVisualizerStyle::Waveform,
+                    x_ratio: opt_f64(args, "x_ratio").unwrap_or(0.10) as f32,
+                    y_ratio: opt_f64(args, "y_ratio").unwrap_or(0.76) as f32,
+                    width_ratio: opt_f64(args, "width_ratio").unwrap_or(0.80) as f32,
+                    height_ratio: opt_f64(args, "height_ratio").unwrap_or(0.10) as f32,
+                    color: opt_str(args, "color").unwrap_or("#38BDF8").to_string(),
+                    opacity: opt_f64(args, "opacity").unwrap_or(0.85) as f32,
+                }),
+                _ => Some(AudioVisualizerConfig {
+                    style: AudioVisualizerStyle::SpectrumBars,
+                    x_ratio: opt_f64(args, "x_ratio").unwrap_or(0.10) as f32,
+                    y_ratio: opt_f64(args, "y_ratio").unwrap_or(0.76) as f32,
+                    width_ratio: opt_f64(args, "width_ratio").unwrap_or(0.80) as f32,
+                    height_ratio: opt_f64(args, "height_ratio").unwrap_or(0.10) as f32,
+                    color: opt_str(args, "color").unwrap_or("#38BDF8").to_string(),
+                    opacity: opt_f64(args, "opacity").unwrap_or(0.85) as f32,
+                }),
+            };
+            let (_, inspection) = mutate_project(proj_path, |p| {
+                p.audio_visualizer = cfg;
+                Ok(())
+            })?;
+            Ok(json!({ "timeline": inspection }))
+        }
         "video_analyze" => {
             let media = Path::new(req_str(args, "media")?);
             let out_dir = Path::new(req_str(args, "out_dir")?);
@@ -2006,6 +2121,9 @@ fn tool_definitions() -> Value {
                             "flash_exposure",
                             "light_sweep",
                             "film_halation",
+                            "rgb_glitch",
+                            "camera_impact",
+                            "color_pulse",
                             "glow_bloom",
                             "whip_blur",
                             "shake",
@@ -2099,7 +2217,9 @@ fn tool_definitions() -> Value {
                     "chroma_similarity": { "type": "number" },
                     "chroma_blend": { "type": "number" },
                     "volume": { "type": "number" },
-                    "mute": { "type": "boolean" }
+                    "mute": { "type": "boolean" },
+                    "border_width": { "type": "integer" },
+                    "border_color": { "type": "string" }
                 },
                 "required": ["project", "source", "in_sec", "out_sec"]
             }
@@ -2651,6 +2771,66 @@ fn tool_definitions() -> Value {
                     "soften_seams": { "type": "boolean" }
                 },
                 "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_add_split_screen",
+            "description": "Add a synchronized 2-panel split-screen overlay pair (side_by_side or top_bottom) with optional divider border and CompareLabel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "left_source": { "type": "string" },
+                    "right_source": { "type": "string" },
+                    "left_in_sec": { "type": "number" },
+                    "right_in_sec": { "type": "number" },
+                    "timeline_start_sec": { "type": "number" },
+                    "duration_sec": { "type": "number" },
+                    "layout": { "type": "string", "enum": ["side_by_side", "top_bottom"] },
+                    "border_width": { "type": "integer" },
+                    "border_color": { "type": "string" },
+                    "left_label": { "type": "string" },
+                    "right_label": { "type": "string" },
+                    "accent_color": { "type": "string" }
+                },
+                "required": ["project", "left_source", "right_source", "duration_sec"]
+            }
+        }),
+        json!({
+            "name": "timeline_add_bar_chart",
+            "description": "Add an animated horizontal BarChart vector overlay.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "start_sec": { "type": "number" },
+                    "end_sec": { "type": "number" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "title": { "type": "string" },
+                    "items": { "type": "array" },
+                    "accent_color": { "type": "string" },
+                    "theme": { "type": "string", "enum": ["dark", "light"] }
+                },
+                "required": ["project", "start_sec", "end_sec", "title", "items"]
+            }
+        }),
+        json!({
+            "name": "timeline_set_audio_visualizer",
+            "description": "Enable or clear the native FFmpeg AudioVisualizer overlay (waveform, spectrum_bars, or none).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "style": { "type": "string", "enum": ["waveform", "spectrum_bars", "none"] },
+                    "x_ratio": { "type": "number" },
+                    "y_ratio": { "type": "number" },
+                    "width_ratio": { "type": "number" },
+                    "height_ratio": { "type": "number" },
+                    "color": { "type": "string" },
+                    "opacity": { "type": "number" }
+                },
+                "required": ["project", "style"]
             }
         }),
         json!({

@@ -389,6 +389,10 @@ pub struct OverlayClip {
     #[serde(default = "default_true")]
     pub mute: bool,
     #[serde(default)]
+    pub border_width: u32,
+    #[serde(default)]
+    pub border_color: Option<String>,
+    #[serde(default)]
     pub keyframes: Vec<Keyframe>,
 }
 
@@ -733,6 +737,21 @@ pub enum EffectKind {
         #[serde(default = "default_halation_intensity")]
         intensity: f32,
     },
+    RgbGlitch {
+        duration_sec: f64,
+        #[serde(default = "default_glitch_intensity")]
+        intensity: f32,
+    },
+    CameraImpact {
+        duration_sec: f64,
+        #[serde(default = "default_impact_intensity")]
+        intensity: f32,
+    },
+    ColorPulse {
+        duration_sec: f64,
+        #[serde(default = "default_pulse_intensity")]
+        intensity: f32,
+    },
 }
 
 fn default_flash_opacity() -> f32 {
@@ -783,6 +802,18 @@ fn default_halation_intensity() -> f32 {
     0.38
 }
 
+fn default_glitch_intensity() -> f32 {
+    10.0
+}
+
+fn default_impact_intensity() -> f32 {
+    0.10
+}
+
+fn default_pulse_intensity() -> f32 {
+    0.35
+}
+
 impl EffectKind {
     pub fn duration_sec(&self) -> f64 {
         match *self {
@@ -800,7 +831,10 @@ impl EffectKind {
             | Self::WhipBlur { duration_sec, .. }
             | Self::FlashExposure { duration_sec, .. }
             | Self::LightSweep { duration_sec, .. }
-            | Self::FilmHalation { duration_sec, .. } => duration_sec,
+            | Self::FilmHalation { duration_sec, .. }
+            | Self::RgbGlitch { duration_sec, .. }
+            | Self::CameraImpact { duration_sec, .. }
+            | Self::ColorPulse { duration_sec, .. } => duration_sec,
         }
     }
 }
@@ -836,6 +870,66 @@ pub enum FancyCaptionPreset {
     NeonShock,
     SweetPink,
     DangerRed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitScreenLayout {
+    #[default]
+    SideBySide,
+    TopBottom,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BarChartItem {
+    pub label: String,
+    pub value: f64,
+    #[serde(default)]
+    pub value_text: String,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioVisualizerStyle {
+    #[default]
+    Waveform,
+    SpectrumBars,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioVisualizerConfig {
+    #[serde(default)]
+    pub style: AudioVisualizerStyle,
+    #[serde(default = "default_viz_x")]
+    pub x_ratio: f32,
+    #[serde(default = "default_viz_y")]
+    pub y_ratio: f32,
+    #[serde(default = "default_viz_w")]
+    pub width_ratio: f32,
+    #[serde(default = "default_viz_h")]
+    pub height_ratio: f32,
+    #[serde(default = "default_accent_color")]
+    pub color: String,
+    #[serde(default = "default_viz_opacity")]
+    pub opacity: f32,
+}
+
+fn default_viz_x() -> f32 {
+    0.10
+}
+fn default_viz_y() -> f32 {
+    0.72
+}
+fn default_viz_w() -> f32 {
+    0.80
+}
+fn default_viz_h() -> f32 {
+    0.10
+}
+fn default_viz_opacity() -> f32 {
+    0.85
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -915,6 +1009,14 @@ pub enum VectorOverlayKind {
         author: String,
         #[serde(default)]
         badge: Option<String>,
+        #[serde(default = "default_accent_color")]
+        accent_color: String,
+        #[serde(default)]
+        theme: WeChatTheme,
+    },
+    BarChart {
+        title: String,
+        items: Vec<BarChartItem>,
         #[serde(default = "default_accent_color")]
         accent_color: String,
         #[serde(default)]
@@ -1011,6 +1113,8 @@ pub struct TimelineProject {
     pub ducking: Vec<DuckingRule>,
     #[serde(default)]
     pub vector_overlays: Vec<VectorOverlayItem>,
+    #[serde(default)]
+    pub audio_visualizer: Option<AudioVisualizerConfig>,
     #[serde(default)]
     pub markers: Vec<TimelineMarker>,
 }

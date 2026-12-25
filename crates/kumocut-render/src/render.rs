@@ -812,6 +812,28 @@ fn render_project_ffmpeg(
                     "[{v_cur}]gblur=sigma={sigma:.2}:enable='between(t\\,{start:.4}\\,{end:.4})'[{next_lbl}]"
                 ));
             }
+            EffectKind::RgbGlitch { intensity, .. } => {
+                let sx = (intensity.round() as i32).clamp(2, 48);
+                let sy = ((sx / 3).max(1)).clamp(1, 16);
+                filter_parts.push(format!(
+                    "[{v_cur}]format=rgba,rgbashift=rh={sx}:rv=-{sy}:bh=-{sx}:bv={sy}:enable='between(t\\,{start:.4}\\,{end:.4})',format=yuv420p[{next_lbl}]"
+                ));
+            }
+            EffectKind::CameraImpact { intensity, .. } => {
+                let amt = intensity.clamp(0.02, 0.25);
+                let sx = ((amt * w as f32 * 0.14).round()).clamp(3.0, 28.0);
+                let sy = ((amt * h as f32 * 0.14).round()).clamp(3.0, 22.0);
+                filter_parts.push(format!(
+                    "[{v_cur}]scale=w='max(2\\,trunc(iw*(1+if(between(t\\,{start:.4}\\,{end:.4})\\,{amt:.4}*exp(-5.0*(t-{start:.4})/{dur:.4})\\,0))/2)*2)':h='max(2\\,trunc(ih*(1+if(between(t\\,{start:.4}\\,{end:.4})\\,{amt:.4}*exp(-5.0*(t-{start:.4})/{dur:.4})\\,0))/2)*2)':eval=frame,crop=w={w}:h={h}:x='clip((iw-{w})/2+if(between(t\\,{start:.4}\\,{end:.4})\\,sin((t-{start:.4})*58)*{sx:.1}*exp(-5.0*(t-{start:.4})/{dur:.4})\\,0)\\,0\\,iw-{w})':y='clip((ih-{h})/2+if(between(t\\,{start:.4}\\,{end:.4})\\,cos((t-{start:.4})*49)*{sy:.1}*exp(-5.0*(t-{start:.4})/{dur:.4})\\,0)\\,0\\,ih-{h})'[{next_lbl}]"
+                ));
+            }
+            EffectKind::ColorPulse { intensity, .. } => {
+                let b_amp = (intensity.clamp(0.05, 1.0) * 0.16).clamp(0.01, 0.18);
+                let s_amp = (intensity.clamp(0.05, 1.0) * 0.45).clamp(0.04, 0.55);
+                filter_parts.push(format!(
+                    "[{v_cur}]eq=brightness='if(between(t\\,{start:.4}\\,{end:.4})\\,{b_amp:.4}*sin(PI*(t-{start:.4})/{dur:.4})\\,0)':saturation='1+if(between(t\\,{start:.4}\\,{end:.4})\\,{s_amp:.4}*sin(PI*(t-{start:.4})/{dur:.4})\\,0)':eval=frame[{next_lbl}]"
+                ));
+            }
         }
         v_cur = next_lbl;
     }
@@ -1005,6 +1027,38 @@ fn render_project_ffmpeg(
         &mut filter_parts,
     );
 
+    // 14. Optional native FFmpeg AudioVisualizer (waveform / spectrum bars) driven by final mixed audio
+    let a_map_lbl = if let Some(viz) = &project.audio_visualizer {
+        filter_parts.push("[aout]asplit=2[aout_fin][aviz_in]".to_string());
+        let vw = (((viz.width_ratio.clamp(0.10, 1.0) * w as f32).round() as u32).max(32)) & !1;
+        let vh = (((viz.height_ratio.clamp(0.03, 0.50) * h as f32).round() as u32).max(16)) & !1;
+        let vx =
+            ((viz.x_ratio.clamp(0.0, 0.95) * w as f32).round() as u32).min(w.saturating_sub(vw));
+        let vy =
+            ((viz.y_ratio.clamp(0.0, 0.95) * h as f32).round() as u32).min(h.saturating_sub(vh));
+        let hex = normalize_ffmpeg_hex_color(&viz.color);
+        let aa = viz.opacity.clamp(0.05, 1.0);
+        let viz_gen = match viz.style {
+            kumocut_timeline::AudioVisualizerStyle::Waveform => {
+                format!("showwaves=s={vw}x{vh}:mode=cline:colors={hex}:rate={fps:.4}")
+            }
+            kumocut_timeline::AudioVisualizerStyle::SpectrumBars => {
+                format!("showfreqs=s={vw}x{vh}:mode=bar:fscale=log:colors={hex},fps={fps:.4}")
+            }
+        };
+        filter_parts.push(format!(
+            "[aviz_in]{viz_gen},format=rgba,colorkey=0x000000:0.06:0.12,colorchannelmixer=aa={aa:.3},trim=0:{total_dur:.4},setpts=PTS-STARTPTS[aviz_ov]"
+        ));
+        let next_v = "vviz".to_string();
+        filter_parts.push(format!(
+            "[{v_cur}][aviz_ov]overlay=x={vx}:y={vy}:eof_action=pass:shortest=0[{next_v}]"
+        ));
+        v_cur = next_v;
+        "[aout_fin]"
+    } else {
+        "[aout]"
+    };
+
     let filter_complex = filter_parts.join(";");
     if let Some(parent) = opts.output_path.parent()
         && !parent.as_os_str().is_empty()
@@ -1018,7 +1072,7 @@ fn render_project_ffmpeg(
         "-map".to_string(),
         format!("[{v_cur}]"),
         "-map".to_string(),
-        "[aout]".to_string(),
+        a_map_lbl.to_string(),
         "-c:v".to_string(),
         "libx264".to_string(),
         "-preset".to_string(),
@@ -1689,6 +1743,16 @@ fn apply_overlay_layer_pass(
             "[{idx}:v]trim=start={:.4}:end={:.4},setpts=PTS-STARTPTS,{ov_scale_chain},setsar=1,fps={fps:.4}",
             ov.in_sec, ov.out_sec
         );
+
+        if ov.border_width > 0 {
+            let bw = ov.border_width.min(32);
+            let bhex = normalize_ffmpeg_hex_color(ov.border_color.as_deref().unwrap_or("#FFFFFF"));
+            chain.push_str(&format!(
+                ",pad=iw+{}:ih+{}:{bw}:{bw}:color={bhex}",
+                bw * 2,
+                bw * 2
+            ));
+        }
 
         if let Some(ck) = &ov.chroma_key {
             let hex = normalize_ffmpeg_hex_color(&ck.color);

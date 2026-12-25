@@ -9,13 +9,14 @@ pub mod validate;
 pub use history::{HistoryStore, history_path, push_undo_snapshot, redo, undo};
 pub use macros::{MacroParams, MacroResult, apply_macro};
 pub use model::{
-    AudioBedClip, AudioBedKind, BgmClip, BlendMode, CanvasConfig, ChromaKeyConfig, CinemaLook,
-    CinemaStyleConfig, ClipMotion, DuckingRule, EasingKind, EffectKind, FancyCaptionPreset,
-    FitMode, Keyframe, KeyframeProperty, LutConfig, NameplateAlign, OverlayClip, OverlayKind,
-    OverlayLayer, ProjectPreset, SfxClip, SidechainSource, SubtitleAnimation, SubtitleItem,
-    SubtitlePosition, SubtitleStyle, TIMELINE_SCHEMA_VERSION, TimelineMarker, TimelineProject,
-    TimelineTransition, TransitionKind, VectorOverlayItem, VectorOverlayKind, VideoClip,
-    VideoEffect, WeChatTheme, effective_transition_overlap_sec, evaluate_keyframes,
+    AudioBedClip, AudioBedKind, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem, BgmClip,
+    BlendMode, CanvasConfig, ChromaKeyConfig, CinemaLook, CinemaStyleConfig, ClipMotion,
+    DuckingRule, EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty,
+    LutConfig, NameplateAlign, OverlayClip, OverlayKind, OverlayLayer, ProjectPreset, SfxClip,
+    SidechainSource, SplitScreenLayout, SubtitleAnimation, SubtitleItem, SubtitlePosition,
+    SubtitleStyle, TIMELINE_SCHEMA_VERSION, TimelineMarker, TimelineProject, TimelineTransition,
+    TransitionKind, VectorOverlayItem, VectorOverlayKind, VideoClip, VideoEffect, WeChatTheme,
+    effective_transition_overlap_sec, evaluate_keyframes,
 };
 pub use ops::{
     AudioBedParams, ClipSpan, DuckingParams, OverlayParams, SfxPlacement, TimelineBatchOp,

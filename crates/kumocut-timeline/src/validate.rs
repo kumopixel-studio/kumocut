@@ -491,6 +491,30 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
         }
     }
 
+    for vec_ov in &project.vector_overlays {
+        if let crate::model::VectorOverlayKind::BarChart { items, .. } = &vec_ov.kind {
+            if items.is_empty() {
+                issues.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    item_id: Some(vec_ov.id.clone()),
+                    message: "bar_chart overlay requires at least one item".to_string(),
+                });
+            }
+            for bi in items {
+                if !bi.value.is_finite() || bi.value < 0.0 {
+                    issues.push(ValidationIssue {
+                        severity: IssueSeverity::Error,
+                        item_id: Some(vec_ov.id.clone()),
+                        message: format!(
+                            "bar_chart item '{}' value must be finite and >= 0 (got {})",
+                            bi.label, bi.value
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
     for fx in &project.effects {
         let dur = fx.kind.duration_sec();
         if dur <= 0.0 {

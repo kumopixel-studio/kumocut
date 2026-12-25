@@ -3196,6 +3196,8 @@ fn v09_crop_reframe_overlay_fit_cjk_wrap_and_procedural_light_sweep_halation_no_
         chroma_key: None,
         volume: 0.0,
         mute: true,
+        border_width: 0,
+        border_color: None,
     })
     .unwrap();
 
@@ -3485,4 +3487,157 @@ fn v12_dynamic_subject_tracking_and_auto_grade() {
     )
     .unwrap();
     assert!((res.duration_sec - 2.0).abs() < 0.08);
+}
+
+#[test]
+fn v13_split_screen_barchart_visualizer_and_vfx() {
+    let dir = TempDir::new().unwrap();
+    let left_mp4 = dir.path().join("left.mp4");
+    let right_mp4 = dir.path().join("right.mp4");
+    for (color, freq, path) in [("0x1E3A5F", 220, &left_mp4), ("0x2E4A36", 330, &right_mp4)] {
+        let s = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={color}:s=480x270:r=24:d=3.2"),
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency={freq}:sample_rate=48000:duration=3.2"),
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(s.success());
+    }
+
+    let mut proj = TimelineProject::new_with_preset("v13-suite", ProjectPreset::Landscape16x9);
+    proj.canvas.width = 640;
+    proj.canvas.height = 360;
+    proj.canvas.fps = 24.0;
+    proj.add_video_clip(
+        left_mp4.to_string_lossy().as_ref(),
+        0.0,
+        3.0,
+        0.8,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+
+    // Split-screen + CompareLabel + bordered divider
+    let split_ids = proj
+        .add_split_screen(
+            left_mp4.to_string_lossy().as_ref(),
+            right_mp4.to_string_lossy().as_ref(),
+            0.0,
+            0.0,
+            0.0,
+            1.6,
+            kumocut_timeline::SplitScreenLayout::SideBySide,
+            3,
+            Some("#F8FAFC".to_string()),
+            Some("方案 A".to_string()),
+            Some("方案 B".to_string()),
+            Some("#38BDF8".to_string()),
+        )
+        .unwrap();
+    assert_eq!(split_ids.len(), 3);
+
+    // Animated BarChart overlay
+    proj.add_vector_overlay(
+        1.2,
+        2.9,
+        0.5,
+        0.48,
+        kumocut_timeline::VectorOverlayKind::BarChart {
+            title: "运力对比 (LEO)".to_string(),
+            items: vec![
+                kumocut_timeline::BarChartItem {
+                    label: "土星五号".to_string(),
+                    value: 140.0,
+                    value_text: "140 吨".to_string(),
+                    color: Some("#94A3B8".to_string()),
+                },
+                kumocut_timeline::BarChartItem {
+                    label: "SLS".to_string(),
+                    value: 95.0,
+                    value_text: "95 吨".to_string(),
+                    color: Some("#38BDF8".to_string()),
+                },
+                kumocut_timeline::BarChartItem {
+                    label: "星舰".to_string(),
+                    value: 150.0,
+                    value_text: "150 吨".to_string(),
+                    color: Some("#F59E0B".to_string()),
+                },
+            ],
+            accent_color: "#38BDF8".to_string(),
+            theme: kumocut_timeline::WeChatTheme::Dark,
+        },
+    )
+    .unwrap();
+
+    // Native FFmpeg AudioVisualizer (SpectrumBars)
+    proj.audio_visualizer = Some(kumocut_timeline::AudioVisualizerConfig {
+        style: kumocut_timeline::AudioVisualizerStyle::SpectrumBars,
+        x_ratio: 0.15,
+        y_ratio: 0.78,
+        width_ratio: 0.70,
+        height_ratio: 0.14,
+        color: "#38BDF8".to_string(),
+        opacity: 0.85,
+    });
+
+    // All 3 v1.3 beat VFX
+    proj.add_effect(
+        EffectKind::RgbGlitch {
+            duration_sec: 0.25,
+            intensity: 8.0,
+        },
+        0.6,
+    )
+    .unwrap();
+    proj.add_effect(
+        EffectKind::CameraImpact {
+            duration_sec: 0.30,
+            intensity: 0.08,
+        },
+        1.1,
+    )
+    .unwrap();
+    proj.add_effect(
+        EffectKind::ColorPulse {
+            duration_sec: 0.35,
+            intensity: 0.35,
+        },
+        1.8,
+    )
+    .unwrap();
+
+    let out_mp4 = dir.path().join("v13_out.mp4");
+    let res = render_project(
+        &proj,
+        &RenderOptions {
+            output_path: out_mp4.clone(),
+            backend: RenderBackend::Ffmpeg,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((res.duration_sec - 3.0).abs() < 0.12);
+    let stats = kumocut_render::probe_clip_color_stats(&out_mp4, 0.2, 2.8).unwrap();
+    assert!(
+        stats.y_avg > 20.0 && stats.y_avg < 220.0,
+        "unexpected luma after v1.3 render: {stats:?}"
+    );
 }
