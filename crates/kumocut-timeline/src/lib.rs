@@ -9,17 +9,17 @@ pub mod validate;
 pub use history::{HistoryStore, history_path, push_undo_snapshot, redo, undo};
 pub use macros::{MacroParams, MacroResult, apply_macro};
 pub use model::{
-    BgmClip, BlendMode, CanvasConfig, ChromaKeyConfig, CinemaLook, CinemaStyleConfig, ClipMotion,
-    DuckingRule, EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty,
-    LutConfig, NameplateAlign, OverlayClip, OverlayKind, OverlayLayer, ProjectPreset, SfxClip,
-    SidechainSource, SubtitleAnimation, SubtitleItem, SubtitlePosition, SubtitleStyle,
-    TIMELINE_SCHEMA_VERSION, TimelineMarker, TimelineProject, TimelineTransition, TransitionKind,
-    VectorOverlayItem, VectorOverlayKind, VideoClip, VideoEffect, WeChatTheme,
-    effective_transition_overlap_sec, evaluate_keyframes,
+    AudioBedClip, AudioBedKind, BgmClip, BlendMode, CanvasConfig, ChromaKeyConfig, CinemaLook,
+    CinemaStyleConfig, ClipMotion, DuckingRule, EasingKind, EffectKind, FancyCaptionPreset,
+    FitMode, Keyframe, KeyframeProperty, LutConfig, NameplateAlign, OverlayClip, OverlayKind,
+    OverlayLayer, ProjectPreset, SfxClip, SidechainSource, SubtitleAnimation, SubtitleItem,
+    SubtitlePosition, SubtitleStyle, TIMELINE_SCHEMA_VERSION, TimelineMarker, TimelineProject,
+    TimelineTransition, TransitionKind, VectorOverlayItem, VectorOverlayKind, VideoClip,
+    VideoEffect, WeChatTheme, effective_transition_overlap_sec, evaluate_keyframes,
 };
 pub use ops::{
-    ClipSpan, DuckingParams, OverlayParams, SfxPlacement, TimelineBatchOp, TimelineError,
-    TimelineInspection, load_project, save_project,
+    AudioBedParams, ClipSpan, DuckingParams, OverlayParams, SfxPlacement, TimelineBatchOp,
+    TimelineError, TimelineInspection, load_project, save_project,
 };
 pub use preview_state::{
     PreviewState, load_or_init_preview_state, load_preview_state, mutate_preview_state_locked,

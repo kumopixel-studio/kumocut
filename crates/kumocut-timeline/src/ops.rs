@@ -6,12 +6,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::model::{
-    BgmClip, BlendMode, ChromaKeyConfig, CinemaStyleConfig, ClipMotion, DuckingRule, EffectKind,
-    FitMode, Keyframe, KeyframeProperty, LutConfig, OverlayClip, OverlayKind, OverlayLayer,
-    ProjectPreset, SfxClip, SidechainSource, SubtitleAnimation, SubtitleItem, SubtitlePosition,
-    SubtitleStyle, TIMELINE_SCHEMA_VERSION, TimelineMarker, TimelineProject, TimelineTransition,
-    TransitionKind, VectorOverlayItem, VectorOverlayKind, VideoClip, VideoEffect,
-    effective_transition_overlap_sec,
+    AudioBedClip, AudioBedKind, BgmClip, BlendMode, ChromaKeyConfig, CinemaStyleConfig, ClipMotion,
+    DuckingRule, EffectKind, FitMode, Keyframe, KeyframeProperty, LutConfig, OverlayClip,
+    OverlayKind, OverlayLayer, ProjectPreset, SfxClip, SidechainSource, SubtitleAnimation,
+    SubtitleItem, SubtitlePosition, SubtitleStyle, TIMELINE_SCHEMA_VERSION, TimelineMarker,
+    TimelineProject, TimelineTransition, TransitionKind, VectorOverlayItem, VectorOverlayKind,
+    VideoClip, VideoEffect, effective_transition_overlap_sec,
 };
 use crate::preview_state::{acquire_project_lock, atomic_write_file};
 use crate::validate::{ValidationIssue, validate_project};
@@ -56,6 +56,10 @@ fn default_batch_one_f32() -> f32 {
 
 fn default_batch_one_f64() -> f64 {
     1.0
+}
+
+fn default_batch_half() -> f64 {
+    0.5
 }
 
 fn default_batch_sfx_db() -> f32 {
@@ -309,6 +313,44 @@ pub enum TimelineBatchOp {
         #[serde(default)]
         keyframes: Vec<Keyframe>,
     },
+    AddAudioBed {
+        source: String,
+        #[serde(default)]
+        kind: AudioBedKind,
+        #[serde(default)]
+        source_in_sec: f64,
+        #[serde(default)]
+        start_sec: f64,
+        #[serde(default)]
+        end_sec: Option<f64>,
+        #[serde(default)]
+        volume_db: f32,
+        #[serde(default)]
+        loop_audio: bool,
+        #[serde(default = "default_batch_fade_in")]
+        fade_in_sec: f64,
+        #[serde(default = "default_batch_fade_out")]
+        fade_out_sec: f64,
+        #[serde(default)]
+        voice_polish: bool,
+        #[serde(default)]
+        keyframes: Vec<Keyframe>,
+    },
+    AddVectorOverlay {
+        start_sec: f64,
+        end_sec: f64,
+        #[serde(default = "default_batch_half")]
+        x: f64,
+        #[serde(default = "default_batch_half")]
+        y: f64,
+        kind: VectorOverlayKind,
+        #[serde(default)]
+        keyframes: Vec<Keyframe>,
+    },
+    AddKeyframe {
+        id: String,
+        keyframe: Keyframe,
+    },
     SetCinema {
         #[serde(default)]
         cinema: Option<CinemaStyleConfig>,
@@ -385,6 +427,8 @@ pub struct TimelineInspection {
     pub video_clip_count: usize,
     pub sfx_count: usize,
     pub bgm_count: usize,
+    #[serde(default)]
+    pub audio_bed_count: usize,
     pub subtitle_count: usize,
     pub effect_count: usize,
     #[serde(default)]
@@ -400,6 +444,8 @@ pub struct TimelineInspection {
     pub video_clips: Vec<ClipSpan>,
     pub sfx_placements: Vec<SfxPlacement>,
     pub bgm_track: Vec<BgmClip>,
+    #[serde(default)]
+    pub audio_beds: Vec<AudioBedClip>,
     pub subtitle_track: Vec<SubtitleItem>,
     pub effects: Vec<VideoEffect>,
     pub lut: Option<LutConfig>,
@@ -464,6 +510,37 @@ impl Default for OverlayParams {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct AudioBedParams {
+    pub source: String,
+    pub kind: AudioBedKind,
+    pub source_in_sec: f64,
+    pub start_sec: f64,
+    pub end_sec: Option<f64>,
+    pub volume_db: f32,
+    pub loop_audio: bool,
+    pub fade_in_sec: f64,
+    pub fade_out_sec: f64,
+    pub voice_polish: bool,
+}
+
+impl Default for AudioBedParams {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            kind: AudioBedKind::Voiceover,
+            source_in_sec: 0.0,
+            start_sec: 0.0,
+            end_sec: None,
+            volume_db: 0.0,
+            loop_audio: false,
+            fade_in_sec: 0.05,
+            fade_out_sec: 0.12,
+            voice_polish: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct DuckingParams {
     pub target_bgm_id: Option<String>,
     pub sidechain_source: SidechainSource,
@@ -498,6 +575,7 @@ impl TimelineProject {
             video_track: Vec::new(),
             sfx_track: Vec::new(),
             bgm_track: Vec::new(),
+            audio_beds: Vec::new(),
             subtitle_track: Vec::new(),
             effects: Vec::new(),
             lut: None,
@@ -778,6 +856,18 @@ impl TimelineProject {
                 .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
             return Ok(());
         }
+        if let Some(bgm) = self.bgm_track.iter_mut().find(|c| c.id == target_id) {
+            bgm.keyframes.push(keyframe);
+            bgm.keyframes
+                .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+            return Ok(());
+        }
+        if let Some(bed) = self.audio_beds.iter_mut().find(|c| c.id == target_id) {
+            bed.keyframes.push(keyframe);
+            bed.keyframes
+                .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+            return Ok(());
+        }
 
         Err(TimelineError::ItemNotFound(target_id.to_string()))
     }
@@ -887,6 +977,27 @@ impl TimelineProject {
                 if *font_size <= 0.0 {
                     return Err(TimelineError::InvalidParam(
                         "fancy caption font_size must be positive".to_string(),
+                    ));
+                }
+            }
+            VectorOverlayKind::LowerThird { title, .. } => {
+                if title.trim().is_empty() {
+                    return Err(TimelineError::InvalidParam(
+                        "lower_third title cannot be empty".to_string(),
+                    ));
+                }
+            }
+            VectorOverlayKind::InfoCard { heading, .. } => {
+                if heading.trim().is_empty() {
+                    return Err(TimelineError::InvalidParam(
+                        "info_card heading cannot be empty".to_string(),
+                    ));
+                }
+            }
+            VectorOverlayKind::StatCallout { value, .. } => {
+                if value.trim().is_empty() {
+                    return Err(TimelineError::InvalidParam(
+                        "stat_callout value cannot be empty".to_string(),
                     ));
                 }
             }
@@ -1031,6 +1142,58 @@ impl TimelineProject {
             fade_in_sec,
             fade_out_sec,
             asset_id,
+            keyframes: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    pub fn add_audio_bed(&mut self, params: AudioBedParams) -> Result<String, TimelineError> {
+        if params.source.trim().is_empty() {
+            return Err(TimelineError::InvalidParam(
+                "audio bed source cannot be empty".to_string(),
+            ));
+        }
+        if !params.source_in_sec.is_finite() || params.source_in_sec < 0.0 {
+            return Err(TimelineError::InvalidParam(
+                "audio bed source_in_sec must be finite and non-negative".to_string(),
+            ));
+        }
+        if !params.start_sec.is_finite() || params.start_sec < 0.0 {
+            return Err(TimelineError::InvalidParam(
+                "audio bed start_sec must be finite and non-negative".to_string(),
+            ));
+        }
+        if let Some(end) = params.end_sec
+            && (!end.is_finite() || end <= params.start_sec)
+        {
+            return Err(TimelineError::InvalidTimeRange {
+                start_sec: params.start_sec,
+                end_sec: end,
+            });
+        }
+        if !params.fade_in_sec.is_finite()
+            || params.fade_in_sec < 0.0
+            || !params.fade_out_sec.is_finite()
+            || params.fade_out_sec < 0.0
+        {
+            return Err(TimelineError::InvalidParam(
+                "audio bed fade durations must be finite and non-negative".to_string(),
+            ));
+        }
+        let id = self.alloc_id("bed");
+        self.audio_beds.push(AudioBedClip {
+            id: id.clone(),
+            source: params.source,
+            kind: params.kind,
+            source_in_sec: params.source_in_sec,
+            start_sec: params.start_sec,
+            end_sec: params.end_sec,
+            volume_db: params.volume_db,
+            loop_audio: params.loop_audio,
+            fade_in_sec: params.fade_in_sec,
+            fade_out_sec: params.fade_out_sec,
+            voice_polish: params.voice_polish,
+            keyframes: Vec::new(),
         });
         Ok(id)
     }
@@ -1764,6 +1927,54 @@ impl TimelineProject {
                     }
                     ids.push(id);
                 }
+                TimelineBatchOp::AddAudioBed {
+                    source,
+                    kind,
+                    source_in_sec,
+                    start_sec,
+                    end_sec,
+                    volume_db,
+                    loop_audio,
+                    fade_in_sec,
+                    fade_out_sec,
+                    voice_polish,
+                    keyframes,
+                } => {
+                    let id = self.add_audio_bed(AudioBedParams {
+                        source: source.clone(),
+                        kind: *kind,
+                        source_in_sec: *source_in_sec,
+                        start_sec: *start_sec,
+                        end_sec: *end_sec,
+                        volume_db: *volume_db,
+                        loop_audio: *loop_audio,
+                        fade_in_sec: *fade_in_sec,
+                        fade_out_sec: *fade_out_sec,
+                        voice_polish: *voice_polish,
+                    })?;
+                    for kf in keyframes {
+                        self.add_keyframe(&id, kf.clone())?;
+                    }
+                    ids.push(id);
+                }
+                TimelineBatchOp::AddVectorOverlay {
+                    start_sec,
+                    end_sec,
+                    x,
+                    y,
+                    kind,
+                    keyframes,
+                } => {
+                    let id = self.add_vector_overlay(*start_sec, *end_sec, *x, *y, kind.clone())?;
+                    for kf in keyframes {
+                        self.add_keyframe(&id, kf.clone())?;
+                    }
+                    ids.push(id);
+                }
+                TimelineBatchOp::AddKeyframe { id, keyframe } => {
+                    self.add_keyframe(id, keyframe.clone())?;
+                    ids.push(id.clone());
+                }
                 TimelineBatchOp::SetCinema { cinema } => {
                     self.set_cinema(cinema.clone())?;
                     ids.push("cinema".to_string());
@@ -1810,6 +2021,16 @@ impl TimelineProject {
             return Ok(true);
         }
         if let Some(b) = self.bgm_track.iter_mut().find(|x| x.id == id) {
+            if let Some(end) = b.end_sec {
+                let dur = (end - b.start_sec).max(0.05);
+                b.start_sec = t;
+                b.end_sec = Some(t + dur);
+            } else {
+                b.start_sec = t;
+            }
+            return Ok(true);
+        }
+        if let Some(b) = self.audio_beds.iter_mut().find(|x| x.id == id) {
             if let Some(end) = b.end_sec {
                 let dur = (end - b.start_sec).max(0.05);
                 b.start_sec = t;
@@ -1923,6 +2144,10 @@ impl TimelineProject {
         self.bgm_track.retain(|c| c.id != id);
         removed |= self.bgm_track.len() != before;
 
+        let before = self.audio_beds.len();
+        self.audio_beds.retain(|c| c.id != id);
+        removed |= self.audio_beds.len() != before;
+
         let before = self.subtitle_track.len();
         self.subtitle_track.retain(|c| c.id != id);
         removed |= self.subtitle_track.len() != before;
@@ -1987,6 +2212,7 @@ impl TimelineProject {
             video_clip_count: self.video_track.len(),
             sfx_count: self.sfx_track.len(),
             bgm_count: self.bgm_track.len(),
+            audio_bed_count: self.audio_beds.len(),
             subtitle_count: self.subtitle_track.len(),
             effect_count: self.effects.len(),
             overlay_count: self.overlay_track.len(),
@@ -1997,6 +2223,7 @@ impl TimelineProject {
             video_clips,
             sfx_placements,
             bgm_track: self.bgm_track.clone(),
+            audio_beds: self.audio_beds.clone(),
             subtitle_track: self.subtitle_track.clone(),
             effects: self.effects.clone(),
             lut: self.lut.clone(),

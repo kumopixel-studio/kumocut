@@ -7,6 +7,7 @@ pub mod preview;
 pub mod probe;
 pub mod render;
 pub mod storyboard;
+pub mod voice;
 
 pub use asr::{
     AsrBackend, AsrOptions, AsrSegment, AsrTranscript, AsrWord, FfmpegWhisperBackend,
@@ -30,3 +31,6 @@ pub use preview::{ContactSheetOptions, ContactSheetResult, generate_contact_shee
 pub use probe::{MediaProbeInfo, probe_media};
 pub use render::{RenderBackend, RenderOptions, RenderResult, render_frame_rgba, render_project};
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};
+pub use voice::{
+    VoiceSegment, VoiceSynthOptions, VoiceSynthResult, parse_vtt_segments, synthesize_voiceover,
+};

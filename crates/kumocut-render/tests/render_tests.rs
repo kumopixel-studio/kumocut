@@ -2799,3 +2799,160 @@ fn screen_blend_and_glow_bloom_use_gbrp_without_magenta_cast() {
         "unexpected color cast after Screen+GlowBloom: R={r} G={g} B={b}"
     );
 }
+
+#[test]
+fn v07_render_blur_fill_voiceover_polish_sidechain_bgm_kf_and_broadcast_cards() {
+    use kumocut_timeline::{
+        AudioBedKind, AudioBedParams, DuckingParams, NameplateAlign, SidechainSource,
+        VectorOverlayKind,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let vert_mp4 = dir.path().join("vert.mp4");
+    let vo_wav = dir.path().join("vo.wav");
+    let bgm_wav = dir.path().join("bgm.wav");
+
+    // Vertical 9:16 source inside 16:9 canvas exercises FitMode::BlurFill
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=3.0:size=180x320:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=48000:cl=stereo:d=3.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        vert_mp4.to_str().unwrap(),
+    ]);
+    write_sine_wav(&vo_wav, 48000, 2.0, &[(0.0, 2.0, 320.0, 0.45)]);
+    write_sine_wav(&bgm_wav, 48000, 3.0, &[(0.0, 3.0, 180.0, 0.30)]);
+
+    let mut proj = TimelineProject::new_with_preset("v07_e2e", ProjectPreset::Landscape16x9);
+    proj.canvas.width = 480;
+    proj.canvas.height = 270;
+    proj.canvas.fps = 24.0;
+    proj.add_video_clip(
+        vert_mp4.to_string_lossy().to_string(),
+        0.0,
+        3.0,
+        1.0,
+        true,
+        FitMode::BlurFill,
+    )
+    .unwrap();
+    let bgm_id = proj
+        .add_bgm(
+            bgm_wav.to_string_lossy().to_string(),
+            0.0,
+            Some(3.0),
+            -6.0,
+            false,
+            0.1,
+            0.2,
+            None,
+        )
+        .unwrap();
+    proj.add_keyframe(
+        &bgm_id,
+        Keyframe {
+            time_sec: 0.0,
+            property: KeyframeProperty::VolumeDb,
+            value: 0.0,
+            easing: EasingKind::Linear,
+        },
+    )
+    .unwrap();
+    proj.add_keyframe(
+        &bgm_id,
+        Keyframe {
+            time_sec: 2.5,
+            property: KeyframeProperty::VolumeDb,
+            value: -6.0,
+            easing: EasingKind::EaseInOut,
+        },
+    )
+    .unwrap();
+    proj.add_audio_bed(AudioBedParams {
+        source: vo_wav.to_string_lossy().to_string(),
+        kind: AudioBedKind::Voiceover,
+        start_sec: 0.4,
+        end_sec: Some(2.4),
+        volume_db: 0.0,
+        voice_polish: true,
+        ..AudioBedParams::default()
+    })
+    .unwrap();
+    proj.add_ducking(DuckingParams {
+        target_bgm_id: Some(bgm_id),
+        sidechain_source: SidechainSource::MainDialogue,
+        threshold_db: -24.0,
+        ratio: 4.0,
+        attack_ms: 20.0,
+        release_ms: 180.0,
+        duck_depth_db: -10.0,
+    })
+    .unwrap();
+    proj.add_vector_overlay(
+        0.2,
+        1.8,
+        0.30,
+        0.78,
+        VectorOverlayKind::LowerThird {
+            title: "阿尔忒弥斯 II".into(),
+            subtitle: "绕月飞行任务".into(),
+            accent_color: "#38BDF8".into(),
+            align: NameplateAlign::Left,
+        },
+    )
+    .unwrap();
+    proj.add_vector_overlay(
+        1.0,
+        2.6,
+        0.72,
+        0.32,
+        VectorOverlayKind::InfoCard {
+            heading: "关键数据".into(),
+            body: "距离地球 40 万公里".into(),
+            badge: Some("航天科普".into()),
+            accent_color: "#38BDF8".into(),
+        },
+    )
+    .unwrap();
+    proj.add_vector_overlay(
+        1.8,
+        2.9,
+        0.5,
+        0.5,
+        VectorOverlayKind::StatCallout {
+            value: "54 年".into(),
+            label: "重返深空".into(),
+            accent_color: "#FFD468".into(),
+        },
+    )
+    .unwrap();
+
+    let out_mp4 = dir.path().join("v07_out.mp4");
+    let res = render_project(
+        &proj,
+        &RenderOptions {
+            output_path: out_mp4.clone(),
+            backend: RenderBackend::Ffmpeg,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((res.duration_sec - 3.0).abs() < 0.05);
+    assert_eq!(res.vector_overlays_rendered, 3);
+    let audit = audit_audio(&out_mp4, -45.0, 0.5).unwrap();
+    assert!(audit.mean_volume_db.unwrap() > -25.0);
+}

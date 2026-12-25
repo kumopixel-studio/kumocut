@@ -143,6 +143,65 @@ pub(crate) fn rasterize_item(
                 total_dur,
             },
         ),
+        VectorOverlayKind::LowerThird {
+            title,
+            subtitle,
+            accent_color,
+            align,
+        } => render_lower_third(
+            font_system,
+            swash_cache,
+            NameplateParams {
+                character_name: title,
+                role_title: subtitle,
+                accent_color,
+                align: *align,
+                canvas_w,
+                canvas_h,
+                norm_x,
+                norm_y,
+                kf_scale: kf_scale as f32,
+                kf_opacity: kf_opacity as f32,
+                local_t,
+                total_dur,
+            },
+        ),
+        VectorOverlayKind::InfoCard {
+            heading,
+            body,
+            badge,
+            accent_color,
+        } => render_info_card(
+            font_system,
+            swash_cache,
+            heading,
+            body,
+            badge.as_deref(),
+            accent_color,
+            canvas_w,
+            canvas_h,
+            norm_x,
+            norm_y,
+            kf_scale as f32,
+            kf_opacity as f32,
+        ),
+        VectorOverlayKind::StatCallout {
+            value,
+            label,
+            accent_color,
+        } => render_stat_callout(
+            font_system,
+            swash_cache,
+            value,
+            label,
+            accent_color,
+            canvas_w,
+            canvas_h,
+            norm_x,
+            norm_y,
+            kf_scale as f32,
+            kf_opacity as f32,
+        ),
     }
 }
 
@@ -1263,6 +1322,468 @@ fn blend_pixel_premul(dst: &mut [u8], offset: usize, r: u8, g: u8, b: u8, a: u8)
     dst[offset + 1] = (sg + (dst[offset + 1] as u16 * inv_sa + 127) / 255).min(255) as u8;
     dst[offset + 2] = (sb + (dst[offset + 2] as u16 * inv_sa + 127) / 255).min(255) as u8;
     dst[offset + 3] = (sa + (dst[offset + 3] as u16 * inv_sa + 127) / 255).min(255) as u8;
+}
+
+/// Modern translucent obsidian-glass Lower Third for explainer/documentary titles.
+fn render_lower_third(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    p: NameplateParams<'_>,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    let base_scale = (p.canvas_w.min(p.canvas_h) as f32 / 1080.0).clamp(0.45, 2.0);
+    let s = (base_scale * p.kf_scale).clamp(0.25, 4.0);
+    let accent = parse_hex_color(p.accent_color, [56, 189, 248, 255]);
+    let card_bg = [10, 15, 28, 218];
+    let border_col = [255, 255, 255, 40];
+    let title_col = [248, 250, 252, 255];
+    let sub_col = [186, 200, 220, 255];
+
+    let max_text_w = (p.canvas_w as f32 * 0.62).max(160.0);
+    let t_font = (38.0 * s).max(13.0);
+    let t_lh = (48.0 * s).max(17.0);
+    let mut t_buf = Buffer::new(font_system, Metrics::new(t_font, t_lh));
+    let t_attrs = Attrs::new()
+        .family(Family::SansSerif)
+        .weight(Weight::BOLD)
+        .color(to_cosmic_color(title_col));
+    let align_opt = match p.align {
+        NameplateAlign::Left => Some(Align::Left),
+        NameplateAlign::Right => Some(Align::Right),
+    };
+    {
+        let mut b = t_buf.borrow_with(font_system);
+        b.set_wrap(Wrap::WordOrGlyph);
+        b.set_size(Some(max_text_w), None);
+        b.set_text(p.character_name, &t_attrs, Shaping::Advanced, align_opt);
+    }
+    let (t_w, t_h) = measure_buffer(font_system, &mut t_buf, t_lh);
+
+    let has_sub = !p.role_title.trim().is_empty();
+    let s_font = (24.0 * s).max(10.0);
+    let s_lh = (32.0 * s).max(13.0);
+    let mut s_buf = if has_sub {
+        let mut buf = Buffer::new(font_system, Metrics::new(s_font, s_lh));
+        let attrs = Attrs::new()
+            .family(Family::SansSerif)
+            .color(to_cosmic_color(sub_col));
+        let mut b = buf.borrow_with(font_system);
+        b.set_wrap(Wrap::WordOrGlyph);
+        b.set_size(Some(max_text_w), None);
+        b.set_text(p.role_title, &attrs, Shaping::Advanced, align_opt);
+        Some(buf)
+    } else {
+        None
+    };
+    let (s_w, s_h) = s_buf
+        .as_mut()
+        .map(|b| measure_buffer(font_system, b, s_lh))
+        .unwrap_or((0.0, 0.0));
+
+    let pad_x = 24.0 * s;
+    let pad_y = 16.0 * s;
+    let bar_w = 6.0 * s;
+    let bar_gap = 18.0 * s;
+    let content_w = t_w.max(s_w).max(160.0 * s);
+    let card_w = (pad_x * 2.0 + bar_w + bar_gap + content_w).min(p.canvas_w as f32 * 0.88);
+    let eff_w = (card_w - pad_x * 2.0 - bar_w - bar_gap).max(80.0);
+    t_buf.set_size(Some(eff_w), None);
+    if let Some(sb) = s_buf.as_mut() {
+        sb.set_size(Some(eff_w), None);
+    }
+    let card_h = pad_y * 2.0 + t_h + if has_sub { 4.0 * s + s_h } else { 0.0 };
+    let margin = (12.0 * s).ceil().max(4.0);
+    let pix_w = (card_w + margin * 2.0).ceil().max(1.0) as u32;
+    let pix_h = (card_h + margin * 2.0 + 4.0 * s).ceil().max(1.0) as u32;
+
+    let mut pixmap = new_pixmap(pix_w, pix_h)?;
+    let r = 10.0 * s;
+    draw_soft_shadow(
+        &mut pixmap,
+        margin,
+        margin,
+        card_w,
+        card_h,
+        r,
+        10.0 * s,
+        4.0 * s,
+        90,
+    );
+    fill_rounded_rect(&mut pixmap, margin, margin, card_w, card_h, r, card_bg);
+    stroke_rounded_rect(
+        &mut pixmap,
+        margin,
+        margin,
+        card_w,
+        card_h,
+        r,
+        (1.0 * s).max(1.0),
+        border_col,
+    );
+
+    let bar_h = card_h - pad_y * 1.4;
+    let bar_y = margin + (card_h - bar_h) * 0.5;
+    let (bar_x, text_x) = match p.align {
+        NameplateAlign::Left => (margin + pad_x * 0.7, margin + pad_x * 0.7 + bar_w + bar_gap),
+        NameplateAlign::Right => (margin + card_w - pad_x * 0.7 - bar_w, margin + pad_x * 0.9),
+    };
+    fill_rounded_rect(&mut pixmap, bar_x, bar_y, bar_w, bar_h, 3.0 * s, accent);
+    draw_buffer(
+        font_system,
+        swash_cache,
+        &mut t_buf,
+        &mut pixmap,
+        text_x,
+        margin + pad_y,
+        title_col,
+    );
+    if let Some(sb) = s_buf.as_mut() {
+        draw_buffer(
+            font_system,
+            swash_cache,
+            sb,
+            &mut pixmap,
+            text_x,
+            margin + pad_y + t_h + 4.0 * s,
+            sub_col,
+        );
+    }
+
+    let x_px = (p.norm_x * p.canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;
+    let y_px = (p.norm_y * p.canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+    Ok(RasterizedOverlay {
+        width: pix_w,
+        height: pix_h,
+        x_px,
+        y_px,
+        rgba: pixmap_to_straight_rgba(&pixmap, p.kf_opacity),
+    })
+}
+
+/// Frosted dark-slate broadcast Info Card with optional pill badge, heading, and wrapped body.
+#[allow(clippy::too_many_arguments)]
+fn render_info_card(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    heading: &str,
+    body: &str,
+    badge: Option<&str>,
+    accent_color: &str,
+    canvas_w: u32,
+    canvas_h: u32,
+    norm_x: f64,
+    norm_y: f64,
+    kf_scale: f32,
+    kf_opacity: f32,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    let base_scale = (canvas_w.min(canvas_h) as f32 / 1080.0).clamp(0.45, 2.0);
+    let s = (base_scale * kf_scale).clamp(0.25, 4.0);
+    let accent = parse_hex_color(accent_color, [56, 189, 248, 255]);
+    let card_bg = [12, 18, 34, 224];
+    let border_col = [accent[0], accent[1], accent[2], 110];
+    let head_col = [248, 250, 252, 255];
+    let body_col = [203, 213, 225, 255];
+
+    let max_w = (canvas_w as f32 * 0.44).clamp(200.0, 560.0 * s);
+    let pad_x = 26.0 * s;
+    let pad_y = 22.0 * s;
+    let inner_w = (max_w - pad_x * 2.0).max(120.0);
+
+    let mut badge_buf = badge.filter(|b| !b.trim().is_empty()).map(|txt| {
+        let mut buf = Buffer::new(
+            font_system,
+            Metrics::new((20.0 * s).max(10.0), (26.0 * s).max(12.0)),
+        );
+        let attrs = Attrs::new()
+            .family(Family::SansSerif)
+            .weight(Weight::BOLD)
+            .color(to_cosmic_color([10, 15, 28, 255]));
+        {
+            let mut b = buf.borrow_with(font_system);
+            b.set_wrap(Wrap::None);
+            b.set_size(Some(inner_w), None);
+            b.set_text(txt.trim(), &attrs, Shaping::Advanced, None);
+        }
+        buf
+    });
+    let (badge_w, badge_h) = badge_buf
+        .as_mut()
+        .map(|b| measure_buffer(font_system, b, (26.0 * s).max(12.0)))
+        .unwrap_or((0.0, 0.0));
+
+    let h_font = (32.0 * s).max(12.0);
+    let h_lh = (42.0 * s).max(16.0);
+    let mut h_buf = Buffer::new(font_system, Metrics::new(h_font, h_lh));
+    {
+        let attrs = Attrs::new()
+            .family(Family::SansSerif)
+            .weight(Weight::BOLD)
+            .color(to_cosmic_color(head_col));
+        let mut b = h_buf.borrow_with(font_system);
+        b.set_wrap(Wrap::WordOrGlyph);
+        b.set_size(Some(inner_w), None);
+        b.set_text(heading, &attrs, Shaping::Advanced, None);
+    }
+    let (h_w, h_h) = measure_buffer(font_system, &mut h_buf, h_lh);
+
+    let b_font = (24.0 * s).max(10.0);
+    let b_lh = (34.0 * s).max(14.0);
+    let has_body = !body.trim().is_empty();
+    let mut b_buf = if has_body {
+        let mut buf = Buffer::new(font_system, Metrics::new(b_font, b_lh));
+        let attrs = Attrs::new()
+            .family(Family::SansSerif)
+            .color(to_cosmic_color(body_col));
+        let mut b = buf.borrow_with(font_system);
+        b.set_wrap(Wrap::WordOrGlyph);
+        b.set_size(Some(inner_w), None);
+        b.set_text(body, &attrs, Shaping::Advanced, None);
+        Some(buf)
+    } else {
+        None
+    };
+    let (b_w, b_h) = b_buf
+        .as_mut()
+        .map(|b| measure_buffer(font_system, b, b_lh))
+        .unwrap_or((0.0, 0.0));
+
+    let content_w = h_w.max(b_w).max(badge_w + 20.0 * s).max(160.0 * s);
+    let card_w = (content_w + pad_x * 2.0).min(canvas_w as f32 * 0.88);
+    let eff_badge_block = if badge_buf.is_some() {
+        badge_h + 18.0 * s
+    } else {
+        0.0
+    };
+    let card_h = pad_y * 2.0 + eff_badge_block + h_h + if has_body { 10.0 * s + b_h } else { 0.0 };
+
+    let margin = (14.0 * s).ceil().max(5.0);
+    let pix_w = (card_w + margin * 2.0).ceil().max(1.0) as u32;
+    let pix_h = (card_h + margin * 2.0 + 5.0 * s).ceil().max(1.0) as u32;
+    let mut pixmap = new_pixmap(pix_w, pix_h)?;
+
+    let r = 14.0 * s;
+    draw_soft_shadow(
+        &mut pixmap,
+        margin,
+        margin,
+        card_w,
+        card_h,
+        r,
+        12.0 * s,
+        5.0 * s,
+        100,
+    );
+    fill_rounded_rect(&mut pixmap, margin, margin, card_w, card_h, r, card_bg);
+    stroke_rounded_rect(
+        &mut pixmap,
+        margin,
+        margin,
+        card_w,
+        card_h,
+        r,
+        (1.5 * s).max(1.0),
+        border_col,
+    );
+
+    // Top accent strip
+    fill_rounded_rect(
+        &mut pixmap,
+        margin + pad_x,
+        margin,
+        (card_w - pad_x * 2.0).max(20.0),
+        4.0 * s,
+        2.0 * s,
+        accent,
+    );
+
+    let mut cy = margin + pad_y;
+    if let Some(bb) = badge_buf.as_mut() {
+        let pw = badge_w + 20.0 * s;
+        let ph = badge_h + 6.0 * s;
+        fill_rounded_rect(&mut pixmap, margin + pad_x, cy, pw, ph, ph * 0.5, accent);
+        draw_buffer(
+            font_system,
+            swash_cache,
+            bb,
+            &mut pixmap,
+            margin + pad_x + 10.0 * s,
+            cy + 3.0 * s,
+            [10, 15, 28, 255],
+        );
+        cy += ph + 12.0 * s;
+    }
+    draw_buffer(
+        font_system,
+        swash_cache,
+        &mut h_buf,
+        &mut pixmap,
+        margin + pad_x,
+        cy,
+        head_col,
+    );
+    cy += h_h + 10.0 * s;
+    if let Some(bb) = b_buf.as_mut() {
+        draw_buffer(
+            font_system,
+            swash_cache,
+            bb,
+            &mut pixmap,
+            margin + pad_x,
+            cy,
+            body_col,
+        );
+    }
+
+    let x_px = (norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;
+    let y_px = (norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+    Ok(RasterizedOverlay {
+        width: pix_w,
+        height: pix_h,
+        x_px,
+        y_px,
+        rgba: pixmap_to_straight_rgba(&pixmap, kf_opacity),
+    })
+}
+
+/// High-impact hero metric callout (`40 万 km`, `54 年`, `99.4%`) for explainer & TVC visuals.
+#[allow(clippy::too_many_arguments)]
+fn render_stat_callout(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    value: &str,
+    label: &str,
+    accent_color: &str,
+    canvas_w: u32,
+    canvas_h: u32,
+    norm_x: f64,
+    norm_y: f64,
+    kf_scale: f32,
+    kf_opacity: f32,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    let base_scale = (canvas_w.min(canvas_h) as f32 / 1080.0).clamp(0.45, 2.0);
+    let s = (base_scale * kf_scale).clamp(0.25, 4.0);
+    let accent = parse_hex_color(accent_color, [255, 212, 104, 255]);
+    let card_bg = [8, 12, 22, 198];
+    let border_col = [accent[0], accent[1], accent[2], 125];
+    let label_col = [226, 232, 240, 255];
+
+    let max_w = (canvas_w as f32 * 0.65).max(180.0);
+    let v_font = (76.0 * s).max(20.0);
+    let v_lh = (86.0 * s).max(24.0);
+    let mut v_buf = Buffer::new(font_system, Metrics::new(v_font, v_lh));
+    {
+        let attrs = Attrs::new()
+            .family(Family::SansSerif)
+            .weight(Weight::BOLD)
+            .color(to_cosmic_color(accent));
+        let mut b = v_buf.borrow_with(font_system);
+        b.set_wrap(Wrap::None);
+        b.set_size(Some(max_w), None);
+        b.set_text(value, &attrs, Shaping::Advanced, Some(Align::Center));
+    }
+    let (v_w, v_h) = measure_buffer(font_system, &mut v_buf, v_lh);
+
+    let has_lbl = !label.trim().is_empty();
+    let l_font = (26.0 * s).max(10.0);
+    let l_lh = (34.0 * s).max(14.0);
+    let mut l_buf = if has_lbl {
+        let mut buf = Buffer::new(font_system, Metrics::new(l_font, l_lh));
+        let attrs = Attrs::new()
+            .family(Family::SansSerif)
+            .color(to_cosmic_color(label_col));
+        let mut b = buf.borrow_with(font_system);
+        b.set_wrap(Wrap::WordOrGlyph);
+        b.set_size(Some(max_w), None);
+        b.set_text(label, &attrs, Shaping::Advanced, Some(Align::Center));
+        Some(buf)
+    } else {
+        None
+    };
+    let (l_w, l_h) = l_buf
+        .as_mut()
+        .map(|b| measure_buffer(font_system, b, l_lh))
+        .unwrap_or((0.0, 0.0));
+
+    let pad_x = 34.0 * s;
+    let pad_y = 22.0 * s;
+    let content_w = v_w.max(l_w).max(140.0 * s);
+    let card_w = (content_w + pad_x * 2.0).min(canvas_w as f32 * 0.88);
+    let eff_w = (card_w - pad_x * 2.0).max(80.0);
+    v_buf.set_size(Some(eff_w), None);
+    if let Some(lb) = l_buf.as_mut() {
+        lb.set_size(Some(eff_w), None);
+    }
+    let bar_h = 4.0 * s;
+    let card_h = pad_y * 2.0 + v_h + bar_h + 10.0 * s + if has_lbl { 10.0 * s + l_h } else { 0.0 };
+    let margin = (14.0 * s).ceil().max(5.0);
+    let pix_w = (card_w + margin * 2.0).ceil().max(1.0) as u32;
+    let pix_h = (card_h + margin * 2.0 + 4.0 * s).ceil().max(1.0) as u32;
+    let mut pixmap = new_pixmap(pix_w, pix_h)?;
+
+    let r = 14.0 * s;
+    draw_soft_shadow(
+        &mut pixmap,
+        margin,
+        margin,
+        card_w,
+        card_h,
+        r,
+        12.0 * s,
+        4.0 * s,
+        100,
+    );
+    fill_rounded_rect(&mut pixmap, margin, margin, card_w, card_h, r, card_bg);
+    stroke_rounded_rect(
+        &mut pixmap,
+        margin,
+        margin,
+        card_w,
+        card_h,
+        r,
+        (1.5 * s).max(1.0),
+        border_col,
+    );
+
+    draw_buffer(
+        font_system,
+        swash_cache,
+        &mut v_buf,
+        &mut pixmap,
+        margin + pad_x,
+        margin + pad_y,
+        accent,
+    );
+    let rule_w = (card_w * 0.45).max(48.0 * s);
+    let rule_y = margin + pad_y + v_h + 5.0 * s;
+    fill_rounded_rect(
+        &mut pixmap,
+        margin + (card_w - rule_w) * 0.5,
+        rule_y,
+        rule_w,
+        bar_h,
+        2.0 * s,
+        accent,
+    );
+    if let Some(lb) = l_buf.as_mut() {
+        draw_buffer(
+            font_system,
+            swash_cache,
+            lb,
+            &mut pixmap,
+            margin + pad_x,
+            rule_y + bar_h + 10.0 * s,
+            label_col,
+        );
+    }
+
+    let x_px = (norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;
+    let y_px = (norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+    Ok(RasterizedOverlay {
+        width: pix_w,
+        height: pix_h,
+        x_px,
+        y_px,
+        rgba: pixmap_to_straight_rgba(&pixmap, kf_opacity),
+    })
 }
 
 /// Converts a `tiny_skia::Pixmap` (premultiplied RGBA8) into straight RGBA8 with optional opacity modulation.

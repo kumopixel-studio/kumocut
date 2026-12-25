@@ -290,6 +290,40 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
                 ),
             });
         }
+        validate_keyframes(&bgm.id, &bgm.keyframes, &mut issues);
+    }
+
+    for bed in &project.audio_beds {
+        if !bed.source_in_sec.is_finite() || bed.source_in_sec < 0.0 {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(bed.id.clone()),
+                message: format!(
+                    "invalid audio bed source_in_sec ({}); must be finite and >= 0",
+                    bed.source_in_sec
+                ),
+            });
+        }
+        if !Path::new(&bed.source).exists() {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Warning,
+                item_id: Some(bed.id.clone()),
+                message: format!("audio bed source file not found on disk: {}", bed.source),
+            });
+        }
+        if let Some(end) = bed.end_sec
+            && end <= bed.start_sec
+        {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(bed.id.clone()),
+                message: format!(
+                    "audio bed end_sec ({end}) must be greater than start_sec ({})",
+                    bed.start_sec
+                ),
+            });
+        }
+        validate_keyframes(&bed.id, &bed.keyframes, &mut issues);
     }
 
     for rule in &project.ducking {
@@ -322,7 +356,8 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
         if let SidechainSource::TrackId { id } = &rule.sidechain_source {
             let exists = project.video_track.iter().any(|v| &v.id == id)
                 || project.sfx_track.iter().any(|s| &s.id == id)
-                || project.overlay_track.iter().any(|o| &o.id == id);
+                || project.overlay_track.iter().any(|o| &o.id == id)
+                || project.audio_beds.iter().any(|b| &b.id == id);
             if !exists {
                 issues.push(ValidationIssue {
                     severity: IssueSeverity::Warning,

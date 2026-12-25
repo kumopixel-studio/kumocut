@@ -1193,3 +1193,102 @@ fn v06_ae_engine_speed_ramp_layers_and_kinetic_ass() {
     assert!(ass.contains("\\alpha&HFF&\\t(") && ass.contains("}你") && ass.contains("}2"));
     assert!(ass.contains("\\c&H68D4FF&\\fscx108\\fscy108\\alpha&HFF&"));
 }
+
+#[test]
+fn v07_audio_beds_bgm_keyframes_blur_fill_and_broadcast_vectors() {
+    use kumocut_timeline::{AudioBedKind, AudioBedParams, TimelineBatchOp};
+
+    let mut p = TimelineProject::new_with_preset("v07_test", ProjectPreset::Landscape16x9);
+    let v1 = p
+        .add_video_clip("a.mp4", 0.0, 5.0, 1.0, true, FitMode::BlurFill)
+        .unwrap();
+    assert_eq!(p.video_track[0].fit_mode, FitMode::BlurFill);
+
+    let bgm = p
+        .add_bgm("score.wav", 0.0, Some(5.0), -10.0, false, 0.2, 0.5, None)
+        .unwrap();
+    p.add_keyframe(
+        &bgm,
+        Keyframe {
+            time_sec: 0.0,
+            property: KeyframeProperty::VolumeDb,
+            value: 0.0,
+            easing: EasingKind::Linear,
+        },
+    )
+    .unwrap();
+    p.add_keyframe(
+        &bgm,
+        Keyframe {
+            time_sec: 2.0,
+            property: KeyframeProperty::VolumeDb,
+            value: -8.0,
+            easing: EasingKind::EaseInOut,
+        },
+    )
+    .unwrap();
+    assert_eq!(p.bgm_track[0].keyframes.len(), 2);
+
+    let bed_id = p
+        .add_audio_bed(AudioBedParams {
+            source: "vo.wav".into(),
+            kind: AudioBedKind::Voiceover,
+            start_sec: 0.5,
+            end_sec: Some(4.0),
+            volume_db: 0.0,
+            voice_polish: true,
+            ..AudioBedParams::default()
+        })
+        .unwrap();
+    assert_eq!(p.inspect().audio_bed_count, 1);
+
+    let ids = p
+        .apply_batch(&[
+            TimelineBatchOp::AddVectorOverlay {
+                start_sec: 0.5,
+                end_sec: 3.0,
+                x: 0.22,
+                y: 0.80,
+                kind: VectorOverlayKind::LowerThird {
+                    title: "阿尔忒弥斯 II".into(),
+                    subtitle: "时隔 54 年重返月球轨道".into(),
+                    accent_color: "#38BDF8".into(),
+                    align: NameplateAlign::Left,
+                },
+                keyframes: vec![],
+            },
+            TimelineBatchOp::AddVectorOverlay {
+                start_sec: 1.0,
+                end_sec: 3.5,
+                x: 0.78,
+                y: 0.28,
+                kind: VectorOverlayKind::InfoCard {
+                    heading: "地月距离".into(),
+                    body: "远地点突破 40 万公里".into(),
+                    badge: Some("科普".into()),
+                    accent_color: "#38BDF8".into(),
+                },
+                keyframes: vec![],
+            },
+            TimelineBatchOp::AddVectorOverlay {
+                start_sec: 2.0,
+                end_sec: 4.5,
+                x: 0.5,
+                y: 0.5,
+                kind: VectorOverlayKind::StatCallout {
+                    value: "54 年".into(),
+                    label: "人类首次重返深空".into(),
+                    accent_color: "#FFD468".into(),
+                },
+                keyframes: vec![],
+            },
+        ])
+        .unwrap();
+    assert_eq!(ids.len(), 3);
+    assert_eq!(p.vector_overlays.len(), 3);
+    assert!(p.move_item_time(&bed_id, 0.8).unwrap());
+    assert!((p.audio_beds[0].start_sec - 0.8).abs() < 1e-6);
+    assert!(p.remove_by_id(&bed_id).unwrap());
+    assert_eq!(p.audio_beds.len(), 0);
+    assert!(!v1.is_empty());
+}

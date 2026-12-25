@@ -59,6 +59,7 @@ pub enum FitMode {
     #[default]
     Cover,
     Contain,
+    BlurFill,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -467,6 +468,45 @@ impl SfxClip {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioBedKind {
+    #[default]
+    Voiceover,
+    Ambience,
+    MusicStem,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioBedClip {
+    pub id: String,
+    pub source: String,
+    #[serde(default)]
+    pub kind: AudioBedKind,
+    #[serde(default)]
+    pub source_in_sec: f64,
+    #[serde(default)]
+    pub start_sec: f64,
+    #[serde(default)]
+    pub end_sec: Option<f64>,
+    #[serde(default = "default_audio_bed_volume_db")]
+    pub volume_db: f32,
+    #[serde(default)]
+    pub loop_audio: bool,
+    #[serde(default)]
+    pub fade_in_sec: f64,
+    #[serde(default)]
+    pub fade_out_sec: f64,
+    #[serde(default)]
+    pub voice_polish: bool,
+    #[serde(default)]
+    pub keyframes: Vec<Keyframe>,
+}
+
+fn default_audio_bed_volume_db() -> f32 {
+    0.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BgmClip {
     pub id: String,
@@ -488,6 +528,8 @@ pub struct BgmClip {
     pub fade_out_sec: f64,
     #[serde(default)]
     pub asset_id: Option<String>,
+    #[serde(default)]
+    pub keyframes: Vec<Keyframe>,
 }
 
 fn default_bgm_volume_db() -> f32 {
@@ -789,6 +831,28 @@ pub enum VectorOverlayKind {
         #[serde(default)]
         position: SubtitlePosition,
     },
+    LowerThird {
+        title: String,
+        subtitle: String,
+        #[serde(default = "default_accent_color")]
+        accent_color: String,
+        #[serde(default)]
+        align: NameplateAlign,
+    },
+    InfoCard {
+        heading: String,
+        body: String,
+        #[serde(default)]
+        badge: Option<String>,
+        #[serde(default = "default_accent_color")]
+        accent_color: String,
+    },
+    StatCallout {
+        value: String,
+        label: String,
+        #[serde(default = "default_accent_color")]
+        accent_color: String,
+    },
 }
 
 fn default_accent_color() -> String {
@@ -862,6 +926,8 @@ pub struct TimelineProject {
     pub sfx_track: Vec<SfxClip>,
     #[serde(default)]
     pub bgm_track: Vec<BgmClip>,
+    #[serde(default)]
+    pub audio_beds: Vec<AudioBedClip>,
     #[serde(default)]
     pub subtitle_track: Vec<SubtitleItem>,
     #[serde(default)]

@@ -19,20 +19,21 @@ use kumocut_mcp::run_stdio_server;
 use kumocut_render::{
     AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions, FfmpegWhisperBackend,
     IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
-    TranscriptImportBackend, WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_video,
-    apply_transcript_to_project, audit_audio, auto_cut_into_project, detect_scene_cuts,
-    detect_silence_gaps, download_whisper_model, ensure_ffmpeg, generate_contact_sheet,
-    ingest_media, probe_media, render_project, snap_range_to_cuts, transcribe_media,
-    whisper_model_path,
+    TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
+    analyze_audio_energy_with_spacing, analyze_video, apply_transcript_to_project, audit_audio,
+    auto_cut_into_project, detect_scene_cuts, detect_silence_gaps, download_whisper_model,
+    ensure_ffmpeg, generate_contact_sheet, ingest_media, probe_media, render_project,
+    snap_range_to_cuts, synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
-    BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig, ClipMotion, DuckingParams,
-    EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty, LutConfig,
-    MacroParams, NameplateAlign, OverlayKind, OverlayLayer, OverlayParams, ProjectPreset,
-    SidechainSource, SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimelineBatchOp,
-    TimelineProject, TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro,
-    load_or_init_preview_state, load_project, mutate_preview_state_locked, push_undo_snapshot,
-    redo, save_project, touch_preview_state, undo, validate_project, with_project_lock,
+    AudioBedKind, AudioBedParams, BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig,
+    ClipMotion, DuckingParams, EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe,
+    KeyframeProperty, LutConfig, MacroParams, NameplateAlign, OverlayKind, OverlayLayer,
+    OverlayParams, ProjectPreset, SidechainSource, SubtitleAnimation, SubtitlePosition,
+    SubtitleStyle, TimelineBatchOp, TimelineProject, TransitionKind, VectorOverlayKind,
+    WeChatTheme, apply_macro, load_or_init_preview_state, load_project,
+    mutate_preview_state_locked, push_undo_snapshot, redo, save_project, touch_preview_state, undo,
+    validate_project, with_project_lock,
 };
 
 #[derive(Debug, Parser)]
@@ -74,6 +75,7 @@ impl From<CliPreset> for ProjectPreset {
 enum CliFitMode {
     Cover,
     Contain,
+    BlurFill,
 }
 
 impl From<CliFitMode> for FitMode {
@@ -81,6 +83,24 @@ impl From<CliFitMode> for FitMode {
         match v {
             CliFitMode::Cover => Self::Cover,
             CliFitMode::Contain => Self::Contain,
+            CliFitMode::BlurFill => Self::BlurFill,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliAudioBedKind {
+    Voiceover,
+    Ambience,
+    MusicStem,
+}
+
+impl From<CliAudioBedKind> for AudioBedKind {
+    fn from(v: CliAudioBedKind) -> Self {
+        match v {
+            CliAudioBedKind::Voiceover => Self::Voiceover,
+            CliAudioBedKind::Ambience => Self::Ambience,
+            CliAudioBedKind::MusicStem => Self::MusicStem,
         }
     }
 }
@@ -449,6 +469,9 @@ enum CliVectorKind {
     WechatPopup,
     CharacterNameplate,
     FancyCaption,
+    LowerThird,
+    InfoCard,
+    StatCallout,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -596,6 +619,11 @@ enum Commands {
         #[command(subcommand)]
         action: Box<MediaCommands>,
     },
+    /// Synthesize narration voiceover (48kHz WAV + VTT cue timings) via edge-tts with offline SAPI fallback.
+    Voice {
+        #[command(subcommand)]
+        action: Box<VoiceCommands>,
+    },
     /// Render a timeline project into an MP4 video via FFmpeg or GPU shader pipeline.
     Render(Box<RenderArgs>),
     /// Start the MCP JSON-RPC 2.0 server over stdio.
@@ -664,6 +692,7 @@ enum TimelineCommands {
     },
     AddSfx(Box<AddSfxArgs>),
     AddBgm(Box<AddBgmArgs>),
+    AddAudioBed(Box<AddAudioBedArgs>),
     AddSubtitle(Box<AddSubtitleArgs>),
     AddFx(Box<AddFxArgs>),
     AddOverlay(Box<AddOverlayArgs>),
@@ -1105,6 +1134,71 @@ struct AddVectorArgs {
     font_size: f32,
     #[arg(long, value_enum, default_value_t = CliSubtitlePosition::Bottom)]
     position: CliSubtitlePosition,
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long)]
+    subtitle: Option<String>,
+    #[arg(long)]
+    heading: Option<String>,
+    #[arg(long)]
+    body: Option<String>,
+    #[arg(long)]
+    badge: Option<String>,
+    #[arg(long)]
+    value: Option<String>,
+    #[arg(long)]
+    label: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum VoiceCommands {
+    /// Synthesize speech into 48kHz stereo WAV (+ optional WebVTT cues).
+    Synth(Box<VoiceSynthArgs>),
+}
+
+#[derive(Debug, Args)]
+struct VoiceSynthArgs {
+    #[arg(long)]
+    text: Option<String>,
+    #[arg(long)]
+    text_file: Option<PathBuf>,
+    #[arg(long, default_value = "zh-CN-YunjianNeural")]
+    voice: String,
+    #[arg(long, default_value = "+0%", allow_hyphen_values = true)]
+    rate: String,
+    #[arg(long, default_value = "+0Hz", allow_hyphen_values = true)]
+    pitch: String,
+    #[arg(long)]
+    out_wav: PathBuf,
+    #[arg(long)]
+    out_vtt: Option<PathBuf>,
+    #[arg(long)]
+    no_fallback: bool,
+}
+
+#[derive(Debug, Args)]
+struct AddAudioBedArgs {
+    project: PathBuf,
+    #[arg(long)]
+    source: String,
+    #[arg(long, value_enum, default_value_t = CliAudioBedKind::Voiceover)]
+    kind: CliAudioBedKind,
+    #[arg(long, default_value_t = 0.0)]
+    source_in: f64,
+    #[arg(long, default_value_t = 0.0)]
+    start: f64,
+    #[arg(long)]
+    end: Option<f64>,
+    #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+    volume_db: f32,
+    #[arg(long)]
+    loop_audio: bool,
+    #[arg(long, default_value_t = 0.05)]
+    fade_in: f64,
+    #[arg(long, default_value_t = 0.12)]
+    fade_out: f64,
+    #[arg(long)]
+    voice_polish: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1514,6 +1608,7 @@ fn main() -> Result<()> {
         Commands::Preview { action } => handle_preview(json_mode, *action),
         Commands::Audit { action } => handle_audit(json_mode, *action),
         Commands::Media { action } => handle_media(json_mode, *action),
+        Commands::Voice { action } => handle_voice(json_mode, *action),
         Commands::Render(args) => handle_render(json_mode, *args),
         Commands::Mcp => run_stdio_server(),
     }
@@ -1631,6 +1726,7 @@ fn handle_timeline(json_mode: bool, action: TimelineCommands) -> Result<()> {
         TimelineCommands::AddSfx(_)
         | TimelineCommands::AddBgm(_)
         | TimelineCommands::SetBgm(_)
+        | TimelineCommands::AddAudioBed(_)
         | TimelineCommands::AddDucking(_)
         | TimelineCommands::AddSubtitle(_)
         | TimelineCommands::SetSubtitle(_)
@@ -1881,6 +1977,7 @@ fn handle_timeline_tracks(json_mode: bool, action: TimelineCommands) -> Result<(
         TimelineCommands::AddSfx(args) => handle_tl_add_sfx(json_mode, *args),
         TimelineCommands::AddBgm(args) => handle_tl_add_bgm(json_mode, *args),
         TimelineCommands::SetBgm(args) => handle_tl_set_bgm(json_mode, *args),
+        TimelineCommands::AddAudioBed(args) => handle_tl_add_audio_bed(json_mode, *args),
         TimelineCommands::AddDucking(args) => handle_tl_add_ducking(json_mode, *args),
         TimelineCommands::AddSubtitle(args) => handle_tl_add_subtitle(json_mode, *args),
         TimelineCommands::SetSubtitle(args) => handle_tl_set_subtitle(json_mode, *args),
@@ -2360,6 +2457,81 @@ fn handle_tl_macro(json_mode: bool, args: MacroArgs) -> Result<()> {
 }
 
 #[inline(never)]
+fn handle_tl_add_audio_bed(json_mode: bool, args: AddAudioBedArgs) -> Result<()> {
+    let AddAudioBedArgs {
+        project,
+        source,
+        kind,
+        source_in,
+        start,
+        end,
+        volume_db,
+        loop_audio,
+        fade_in,
+        fade_out,
+        voice_polish,
+    } = args;
+    let params = AudioBedParams {
+        source,
+        kind: kind.into(),
+        source_in_sec: source_in,
+        start_sec: start,
+        end_sec: end,
+        volume_db,
+        loop_audio,
+        fade_in_sec: fade_in,
+        fade_out_sec: fade_out,
+        voice_polish,
+    };
+    let (id, p) = mutate_and_save(&project, |p| Ok(p.add_audio_bed(params)?))?;
+    let payload = json!({ "added_id": id, "timeline": p.inspect() });
+    emit(json_mode, &payload, &format!("Added audio bed {id}"))
+}
+
+#[inline(never)]
+fn handle_voice(json_mode: bool, action: VoiceCommands) -> Result<()> {
+    match action {
+        VoiceCommands::Synth(args) => {
+            let VoiceSynthArgs {
+                text,
+                text_file,
+                voice,
+                rate,
+                pitch,
+                out_wav,
+                out_vtt,
+                no_fallback,
+            } = *args;
+            let body = match (text, text_file) {
+                (Some(s), _) => s,
+                (None, Some(path)) => fs::read_to_string(&path)
+                    .with_context(|| format!("failed to read text file {}", path.display()))?,
+                (None, None) => {
+                    return Err(anyhow!("provide either --text <str> or --text-file <path>"));
+                }
+            };
+            let res = synthesize_voiceover(&VoiceSynthOptions {
+                text: body,
+                voice,
+                rate,
+                pitch,
+                out_wav,
+                out_vtt,
+                allow_offline_fallback: !no_fallback,
+            })?;
+            emit(
+                json_mode,
+                &res,
+                &format!(
+                    "Synthesized {:.2}s voiceover ({}) -> {}",
+                    res.duration_sec, res.backend, res.wav_path
+                ),
+            )
+        }
+    }
+}
+
+#[inline(never)]
 fn handle_tl_add_vector(json_mode: bool, args: AddVectorArgs) -> Result<()> {
     let AddVectorArgs {
         project,
@@ -2382,6 +2554,13 @@ fn handle_tl_add_vector(json_mode: bool, args: AddVectorArgs) -> Result<()> {
         preset,
         font_size,
         position,
+        title,
+        subtitle,
+        heading,
+        body,
+        badge,
+        value,
+        label,
     } = args;
     let vec_kind = match kind {
         CliVectorKind::WechatPopup => {
@@ -2422,6 +2601,43 @@ fn handle_tl_add_vector(json_mode: bool, args: AddVectorArgs) -> Result<()> {
                 preset: preset.into(),
                 font_size,
                 position: position.into(),
+            }
+        }
+        CliVectorKind::LowerThird => {
+            let title = title
+                .or(character)
+                .or(text)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("--title is required for lower-third"))?;
+            VectorOverlayKind::LowerThird {
+                title,
+                subtitle: subtitle.or(role).unwrap_or_default(),
+                accent_color,
+                align: align.into(),
+            }
+        }
+        CliVectorKind::InfoCard => {
+            let heading = heading
+                .or(title)
+                .or(text)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("--heading is required for info-card"))?;
+            VectorOverlayKind::InfoCard {
+                heading,
+                body: body.or(message).unwrap_or_default(),
+                badge,
+                accent_color,
+            }
+        }
+        CliVectorKind::StatCallout => {
+            let value = value
+                .or(text)
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| anyhow!("--value is required for stat-callout"))?;
+            VectorOverlayKind::StatCallout {
+                value,
+                label: label.or(subtitle).unwrap_or_default(),
+                accent_color,
             }
         }
     };

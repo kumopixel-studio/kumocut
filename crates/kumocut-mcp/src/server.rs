@@ -16,20 +16,21 @@ use kumocut_assets::{
 use kumocut_render::{
     AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions, FfmpegWhisperBackend,
     IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
-    TranscriptImportBackend, WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_video,
-    apply_transcript_to_project, audit_audio, auto_cut_into_project, detect_scene_cuts,
-    detect_silence_gaps, download_whisper_model, ensure_ffmpeg, generate_contact_sheet,
-    ingest_media, probe_media, render_project, snap_range_to_cuts, transcribe_media,
-    whisper_model_path,
+    TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
+    analyze_audio_energy_with_spacing, analyze_video, apply_transcript_to_project, audit_audio,
+    auto_cut_into_project, detect_scene_cuts, detect_silence_gaps, download_whisper_model,
+    ensure_ffmpeg, generate_contact_sheet, ingest_media, probe_media, render_project,
+    snap_range_to_cuts, synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
-    BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig, ClipMotion, DuckingParams,
-    EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty, LutConfig,
-    MacroParams, NameplateAlign, OverlayKind, OverlayLayer, OverlayParams, ProjectPreset,
-    SidechainSource, SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimelineBatchOp,
-    TimelineError, TimelineProject, TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro,
-    load_or_init_preview_state, load_project, mutate_preview_state_locked, push_undo_snapshot,
-    redo, save_project, touch_preview_state, undo, with_project_lock,
+    AudioBedKind, AudioBedParams, BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig,
+    ClipMotion, DuckingParams, EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe,
+    KeyframeProperty, LutConfig, MacroParams, NameplateAlign, OverlayKind, OverlayLayer,
+    OverlayParams, ProjectPreset, SidechainSource, SubtitleAnimation, SubtitlePosition,
+    SubtitleStyle, TimelineBatchOp, TimelineError, TimelineProject, TransitionKind,
+    VectorOverlayKind, WeChatTheme, apply_macro, load_or_init_preview_state, load_project,
+    mutate_preview_state_locked, push_undo_snapshot, redo, save_project, touch_preview_state, undo,
+    with_project_lock,
 };
 
 pub fn run_stdio_server() -> Result<()> {
@@ -267,7 +268,17 @@ fn parse_fit_mode(raw: Option<&str>) -> Result<FitMode> {
     match raw.unwrap_or("cover") {
         "cover" => Ok(FitMode::Cover),
         "contain" => Ok(FitMode::Contain),
+        "blur_fill" | "blur-fill" => Ok(FitMode::BlurFill),
         other => Err(anyhow!("unknown fit_mode: {other}")),
+    }
+}
+
+fn parse_audio_bed_kind(raw: Option<&str>) -> Result<AudioBedKind> {
+    match raw.unwrap_or("voiceover") {
+        "voiceover" => Ok(AudioBedKind::Voiceover),
+        "ambience" => Ok(AudioBedKind::Ambience),
+        "music_stem" | "music-stem" => Ok(AudioBedKind::MusicStem),
+        other => Err(anyhow!("unknown audio bed kind: {other}")),
     }
 }
 
@@ -1134,6 +1145,46 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                         position,
                     }
                 }
+                "lower_third" | "lower-third" | "LowerThird" => {
+                    let title = req_str(args, "title")?.to_string();
+                    let subtitle = opt_str(args, "subtitle").unwrap_or("").to_string();
+                    let accent_color = opt_str(args, "accent_color")
+                        .unwrap_or("#38BDF8")
+                        .to_string();
+                    let align = parse_nameplate_align(opt_str(args, "align"))?;
+                    VectorOverlayKind::LowerThird {
+                        title,
+                        subtitle,
+                        accent_color,
+                        align,
+                    }
+                }
+                "info_card" | "info-card" | "InfoCard" => {
+                    let heading = req_str(args, "heading")?.to_string();
+                    let body = opt_str(args, "body").unwrap_or("").to_string();
+                    let badge = opt_str(args, "badge").map(ToString::to_string);
+                    let accent_color = opt_str(args, "accent_color")
+                        .unwrap_or("#38BDF8")
+                        .to_string();
+                    VectorOverlayKind::InfoCard {
+                        heading,
+                        body,
+                        badge,
+                        accent_color,
+                    }
+                }
+                "stat_callout" | "stat-callout" | "StatCallout" => {
+                    let value = req_str(args, "value")?.to_string();
+                    let label = opt_str(args, "label").unwrap_or("").to_string();
+                    let accent_color = opt_str(args, "accent_color")
+                        .unwrap_or("#FFD468")
+                        .to_string();
+                    VectorOverlayKind::StatCallout {
+                        value,
+                        label,
+                        accent_color,
+                    }
+                }
                 other => return Err(anyhow!("unknown vector overlay kind: {other}")),
             };
 
@@ -1141,6 +1192,39 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 Ok(p.add_vector_overlay(start_sec, end_sec, x, y, kind)?)
             })?;
             Ok(json!({ "added_id": id, "timeline": inspection }))
+        }
+        "timeline_add_audio_bed" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let params = AudioBedParams {
+                source: req_str(args, "source")?.to_string(),
+                kind: parse_audio_bed_kind(opt_str(args, "kind"))?,
+                source_in_sec: opt_f64(args, "source_in_sec").unwrap_or(0.0),
+                start_sec: opt_f64(args, "start_sec").unwrap_or(0.0),
+                end_sec: opt_f64(args, "end_sec"),
+                volume_db: opt_f64(args, "volume_db").unwrap_or(0.0) as f32,
+                loop_audio: opt_bool(args, "loop_audio", false),
+                fade_in_sec: opt_f64(args, "fade_in_sec").unwrap_or(0.05),
+                fade_out_sec: opt_f64(args, "fade_out_sec").unwrap_or(0.12),
+                voice_polish: opt_bool(args, "voice_polish", true),
+            };
+            let (id, inspection) = mutate_project(project_path, |p| Ok(p.add_audio_bed(params)?))?;
+            Ok(json!({ "added_id": id, "timeline": inspection }))
+        }
+        "voice_synth" => {
+            let text = req_str(args, "text")?.to_string();
+            let out_wav = PathBuf::from(req_str(args, "out_wav")?);
+            let res = synthesize_voiceover(&VoiceSynthOptions {
+                text,
+                voice: opt_str(args, "voice")
+                    .unwrap_or("zh-CN-YunjianNeural")
+                    .to_string(),
+                rate: opt_str(args, "rate").unwrap_or("+0%").to_string(),
+                pitch: opt_str(args, "pitch").unwrap_or("+0Hz").to_string(),
+                out_wav,
+                out_vtt: opt_str(args, "out_vtt").map(PathBuf::from),
+                allow_offline_fallback: opt_bool(args, "allow_offline_fallback", true),
+            })?;
+            Ok(serde_json::to_value(res)?)
         }
         "timeline_add_marker" => {
             let project_path = Path::new(req_str(args, "project")?);
@@ -1590,7 +1674,7 @@ fn tool_definitions() -> Value {
                     "out_sec": { "type": "number" },
                     "volume": { "type": "number" },
                     "mute": { "type": "boolean" },
-                    "fit_mode": { "type": "string", "enum": ["cover", "contain"] },
+                    "fit_mode": { "type": "string", "enum": ["cover", "contain", "blur_fill"] },
                     "speed": { "type": "number" },
                     "speed_end": { "type": "number" },
                     "audio_lead_sec": { "type": "number" },
@@ -1981,12 +2065,12 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "timeline_add_vector",
-            "description": "Add a cosmic-text vector overlay component (WeChatPopup, CharacterNameplate, or FancyCaption).",
+            "description": "Add a cosmic-text vector overlay component (WeChatPopup, CharacterNameplate, FancyCaption, LowerThird, InfoCard, or StatCallout).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["wechat_popup", "character_nameplate", "fancy_caption"] },
+                    "kind": { "type": "string", "enum": ["wechat_popup", "character_nameplate", "fancy_caption", "lower_third", "info_card", "stat_callout"] },
                     "start_sec": { "type": "number" },
                     "end_sec": { "type": "number" },
                     "x": { "type": "number" },
@@ -2004,9 +2088,54 @@ fn tool_definitions() -> Value {
                     "text": { "type": "string" },
                     "preset": { "type": "string", "enum": ["gold_impact", "neon_shock", "sweet_pink", "danger_red"] },
                     "font_size": { "type": "number" },
-                    "position": { "type": "string", "enum": ["bottom", "center", "top"] }
+                    "position": { "type": "string", "enum": ["bottom", "center", "top"] },
+                    "title": { "type": "string" },
+                    "subtitle": { "type": "string" },
+                    "heading": { "type": "string" },
+                    "body": { "type": "string" },
+                    "badge": { "type": "string" },
+                    "value": { "type": "string" },
+                    "label": { "type": "string" }
                 },
                 "required": ["project", "kind", "start_sec", "end_sec"]
+            }
+        }),
+        json!({
+            "name": "timeline_add_audio_bed",
+            "description": "Add a voiceover, ambience, or music_stem audio bed with optional vocal polish (EQ/denoise/compress) and VolumeDb keyframes. Voiceover beds automatically trigger MainDialogue sidechain ducking.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "source": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["voiceover", "ambience", "music_stem"] },
+                    "source_in_sec": { "type": "number" },
+                    "start_sec": { "type": "number" },
+                    "end_sec": { "type": "number" },
+                    "volume_db": { "type": "number" },
+                    "loop_audio": { "type": "boolean" },
+                    "fade_in_sec": { "type": "number" },
+                    "fade_out_sec": { "type": "number" },
+                    "voice_polish": { "type": "boolean" }
+                },
+                "required": ["project", "source"]
+            }
+        }),
+        json!({
+            "name": "voice_synth",
+            "description": "Synthesize narration to 48kHz stereo WAV (+ optional WebVTT cue timings) via edge-tts with offline OS TTS fallback.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" },
+                    "out_wav": { "type": "string" },
+                    "out_vtt": { "type": "string" },
+                    "voice": { "type": "string" },
+                    "rate": { "type": "string" },
+                    "pitch": { "type": "string" },
+                    "allow_offline_fallback": { "type": "boolean" }
+                },
+                "required": ["text", "out_wav"]
             }
         }),
         json!({

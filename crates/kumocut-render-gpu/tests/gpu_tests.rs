@@ -323,6 +323,7 @@ fn test_render_project_frame_rgba_with_transitions_overlays_fx_and_vectors() {
         video_track: Vec::new(),
         sfx_track: Vec::new(),
         bgm_track: Vec::new(),
+        audio_beds: Vec::new(),
         subtitle_track: Vec::new(),
         effects: Vec::new(),
         lut: None,

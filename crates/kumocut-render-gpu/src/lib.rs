@@ -907,7 +907,7 @@ fn render_clip_to_canvas(
         match clip.fit_mode {
             FitMode::Cover => (f64::from(canvas_w) / f64::from(*src_w))
                 .max(f64::from(canvas_h) / f64::from(*src_h)),
-            FitMode::Contain => (f64::from(canvas_w) / f64::from(*src_w))
+            FitMode::Contain | FitMode::BlurFill => (f64::from(canvas_w) / f64::from(*src_w))
                 .min(f64::from(canvas_h) / f64::from(*src_h)),
         };
     let total_scale = base_scale * kf_scale;
