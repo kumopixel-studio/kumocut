@@ -2431,6 +2431,7 @@ name = "kumocut-ui"
 version = "0.1.0"
 dependencies = [
  "image",
+ "kumocut-assets",
  "kumocut-render",
  "kumocut-render-gpu",
  "kumocut-text",
