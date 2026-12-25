@@ -13,7 +13,21 @@
     btnRedo: document.getElementById("btn-redo"),
     btnSplit: document.getElementById("btn-split"),
     btnQuickMarker: document.getElementById("btn-quick-marker"),
+    btnHealth: document.getElementById("btn-health-badge"),
+    healthPopover: document.getElementById("health-popover"),
+    exportLufs: document.getElementById("export-lufs"),
     btnExport: document.getElementById("btn-export"),
+    genreGrid: document.getElementById("genre-grid"),
+    dirVoiceText: document.getElementById("dir-voice-text"),
+    dirVoiceName: document.getElementById("dir-voice-name"),
+    dirChapters: document.getElementById("dir-chapters"),
+    dirBgmPath: document.getElementById("dir-bgm-path"),
+    dirQuote: document.getElementById("dir-quote"),
+    btnDirAutoEdit: document.getElementById("btn-dir-auto-edit"),
+    btnDirReframe: document.getElementById("btn-dir-reframe"),
+    btnDirGrade: document.getElementById("btn-dir-grade"),
+    btnDirBeats: document.getElementById("btn-dir-beats"),
+    btnDirPolish: document.getElementById("btn-dir-polish"),
     toast: document.getElementById("toast-banner"),
     dropOverlay: document.getElementById("drop-overlay"),
     dropSubtitle: document.getElementById("drop-subtitle"),
@@ -26,6 +40,7 @@
     quickSubText: document.getElementById("quick-sub-text"),
     quickSubStyle: document.getElementById("quick-sub-style"),
     quickSubPos: document.getElementById("quick-sub-pos"),
+    quickSubAnim: document.getElementById("quick-sub-anim"),
     macroForm: document.getElementById("macro-form"),
     macroKind: document.getElementById("macro-kind"),
     macroArg1: document.getElementById("macro-arg1"),
@@ -66,13 +81,16 @@
     laneText: document.getElementById("lane-text"),
     laneOverlay: document.getElementById("lane-overlay"),
     laneVideo: document.getElementById("lane-video"),
+    laneBeds: document.getElementById("lane-beds"),
     laneSfx: document.getElementById("lane-sfx"),
     laneBgm: document.getElementById("lane-bgm"),
     playheadNeedle: document.getElementById("playhead-needle"),
   };
 
   let snap = null;
-  let bridgeUrl = "";
+  let bridgeUrl = window.location?.origin?.startsWith("http") ? window.location.origin : "";
+  let selectedGenre = "explainer";
+  let lastAudit = null;
   let pxPerSec = 80;
   let previewMode = "live"; // "live" | "gpu"
   let masterVolume = 0.9;
@@ -738,6 +756,39 @@
       els.laneVideo.appendChild(badge);
     }
 
+    // Clear A0 lane before re-rendering
+    if (els.laneBeds) els.laneBeds.innerHTML = "";
+    for (const bed of snap?.project?.audio_beds || []) {
+      const bStart = Number(bed.start_sec) || 0;
+      const bEnd = bed.end_sec ?? totalDuration();
+      const bDur = Math.max(1.0, bEnd - bStart);
+      const b = document.createElement("div");
+      b.className = `tl-block blk-bed ${selectedId === bed.id ? "selected" : ""}`;
+      b.style.left = `${bStart * pxPerSec}px`;
+      b.style.width = `${Math.max(40, bDur * pxPerSec)}px`;
+      if (bridgeUrl) {
+        const wave = document.createElement("canvas");
+        wave.className = "blk-wave blk-wave-full";
+        b.appendChild(wave);
+        fetchWaveform(bed.source, 128).then((bars) => {
+          if (bars) drawWaveformCanvas(wave, bars, "rgba(165,180,252,0.72)");
+        });
+      }
+      const lbl = document.createElement("span");
+      lbl.className = "blk-label";
+      lbl.textContent = `${bed.id} · ${bed.kind || "voiceover"} · ${baseName(bed.source)}`;
+      b.appendChild(lbl);
+      if (bed.voice_polish) {
+        const vp = document.createElement("span");
+        vp.className = "vp-pill";
+        vp.textContent = "VP";
+        vp.title = "voice_polish 人声美化已开启";
+        b.appendChild(vp);
+      }
+      b.addEventListener("click", (ev) => { ev.stopPropagation(); selectItem("bed", bed.id); });
+      if (els.laneBeds) els.laneBeds.appendChild(b);
+    }
+
     // SFX lane with waveforms & yellow hit-point markers
     for (const s of ins.sfx_placements || []) {
       const wPx = Math.max(36, 0.85 * pxPerSec);
@@ -886,6 +937,7 @@
 
     if (selectedKind === "video") {
       const clip = (ins.video_clips || []).find((c) => c.id === selectedId);
+      const rawClip = (snap.project?.video_track || []).find((c) => c.id === selectedId) || {};
       if (!clip) return;
       const inEl = document.createElement("input");
       inEl.type = "number"; inEl.step = "0.05"; inEl.value = clip.in_sec.toFixed(2);
@@ -895,10 +947,47 @@
       volEl.type = "range"; volEl.min = "0"; volEl.max = "2"; volEl.step = "0.05"; volEl.value = String(clip.volume);
       const muteEl = document.createElement("input");
       muteEl.type = "checkbox"; muteEl.checked = Boolean(clip.mute);
+      const fitEl = document.createElement("select");
+      for (const [v, t] of [["cover", "填满 Cover"], ["contain", "完整 Contain"], ["blur_fill", "模糊背景 BlurFill"]]) {
+        const o = document.createElement("option"); o.value = v; o.textContent = t;
+        if ((rawClip.fit_mode || "cover") === v) o.selected = true;
+        fitEl.appendChild(o);
+      }
+      const motionEl = document.createElement("select");
+      for (const [v, t] of [["none", "静止"], ["slow_zoom_in", "慢推"], ["slow_zoom_out", "慢拉"], ["handheld", "手持"], ["zoom_punch_in", "冲击推进"]]) {
+        const o = document.createElement("option"); o.value = v; o.textContent = t;
+        if ((rawClip.motion || "none") === v) o.selected = true;
+        motionEl.appendChild(o);
+      }
+      const cropXEl = document.createElement("input");
+      cropXEl.type = "range"; cropXEl.min = "-1"; cropXEl.max = "1"; cropXEl.step = "0.02"; cropXEl.value = String(rawClip.crop_x ?? 0);
+      const cropYEl = document.createElement("input");
+      cropYEl.type = "range"; cropYEl.min = "-1"; cropYEl.max = "1"; cropYEl.step = "0.02"; cropYEl.value = String(rawClip.crop_y ?? 0);
+      const spdEl = document.createElement("input");
+      spdEl.type = "number"; spdEl.step = "0.05"; spdEl.min = "0.25"; spdEl.max = "4"; spdEl.value = String(rawClip.speed ?? 1.0);
+      const spdEndEl = document.createElement("input");
+      spdEndEl.type = "number"; spdEndEl.step = "0.05"; spdEndEl.min = "0.25"; spdEndEl.max = "4";
+      spdEndEl.placeholder = "恒速留空";
+      spdEndEl.value = rawClip.speed_end != null ? String(rawClip.speed_end) : "";
+      const briEl = document.createElement("input");
+      briEl.type = "range"; briEl.min = "-0.3"; briEl.max = "0.3"; briEl.step = "0.01"; briEl.value = String(rawClip.brightness ?? 0);
+      const conEl = document.createElement("input");
+      conEl.type = "range"; conEl.min = "0.6"; conEl.max = "1.6"; conEl.step = "0.02"; conEl.value = String(rawClip.contrast ?? 1);
+      const satEl = document.createElement("input");
+      satEl.type = "range"; satEl.min = "0.2"; satEl.max = "1.8"; satEl.step = "0.02"; satEl.value = String(rawClip.saturation ?? 1);
 
       addField("素材文件", Object.assign(document.createElement("input"), { value: baseName(clip.source), readOnly: true }));
       addField("源入点 In (s)", inEl);
       addField("源出点 Out (s)", outEl);
+      addField("适配模式", fitEl);
+      addField("运镜 Motion", motionEl);
+      addField("构图焦点 Crop X", cropXEl);
+      addField("构图焦点 Crop Y", cropYEl);
+      addField("起始倍速", spdEl);
+      addField("结尾倍速（变速曲线）", spdEndEl);
+      addField("亮度 Brightness", briEl);
+      addField("对比度 Contrast", conEl);
+      addField("饱和度 Saturation", satEl);
       addField("片段音量", volEl);
       const muteLbl = document.createElement("label");
       muteLbl.style.flexDirection = "row";
@@ -909,10 +998,30 @@
 
       const applyBtn = document.createElement("button");
       applyBtn.className = "btn btn-primary btn-sm btn-block";
-      applyBtn.textContent = "应用裁剪与音量";
+      applyBtn.textContent = "应用全部片段属性";
       applyBtn.addEventListener("click", async () => {
-        await callAndRefresh("trim_clip", { id: clip.id, inSec: Number(inEl.value), outSec: Number(outEl.value) });
-        await callAndRefresh("update_clip_audio", { id: clip.id, volume: Number(volEl.value), mute: muteEl.checked });
+        const req = {
+          id: clip.id,
+          in_sec: Number(inEl.value),
+          out_sec: Number(outEl.value),
+          volume: Number(volEl.value),
+          mute: muteEl.checked,
+          fit_mode: fitEl.value,
+          motion: motionEl.value,
+          crop_x: Number(cropXEl.value),
+          crop_y: Number(cropYEl.value),
+          speed: Number(spdEl.value),
+          speed_end: spdEndEl.value.trim() ? Number(spdEndEl.value) : null,
+          clear_speed_end: !spdEndEl.value.trim(),
+          brightness: Number(briEl.value),
+          contrast: Number(conEl.value),
+          saturation: Number(satEl.value),
+        };
+        const updated = await rpc("update_clip_props", "POST", "/clip/update", { req, ...req });
+        if (updated) {
+          applySnapshot(updated, false);
+          showToast(`已更新 ${clip.id}`, "ok");
+        }
       });
       body.appendChild(applyBtn);
       addDeleteBtn();
@@ -1020,12 +1129,105 @@
     renderSubtitleOverlay(masterTimeSec);
     renderEffectsOverlay(masterTimeSec);
     renderVectorOverlays(masterTimeSec);
+    refreshHealthAudit();
+  }
+
+  async function rpc(tauriCmd, httpMethod, httpPath, body = null) {
+    if (invoke) {
+      return await invoke(tauriCmd, body || {});
+    }
+    const base = bridgeUrl || (window.location?.origin || "");
+    const opts = { method: httpMethod, headers: {} };
+    if (body !== null && httpMethod !== "GET") {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const resp = await fetch(`${base}${httpPath}`, opts);
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.error || `HTTP ${resp.status}`);
+    }
+    return data;
+  }
+
+  async function refreshHealthAudit() {
+    if (!els.btnHealth) return;
+    try {
+      const data = await rpc("get_cut_audit", "GET", "/audit/cut", null);
+      lastAudit = data;
+      const n = Number(data?.warning_count || 0);
+      els.btnHealth.textContent = n === 0 ? "✓ 0 告警" : `⚠ ${n} 告警`;
+      els.btnHealth.className = `health-badge ${n === 0 ? "health-ok" : "health-warn"}`;
+    } catch {
+      // Keep badge silent if project empty
+    }
+  }
+
+  function renderHealthPopover() {
+    if (!els.healthPopover) return;
+    els.healthPopover.innerHTML = "";
+    const rep = lastAudit?.report;
+    const items = [];
+    for (const j of rep?.cut_jumps || []) {
+      if (j.warning) items.push({ t: j.cut_time_sec, text: `跳变告警：${j.left_clip_id} -> ${j.right_clip_id} (ΔY=${Number(j.delta_y).toFixed(1)})` });
+    }
+    for (const msg of rep?.pacing_warnings || []) items.push({ t: 0, text: `节奏告警：${msg}` });
+    for (const msg of rep?.subtitle_warnings || []) items.push({ t: 0, text: `字幕告警：${msg}` });
+    for (const msg of rep?.probe_warnings || []) items.push({ t: 0, text: `素材告警：${msg}` });
+
+    if (items.length === 0) {
+      const ok = document.createElement("div");
+      ok.className = "muted";
+      ok.textContent = "✓ 剪辑连续性、节奏、字幕与素材探测全部零告警！";
+      els.healthPopover.appendChild(ok);
+      return;
+    }
+    for (const it of items) {
+      const row = document.createElement("div");
+      row.className = "health-item";
+      const span = document.createElement("span");
+      span.textContent = it.text;
+      const ts = document.createElement("span");
+      ts.className = "mono muted";
+      ts.textContent = `${Number(it.t || 0).toFixed(2)}s`;
+      row.appendChild(span);
+      row.appendChild(ts);
+      row.addEventListener("click", () => {
+        seekTo(Number(it.t || 0), true);
+        els.healthPopover.classList.add("hidden");
+      });
+      els.healthPopover.appendChild(row);
+    }
   }
 
   async function callAndRefresh(cmd, args = {}) {
-    if (!invoke) return null;
+    const httpMap = {
+      undo_project: ["POST", "/undo"],
+      redo_project: ["POST", "/redo"],
+      split_at_playhead: ["POST", "/split"],
+      remove_item: ["POST", "/remove"],
+      add_quick_subtitle: ["POST", "/subtitle/add"],
+      add_quick_effect: ["POST", "/effect/add"],
+      add_quick_transition: ["POST", "/transition/add"],
+    };
     try {
-      const updated = await invoke(cmd, args);
+      let updated;
+      if (invoke) {
+        updated = await invoke(cmd, args);
+      } else if (httpMap[cmd]) {
+        const [m, p] = httpMap[cmd];
+        const body = {
+          ...args,
+          start_sec: args.startSec,
+          end_sec: args.endSec,
+          duration_sec: args.durationSec,
+          after_clip_index: args.afterClipIndex,
+        };
+        updated = await rpc(cmd, m, p, body);
+      } else {
+        showToast("当前网页模式暂不支持该项桌面命令", "info");
+        return null;
+      }
       applySnapshot(updated, false);
       return updated;
     } catch (err) {
@@ -1049,7 +1251,7 @@
     els.btnEmptyDemo.disabled = true;
     showToast("正在生成 3s 合成演示素材…");
     try {
-      const report = await invoke("add_demo_clip");
+      const report = await rpc("add_demo_clip", "POST", "/demo-clip", {});
       handleImportReport(report);
       seekTo(0.3, false);
     } catch (err) {
@@ -1101,11 +1303,85 @@
       els.markerTime.value = masterTimeSec.toFixed(2);
       els.markerLabel.focus();
     });
+    // AI Director genre cards & 1-click assistants
+    els.genreGrid?.querySelectorAll(".genre-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        selectedGenre = card.dataset.genre || "explainer";
+        els.genreGrid.querySelectorAll(".genre-card").forEach((c) => c.classList.toggle("active", c === card));
+      });
+    });
+
+    els.btnDirAutoEdit?.addEventListener("click", async () => {
+      els.btnDirAutoEdit.disabled = true;
+      showToast(`AI 导演正在按 [${selectedGenre}] 一键编排与配音…`);
+      try {
+        const chapters = (els.dirChapters?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+        const payload = {
+          genre: selectedGenre,
+          voice_text: els.dirVoiceText?.value?.trim() || null,
+          voice_name: els.dirVoiceName?.value || null,
+          bgm_path: els.dirBgmPath?.value?.trim() || null,
+          quote_highlight: els.dirQuote?.value?.trim() || null,
+          chapters,
+        };
+        const res = await rpc("director_auto_edit_cmd", "POST", "/director/auto-edit", invoke ? { req: payload } : payload);
+        if (res?.snapshot) applySnapshot(res.snapshot, true);
+        showToast(`AI 一键成片完成！时长 ${res?.report?.total_duration_sec ?? "-"}s，告警 ${res?.report?.warnings_after_polish ?? 0}`, "ok");
+      } catch (err) {
+        showToast(`AI 一键成片失败：${err}`, "error");
+      } finally {
+        els.btnDirAutoEdit.disabled = false;
+      }
+    });
+
+    els.btnDirReframe?.addEventListener("click", async () => {
+      showToast("正在智能追焦重构图…");
+      try {
+        const res = await rpc("director_auto_reframe", "POST", "/director/auto-reframe", { sample_fps: 3, dynamic: true });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        showToast(`已完成智能竖屏构图（${res?.report?.clips_processed ?? 0} 镜）`, "ok");
+      } catch (err) { showToast(`重构图失败：${err}`, "error"); }
+    });
+
+    els.btnDirGrade?.addEventListener("click", async () => {
+      showToast("正在统一全片曝光与对比度…");
+      try {
+        const res = await rpc("director_auto_grade", "POST", "/director/auto-grade", { soften_seams: true });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        showToast(`已统一调色（目标 Y=${res?.report?.target_y ?? "-"}，柔化接缝 ${res?.report?.seams_softened ?? 0} 处）`, "ok");
+      } catch (err) { showToast(`自动调色失败：${err}`, "error"); }
+    });
+
+    els.btnDirBeats?.addEventListener("click", async () => {
+      showToast("正在吸附切点至音乐节拍…");
+      try {
+        const res = await rpc("director_snap_beats", "POST", "/director/snap-beats", { max_shift: 0.25, prefer_bars: true });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        showToast(`节拍吸附完成（调整 ${res?.report?.snapped_count ?? 0} 个切点）`, "ok");
+      } catch (err) { showToast(`踩点对齐失败：${err}`, "error"); }
+    });
+
+    els.btnDirPolish?.addEventListener("click", async () => {
+      showToast("正在执行导演一键精修…");
+      try {
+        const res = await rpc("director_polish_cmd", "POST", "/director/polish", { snap_beats: true, auto_reframe: false, auto_grade: true });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        showToast(`导演精修完成：告警 ${res?.report?.before_warnings ?? "-"} → ${res?.report?.after_warnings ?? "-"}`, "ok");
+      } catch (err) { showToast(`精修失败：${err}`, "error"); }
+    });
+
+    els.btnHealth?.addEventListener("click", () => {
+      if (!els.healthPopover) return;
+      renderHealthPopover();
+      els.healthPopover.classList.toggle("hidden");
+    });
+
     els.btnExport.addEventListener("click", async () => {
       els.btnExport.disabled = true;
-      showToast("正在通过 FFmpeg 导出 MP4 成片…");
+      const targetLufs = Number(els.exportLufs?.value || -16);
+      showToast(`正在通过 FFmpeg 导出 MP4 成片 (${targetLufs} LUFS)…`);
       try {
-        const res = await invoke("export_mp4", { outputPath: null });
+        const res = await rpc("export_mp4", "POST", "/export", invoke ? { outputPath: null, targetLufs } : { output_path: null, target_lufs: targetLufs });
         showToast(`导出成功：${res.output_path}`, "ok");
       } catch (err) {
         showToast(`导出失败：${err}`, "error");
@@ -1153,6 +1429,7 @@
         startSec, endSec, text,
         style: els.quickSubStyle.value,
         position: els.quickSubPos.value,
+        animation: els.quickSubAnim?.value || "karaoke_pop",
       });
       els.quickSubText.value = "";
       showToast("已添加字幕", "ok");
@@ -1264,6 +1541,13 @@
     if (invoke) {
       const initial = await invoke("get_session_snapshot");
       applySnapshot(initial, true);
+    } else if (bridgeUrl) {
+      try {
+        const initial = await rpc("get_session_snapshot", "GET", "/state", null);
+        applySnapshot(initial, true);
+      } catch (err) {
+        showToast(`连接本地预览桥失败：${err}`, "error");
+      }
     }
     requestAnimationFrame(rafLoop);
   }

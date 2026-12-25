@@ -28,6 +28,11 @@
         <button id="btn-redo" class="btn btn-sm" title="重做 (Ctrl+Y)">重做</button>
         <button id="btn-split" class="btn btn-sm" title="在播放头分割视频 (S)">分割 S</button>
         <button id="btn-quick-marker" class="btn btn-sm" title="在播放头留标记给 AI (M)">标记 M</button>
+        <button id="btn-health-badge" class="health-badge health-ok" title="点击查看剪辑质量体检">✓ 0 告警</button>
+        <select id="export-lufs" class="lufs-select" title="导出响度目标">
+          <option value="-16">-16 LUFS</option>
+          <option value="-14">-14 LUFS</option>
+        </select>
         <button id="btn-export" class="btn btn-sm btn-accent" title="导出 MP4 成片">导出 MP4</button>
       </div>
       <div class="sync-bar">
@@ -37,6 +42,7 @@
       </div>
     </header>
 
+    <div id="health-popover" class="health-popover hidden"></div>
     <div id="toast-banner" class="toast hidden"></div>
 
     <!-- Middle 3-column Studio Workspace -->
@@ -44,12 +50,49 @@
       <!-- Left Library & AI Collaboration Pane -->
       <aside class="left-pane">
         <div class="tab-bar">
-          <button class="tab-btn active" data-tab="library">素材库</button>
-          <button class="tab-btn" data-tab="pack">短剧包装</button>
-          <button class="tab-btn" data-tab="collab">AI 协作 <span id="marker-count" class="pill-mini">0</span></button>
+          <button class="tab-btn active" data-tab="director">AI 导演</button>
+          <button class="tab-btn" data-tab="library">素材库</button>
+          <button class="tab-btn" data-tab="pack">包装</button>
+          <button class="tab-btn" data-tab="collab">协作 <span id="marker-count" class="pill-mini">0</span></button>
         </div>
 
-        <div id="tab-library" class="tab-body active">
+        <div id="tab-director" class="tab-body active">
+          <div class="section-label">选择剪辑品类（9 大 AI 模板）</div>
+          <div class="genre-grid" id="genre-grid">
+            <button type="button" class="genre-card active" data-genre="explainer">深度解说</button>
+            <button type="button" class="genre-card" data-genre="tvc">品牌广告</button>
+            <button type="button" class="genre-card" data-genre="short_drama">竖屏短剧</button>
+            <button type="button" class="genre-card" data-genre="vlog">治愈 Vlog</button>
+            <button type="button" class="genre-card" data-genre="compare">硬核对比</button>
+            <button type="button" class="genre-card" data-genre="hype_montage">高燃卡点</button>
+            <button type="button" class="genre-card" data-genre="podcast_clip">播客切片</button>
+            <button type="button" class="genre-card" data-genre="documentary">人文纪录</button>
+            <button type="button" class="genre-card" data-genre="knowledge_talk">知识口播</button>
+          </div>
+          <div class="stack-form">
+            <textarea id="dir-voice-text" rows="3" placeholder="输入旁白文案（留空则仅按当前素材自动编排）…"></textarea>
+            <div class="row-2">
+              <select id="dir-voice-name">
+                <option value="zh-CN-YunjianNeural">云健 (沉稳解说)</option>
+                <option value="zh-CN-YunxiNeural">云希 (科技活力)</option>
+                <option value="zh-CN-XiaoxiaoNeural">晓晓 (播客/Vlog)</option>
+              </select>
+              <input id="dir-chapters" type="text" placeholder="章节（逗号分隔）" />
+            </div>
+            <input id="dir-bgm-path" type="text" placeholder="BGM 路径（可选，留空自动闪避现有）" />
+            <input id="dir-quote" type="text" placeholder="金句高亮 / 标题（可选）" />
+            <button id="btn-dir-auto-edit" type="button" class="btn btn-accent btn-sm btn-block">AI 一键成片</button>
+          </div>
+          <div class="section-label">一键智能助手</div>
+          <div class="assistant-grid">
+            <button id="btn-dir-reframe" type="button" class="chip-btn">智能竖屏构图</button>
+            <button id="btn-dir-grade" type="button" class="chip-btn">一键统一调色</button>
+            <button id="btn-dir-beats" type="button" class="chip-btn">自动踩点对齐</button>
+            <button id="btn-dir-polish" type="button" class="chip-btn btn-primary-outline">导演一键精修</button>
+          </div>
+        </div>
+
+        <div id="tab-library" class="tab-body">
           <div class="drop-hint-box">
             <strong>拖拽导入</strong>
             <span>直接把本地 MP4 / MOV / WAV / MP3 / .cube / .srt 拖进窗口即可入轨</span>
@@ -88,18 +131,27 @@
                 <option value="center">居中</option>
               </select>
             </div>
+            <select id="quick-sub-anim">
+              <option value="karaoke_pop">KaraokePop 卡拉OK高亮</option>
+              <option value="kinetic_pop">KineticPop 弹入</option>
+              <option value="none">无动效</option>
+            </select>
             <button type="submit" class="btn btn-primary btn-sm">添加到播放头 (+2.5s)</button>
           </form>
 
-          <div class="section-label">转场与特效</div>
+          <div class="section-label">转场与特效（v1.3）</div>
           <div class="chip-grid">
             <button class="chip-btn" data-tr="crossfade">交叉溶解</button>
             <button class="chip-btn" data-tr="zoom_in">推进缩放</button>
             <button class="chip-btn" data-tr="flash_cut">闪白转场</button>
             <button class="chip-btn" data-tr="glitch_slice">故障切片</button>
-            <button class="chip-btn" data-fx="flash_white">闪白特效</button>
+            <button class="chip-btn" data-fx="camera_impact">节拍冲击</button>
+            <button class="chip-btn" data-fx="rgb_glitch">RGB 故障</button>
+            <button class="chip-btn" data-fx="color_pulse">色彩脉冲</button>
+            <button class="chip-btn" data-fx="film_halation">胶片光晕</button>
+            <button class="chip-btn" data-fx="light_sweep">扫光转场</button>
+            <button class="chip-btn" data-fx="flash_exposure">暖光曝光</button>
             <button class="chip-btn" data-fx="shake">震屏冲击</button>
-            <button class="chip-btn" data-fx="zoom_punch">卡点缩放</button>
             <button class="chip-btn" data-fx="vignette">悬疑暗角</button>
           </div>
 
@@ -202,6 +254,7 @@
           <div class="track-header">T1 字幕/包装</div>
           <div class="track-header">V2 叠加/特效</div>
           <div class="track-header">V1 主视频</div>
+          <div class="track-header">A0 配音/环境</div>
           <div class="track-header">A1 音效 SFX</div>
           <div class="track-header">A2 配乐 BGM</div>
         </div>
@@ -212,6 +265,7 @@
             <div id="lane-text" class="track-lane lane-text"></div>
             <div id="lane-overlay" class="track-lane lane-overlay"></div>
             <div id="lane-video" class="track-lane lane-video"></div>
+            <div id="lane-beds" class="track-lane lane-beds"></div>
             <div id="lane-sfx" class="track-lane lane-sfx"></div>
             <div id="lane-bgm" class="track-lane lane-bgm"></div>
             <div id="playhead-needle" class="playhead-needle">

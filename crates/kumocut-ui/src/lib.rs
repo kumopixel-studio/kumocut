@@ -8,7 +8,10 @@ use kumocut_timeline::{ProjectPreset, TimelineProject, save_project, with_projec
 use serde_json::json;
 use tauri::{DragDropEvent, Emitter, State, WindowEvent};
 
-pub use session::{ImportReport, ImportedItem, SessionSnapshot, SharedPreviewSession, UiError};
+pub use session::{
+    ClipPropsUpdate, DirectorAutoEditReq, ImportReport, ImportedItem, SessionSnapshot,
+    SharedPreviewSession, UiError,
+};
 
 #[tauri::command]
 async fn get_session_snapshot(
@@ -320,13 +323,114 @@ async fn add_demo_clip(
 }
 
 #[tauri::command]
+async fn get_cut_audit(
+    session: State<'_, Arc<SharedPreviewSession>>,
+) -> Result<serde_json::Value, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || session.audit_cut())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn director_auto_reframe(
+    session: State<'_, Arc<SharedPreviewSession>>,
+    sample_fps: Option<f64>,
+    dynamic: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || {
+        session.run_auto_reframe(sample_fps.unwrap_or(3.0), dynamic.unwrap_or(true))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn director_auto_grade(
+    session: State<'_, Arc<SharedPreviewSession>>,
+    target_y: Option<f64>,
+    soften_seams: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || {
+        session.run_auto_grade(target_y, soften_seams.unwrap_or(true))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn director_snap_beats(
+    session: State<'_, Arc<SharedPreviewSession>>,
+    max_shift: Option<f64>,
+    prefer_bars: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || {
+        session.run_snap_beats(max_shift.unwrap_or(0.25), prefer_bars.unwrap_or(true))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn director_polish_cmd(
+    session: State<'_, Arc<SharedPreviewSession>>,
+    snap_beats: Option<bool>,
+    auto_reframe: Option<bool>,
+    auto_grade: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || {
+        session.run_director_polish(
+            snap_beats.unwrap_or(true),
+            auto_reframe.unwrap_or(false),
+            auto_grade.unwrap_or(true),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn director_auto_edit_cmd(
+    session: State<'_, Arc<SharedPreviewSession>>,
+    req: DirectorAutoEditReq,
+) -> Result<serde_json::Value, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || session.run_director_auto_edit(req))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_clip_props(
+    session: State<'_, Arc<SharedPreviewSession>>,
+    req: ClipPropsUpdate,
+) -> Result<SessionSnapshot, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || session.update_clip_props(req))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn export_mp4(
     session: State<'_, Arc<SharedPreviewSession>>,
     output_path: Option<String>,
+    target_lufs: Option<f64>,
 ) -> Result<RenderResult, String> {
     let session = Arc::clone(&session);
     let out = output_path.map(PathBuf::from);
-    tauri::async_runtime::spawn_blocking(move || session.export_mp4(out))
+    tauri::async_runtime::spawn_blocking(move || session.export_mp4_with_lufs(out, target_lufs))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())
@@ -352,6 +456,20 @@ pub fn ensure_project_exists(project_path: &Path) -> Result<bool, UiError> {
         Ok(true)
     })?;
     Ok(created)
+}
+
+pub fn launch_web_studio(project_path: &Path) -> Result<(), UiError> {
+    use std::io::Write;
+    let _ = ensure_project_exists(project_path)?;
+    let session = SharedPreviewSession::open(project_path)?;
+    let url = session
+        .ui_control_url()
+        .ok_or_else(|| UiError::Http("failed to obtain control URL".to_string()))?;
+    println!("UI_URL={url}/");
+    let _ = std::io::stdout().flush();
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
 }
 
 pub fn launch_preview_window(project_path: &Path) -> Result<(), UiError> {
@@ -441,6 +559,13 @@ pub fn launch_preview_window(project_path: &Path) -> Result<(), UiError> {
             undo_project,
             redo_project,
             add_demo_clip,
+            get_cut_audit,
+            director_auto_reframe,
+            director_auto_grade,
+            director_snap_beats,
+            director_polish_cmd,
+            director_auto_edit_cmd,
+            update_clip_props,
             export_mp4,
         ])
         .run(tauri::generate_context!())

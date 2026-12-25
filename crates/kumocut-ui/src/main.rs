@@ -2,19 +2,21 @@ use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use kumocut_ui::launch_preview_window;
+use kumocut_ui::{launch_preview_window, launch_web_studio};
 
 const DEFAULT_PROJECT_PATH: &str = "kumocut-workspace.timeline.json";
-const USAGE: &str = "Usage: kumocut-ui [--project <path/to/project.timeline.json>]";
+const USAGE: &str =
+    "Usage: kumocut-ui [--web|--headless] [--project <path/to/project.timeline.json>]";
 
 enum CliAction {
     Help,
-    Launch(PathBuf),
+    Launch { project: PathBuf, web: bool },
 }
 
 fn parse_project_arg() -> Result<CliAction, String> {
     let mut args = env::args_os().skip(1);
     let mut project: Option<PathBuf> = None;
+    let mut web = false;
 
     while let Some(arg) = args.next() {
         let s = arg.to_string_lossy();
@@ -23,6 +25,8 @@ fn parse_project_arg() -> Result<CliAction, String> {
                 .next()
                 .ok_or_else(|| format!("missing path after {s}\n{USAGE}"))?;
             project = Some(PathBuf::from(next));
+        } else if s == "--web" || s == "--headless" {
+            web = true;
         } else if s == "--help" || s == "-h" {
             return Ok(CliAction::Help);
         } else if s.starts_with('-') {
@@ -34,25 +38,31 @@ fn parse_project_arg() -> Result<CliAction, String> {
         }
     }
 
-    Ok(CliAction::Launch(
-        project.unwrap_or_else(|| PathBuf::from(DEFAULT_PROJECT_PATH)),
-    ))
+    Ok(CliAction::Launch {
+        project: project.unwrap_or_else(|| PathBuf::from(DEFAULT_PROJECT_PATH)),
+        web,
+    })
 }
 
 fn main() -> ExitCode {
-    let project_path = match parse_project_arg() {
+    let (project_path, web) = match parse_project_arg() {
         Ok(CliAction::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
         }
-        Ok(CliAction::Launch(p)) => p,
+        Ok(CliAction::Launch { project, web }) => (project, web),
         Err(msg) => {
             eprintln!("{msg}");
             return ExitCode::FAILURE;
         }
     };
 
-    if let Err(err) = launch_preview_window(&project_path) {
+    let res = if web {
+        launch_web_studio(&project_path)
+    } else {
+        launch_preview_window(&project_path)
+    };
+    if let Err(err) = res {
         eprintln!("kumocut-ui error: {err}");
         return ExitCode::FAILURE;
     }

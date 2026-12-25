@@ -527,3 +527,100 @@ fn streaming_media_range_waveform_thumb_and_nle_ops() {
     assert_eq!(reloaded.subtitle_track[0].text, "改后**爆点**");
     assert!((reloaded.subtitle_track[0].start_sec - 0.5).abs() < 1e-4);
 }
+
+#[test]
+fn v15_web_studio_static_audit_and_director_http_routes() {
+    let dir = TempDir::new().unwrap();
+    let video_path = dir.path().join("studio_clip.mp4");
+    let project_path = dir.path().join("studio.timeline.json");
+    create_synthetic_video(&video_path);
+
+    let mut project = TimelineProject::new_with_preset("v15_studio", ProjectPreset::ShortDrama9x16);
+    let cid = project
+        .add_video_clip(
+            video_path.to_string_lossy().as_ref(),
+            0.0,
+            2.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    // 1. Static AI Studio assets served directly over HTTP
+    for route in ["/", "/app.js", "/styles.css"] {
+        let addr = base.strip_prefix("http://").unwrap();
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(
+            s,
+            "GET {route} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        assert!(
+            raw.starts_with("HTTP/1.1 200") || raw.starts_with("HTTP/1.0 200"),
+            "expected 200 on {route}, got: {}",
+            raw.lines().next().unwrap_or("")
+        );
+    }
+
+    // 2. /audit/cut
+    let (code, audit) = http_request(&base, "GET", "/audit/cut", None);
+    assert_eq!(code, 200, "audit failed: {audit}");
+    assert!(audit.get("warning_count").is_some());
+
+    // 3. /director/auto-reframe, /director/auto-grade, /director/polish
+    let (rc, refr) = http_request(
+        &base,
+        "POST",
+        "/director/auto-reframe",
+        Some(r#"{"sample_fps":2,"dynamic":true}"#),
+    );
+    assert_eq!(rc, 200, "reframe failed: {refr}");
+    let (gc, gr) = http_request(
+        &base,
+        "POST",
+        "/director/auto-grade",
+        Some(r#"{"soften_seams":true}"#),
+    );
+    assert_eq!(gc, 200, "grade failed: {gr}");
+    let (pc, pol) = http_request(
+        &base,
+        "POST",
+        "/director/polish",
+        Some(r#"{"snap_beats":false,"auto_reframe":false,"auto_grade":true}"#),
+    );
+    assert_eq!(pc, 200, "polish failed: {pol}");
+
+    // 4. /clip/update persists crop/motion/speed/color
+    let body = json!({
+        "id": cid,
+        "crop_x": 0.25,
+        "motion": "handheld",
+        "speed": 1.25,
+        "brightness": 0.04,
+        "saturation": 1.15
+    })
+    .to_string();
+    let (uc, upd) = http_request(&base, "POST", "/clip/update", Some(&body));
+    assert_eq!(uc, 200, "clip update failed: {upd}");
+    let p_after = load_project(&project_path).unwrap();
+    assert!((p_after.video_track[0].crop_x - 0.25).abs() < 1e-4);
+    assert!((p_after.video_track[0].speed - 1.25).abs() < 1e-4);
+
+    // 5. /subtitle/add supports karaoke_pop
+    let (sc, sub_resp) = http_request(
+        &base,
+        "POST",
+        "/subtitle/add",
+        Some(
+            r#"{"start_sec":0.2,"end_sec":1.5,"text":"你好**世界**","style":"punch","position":"bottom","animation":"karaoke_pop"}"#,
+        ),
+    );
+    assert_eq!(sc, 200, "subtitle add failed: {sub_resp}");
+}

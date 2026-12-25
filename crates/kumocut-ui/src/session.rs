@@ -13,17 +13,20 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
 use kumocut_assets::{analyze_wav, synthesize_starter_sfx};
 use kumocut_render::{
-    AsrOptions, RenderError, RenderOptions, RenderResult, TranscriptImportBackend,
-    apply_transcript_to_project, probe_media, render_frame_rgba, render_project, transcribe_media,
+    AsrOptions, DirectorAutoEditOptions, DirectorGenre, RenderError, RenderOptions, RenderResult,
+    TranscriptImportBackend, apply_transcript_to_project, audit_cut_continuity, auto_grade_project,
+    auto_reframe_project, director_auto_edit, director_polish, probe_media, render_frame_rgba,
+    render_project, snap_timeline_to_beats, transcribe_media,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
 use kumocut_timeline::{
-    EffectKind, FitMode, LutConfig, MacroParams, OverlayKind, OverlayParams, PreviewState,
-    SubtitlePosition, SubtitleStyle, TimelineError, TimelineInspection, TimelineProject,
-    TransitionKind, WeChatTheme, apply_macro, load_or_init_preview_state, load_preview_state,
-    load_project, mutate_preview_state_locked, redo as redo_timeline, save_preview_state,
-    undo as undo_timeline, update_project_locked, with_project_lock,
+    ClipMotion, EffectKind, FitMode, LutConfig, MacroParams, OverlayKind, OverlayParams,
+    PreviewState, SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimelineError,
+    TimelineInspection, TimelineProject, TransitionKind, WeChatTheme, apply_macro,
+    load_or_init_preview_state, load_preview_state, load_project, mutate_preview_state_locked,
+    redo as redo_timeline, save_preview_state, save_project, undo as undo_timeline,
+    update_project_locked, with_project_lock,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -79,6 +82,48 @@ pub struct ImportReport {
     pub imported: Vec<ImportedItem>,
     pub errors: Vec<String>,
     pub snapshot: SessionSnapshot,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClipPropsUpdate {
+    pub id: String,
+    pub in_sec: Option<f64>,
+    pub out_sec: Option<f64>,
+    pub volume: Option<f32>,
+    pub mute: Option<bool>,
+    pub crop_x: Option<f32>,
+    pub crop_y: Option<f32>,
+    pub fit_mode: Option<String>,
+    pub motion: Option<String>,
+    pub speed: Option<f64>,
+    pub speed_end: Option<f64>,
+    pub clear_speed_end: Option<bool>,
+    pub brightness: Option<f32>,
+    pub contrast: Option<f32>,
+    pub saturation: Option<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectorAutoEditReq {
+    pub genre: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub media_paths: Vec<String>,
+    #[serde(default)]
+    pub voice_text: Option<String>,
+    #[serde(default)]
+    pub voice_name: Option<String>,
+    #[serde(default)]
+    pub bgm_path: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub subtitle_author: Option<String>,
+    #[serde(default)]
+    pub chapters: Vec<String>,
+    #[serde(default)]
+    pub quote_highlight: Option<String>,
 }
 
 type UpdateCallback = Arc<dyn Fn(&SessionSnapshot) + Send + Sync>;
@@ -378,7 +423,64 @@ impl SharedPreviewSession {
     }
 
     pub fn export_mp4(&self, output_path: Option<PathBuf>) -> Result<RenderResult, UiError> {
-        self.core.export_mp4(output_path)
+        self.core.export_mp4(output_path, None)
+    }
+
+    pub fn export_mp4_with_lufs(
+        &self,
+        output_path: Option<PathBuf>,
+        target_lufs: Option<f64>,
+    ) -> Result<RenderResult, UiError> {
+        self.core.export_mp4(output_path, target_lufs)
+    }
+
+    pub fn audit_cut(&self) -> Result<serde_json::Value, UiError> {
+        self.core.audit_cut()
+    }
+
+    pub fn run_auto_reframe(
+        &self,
+        sample_fps: f64,
+        dynamic: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        self.core.run_auto_reframe(sample_fps, dynamic, false)
+    }
+
+    pub fn run_auto_grade(
+        &self,
+        target_y: Option<f64>,
+        soften_seams: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        self.core.run_auto_grade(target_y, soften_seams, false)
+    }
+
+    pub fn run_snap_beats(
+        &self,
+        max_shift: f64,
+        prefer_bars: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        self.core.run_snap_beats(max_shift, prefer_bars, false)
+    }
+
+    pub fn run_director_polish(
+        &self,
+        snap_beats: bool,
+        auto_reframe: bool,
+        auto_grade: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        self.core
+            .run_director_polish(snap_beats, auto_reframe, auto_grade, false)
+    }
+
+    pub fn run_director_auto_edit(
+        &self,
+        req: DirectorAutoEditReq,
+    ) -> Result<serde_json::Value, UiError> {
+        self.core.run_director_auto_edit(req, false)
+    }
+
+    pub fn update_clip_props(&self, req: ClipPropsUpdate) -> Result<SessionSnapshot, UiError> {
+        self.core.update_clip_props(req, false)
     }
 }
 
@@ -1397,6 +1499,39 @@ impl SessionCore {
                 duration_sec,
                 intensity: 0.55,
             },
+            "glow_bloom" | "glow-bloom" => EffectKind::GlowBloom {
+                duration_sec,
+                intensity: 0.45,
+            },
+            "whip_blur" | "whip-blur" => EffectKind::WhipBlur {
+                duration_sec,
+                strength: 22.0,
+            },
+            "flash_exposure" | "flash-exposure" => EffectKind::FlashExposure {
+                duration_sec,
+                intensity: 0.72,
+            },
+            "light_sweep" | "light-sweep" => EffectKind::LightSweep {
+                duration_sec,
+                intensity: 0.42,
+                angle_deg: 25.0,
+            },
+            "film_halation" | "film-halation" => EffectKind::FilmHalation {
+                duration_sec,
+                intensity: 0.30,
+            },
+            "rgb_glitch" | "rgb-glitch" => EffectKind::RgbGlitch {
+                duration_sec,
+                intensity: 9.0,
+            },
+            "camera_impact" | "camera-impact" => EffectKind::CameraImpact {
+                duration_sec,
+                intensity: 0.10,
+            },
+            "color_pulse" | "color-pulse" => EffectKind::ColorPulse {
+                duration_sec,
+                intensity: 0.38,
+            },
             other => {
                 return Err(UiError::Timeline(TimelineError::InvalidParam(format!(
                     "unsupported quick effect: {other}"
@@ -1530,7 +1665,11 @@ impl SessionCore {
         Ok(report)
     }
 
-    fn export_mp4(&self, output_path: Option<PathBuf>) -> Result<RenderResult, UiError> {
+    fn export_mp4(
+        &self,
+        output_path: Option<PathBuf>,
+        target_lufs: Option<f64>,
+    ) -> Result<RenderResult, UiError> {
         let project = with_project_lock(&self.project_path, || load_project(&self.project_path))?;
         let out_path = output_path.unwrap_or_else(|| {
             let stem = self
@@ -1546,8 +1685,239 @@ impl SessionCore {
                 .unwrap_or_else(|| Path::new("."));
             parent.join(format!("{clean}.out.mp4"))
         });
-        let result = render_project(&project, &RenderOptions::new(out_path))?;
+        let mut opts = RenderOptions::new(out_path);
+        opts.target_lufs = target_lufs.or(Some(-16.0));
+        let result = render_project(&project, &opts)?;
         Ok(result)
+    }
+
+    fn audit_cut(&self) -> Result<serde_json::Value, UiError> {
+        let project = with_project_lock(&self.project_path, || load_project(&self.project_path))?;
+        let report = audit_cut_continuity(&project, None)?;
+        let warning_count = report.cut_jumps.iter().filter(|j| j.warning).count()
+            + report.pacing_warnings.len()
+            + report.subtitle_warnings.len()
+            + report.probe_warnings.len();
+        Ok(serde_json::json!({
+            "warning_count": warning_count,
+            "report": report,
+        }))
+    }
+
+    fn run_auto_reframe(
+        &self,
+        sample_fps: f64,
+        dynamic: bool,
+        emit_event: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let mut rep_opt = None;
+        update_project_locked(&self.project_path, "ui", |project| {
+            let r = auto_reframe_project(project, sample_fps, dynamic)
+                .map_err(|e| TimelineError::InvalidParam(e.to_string()))?;
+            rep_opt = Some(r);
+            Ok(())
+        })?;
+        let snap = self.reload_metadata_only(emit_event)?;
+        Ok(serde_json::json!({ "report": rep_opt, "snapshot": snap }))
+    }
+
+    fn run_auto_grade(
+        &self,
+        target_y: Option<f64>,
+        soften_seams: bool,
+        emit_event: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let mut rep_opt = None;
+        update_project_locked(&self.project_path, "ui", |project| {
+            let r = auto_grade_project(project, target_y, soften_seams)
+                .map_err(|e| TimelineError::InvalidParam(e.to_string()))?;
+            rep_opt = Some(r);
+            Ok(())
+        })?;
+        let snap = self.reload_metadata_only(emit_event)?;
+        Ok(serde_json::json!({ "report": rep_opt, "snapshot": snap }))
+    }
+
+    fn run_snap_beats(
+        &self,
+        max_shift: f64,
+        prefer_bars: bool,
+        emit_event: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let mut rep_opt = None;
+        update_project_locked(&self.project_path, "ui", |project| {
+            let Some(bgm) = project.bgm_track.first().cloned() else {
+                return Err(TimelineError::InvalidParam(
+                    "project has no BGM track to snap beats against".to_string(),
+                ));
+            };
+            let r = snap_timeline_to_beats(
+                project,
+                Path::new(&bgm.source),
+                bgm.source_in_sec,
+                max_shift,
+                prefer_bars,
+            )
+            .map_err(|e| TimelineError::InvalidParam(e.to_string()))?;
+            rep_opt = Some(r);
+            Ok(())
+        })?;
+        let snap = self.reload_metadata_only(emit_event)?;
+        Ok(serde_json::json!({ "report": rep_opt, "snapshot": snap }))
+    }
+
+    fn run_director_polish(
+        &self,
+        snap_beats: bool,
+        auto_reframe: bool,
+        auto_grade: bool,
+        emit_event: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let mut rep_opt = None;
+        update_project_locked(&self.project_path, "ui", |project| {
+            let r = director_polish(project, snap_beats, auto_reframe, auto_grade)
+                .map_err(|e| TimelineError::InvalidParam(e.to_string()))?;
+            rep_opt = Some(r);
+            Ok(())
+        })?;
+        let snap = self.reload_metadata_only(emit_event)?;
+        Ok(serde_json::json!({ "report": rep_opt, "snapshot": snap }))
+    }
+
+    fn run_director_auto_edit(
+        &self,
+        req: DirectorAutoEditReq,
+        emit_event: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let genre: DirectorGenre = req.genre.parse().map_err(|e: String| UiError::Http(e))?;
+        let existing_media: Vec<PathBuf> = if req.media_paths.is_empty() {
+            let cur = with_project_lock(&self.project_path, || load_project(&self.project_path))?;
+            let mut seen = Vec::new();
+            for c in cur.video_track {
+                let p = PathBuf::from(&c.source);
+                if p.exists() && !seen.contains(&p) {
+                    seen.push(p);
+                }
+            }
+            seen
+        } else {
+            req.media_paths.into_iter().map(PathBuf::from).collect()
+        };
+        if existing_media.is_empty() {
+            return Err(UiError::Http(
+                "no media paths provided and current timeline has no existing clips".to_string(),
+            ));
+        }
+        let work_dir = self
+            .project_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let opts = DirectorAutoEditOptions {
+            project_name: req.name.unwrap_or_else(|| "ai-director-studio".to_string()),
+            genre,
+            media_paths: existing_media,
+            voice_text: req.voice_text,
+            voice_name: req.voice_name,
+            voice_rate: None,
+            bgm_path: req
+                .bgm_path
+                .filter(|s| !s.trim().is_empty())
+                .map(PathBuf::from),
+            bgm_source_in_sec: 0.0,
+            title: req.title,
+            subtitle_author: req.subtitle_author,
+            chapters: req.chapters,
+            quote_highlight: req.quote_highlight,
+            target_duration_sec: None,
+            work_dir,
+            allow_offline_tts: true,
+        };
+        let (new_proj, report) = director_auto_edit(&opts)?;
+        with_project_lock(&self.project_path, || {
+            save_project(&self.project_path, &new_proj)?;
+            let _ = mutate_preview_state_locked(&self.project_path, "ui", |ps| {
+                ps.render_dirty = true;
+                Ok(())
+            })?;
+            Ok(())
+        })?;
+        let snap = self.reload_and_render(emit_event)?;
+        Ok(serde_json::json!({ "report": report, "snapshot": snap }))
+    }
+
+    fn update_clip_props(
+        &self,
+        req: ClipPropsUpdate,
+        emit_event: bool,
+    ) -> Result<SessionSnapshot, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        update_project_locked(&self.project_path, "ui", |project| {
+            let clip = project
+                .video_track
+                .iter_mut()
+                .find(|c| c.id == req.id)
+                .ok_or_else(|| TimelineError::ItemNotFound(req.id.clone()))?;
+            if let Some(v) = req.in_sec {
+                clip.in_sec = v.max(0.0);
+            }
+            if let Some(v) = req.out_sec {
+                clip.out_sec = v.max(clip.in_sec + 0.05);
+            }
+            if let Some(v) = req.volume {
+                clip.volume = v.max(0.0);
+            }
+            if let Some(v) = req.mute {
+                clip.mute = v;
+            }
+            if let Some(v) = req.crop_x {
+                clip.crop_x = v.clamp(-1.0, 1.0);
+            }
+            if let Some(v) = req.crop_y {
+                clip.crop_y = v.clamp(-1.0, 1.0);
+            }
+            if let Some(fm) = req.fit_mode.as_deref() {
+                clip.fit_mode = match fm {
+                    "contain" => FitMode::Contain,
+                    "blur_fill" | "blur-fill" => FitMode::BlurFill,
+                    _ => FitMode::Cover,
+                };
+            }
+            if let Some(m) = req.motion.as_deref() {
+                clip.motion = match m {
+                    "slow_zoom_in" | "slow-zoom-in" => ClipMotion::SlowZoomIn,
+                    "slow_zoom_out" | "slow-zoom-out" => ClipMotion::SlowZoomOut,
+                    "handheld" => ClipMotion::Handheld,
+                    "zoom_punch_in" | "zoom-punch-in" => ClipMotion::ZoomPunchIn,
+                    _ => ClipMotion::None,
+                };
+            }
+            if let Some(s) = req.speed {
+                clip.speed = s.clamp(0.25, 4.0);
+            }
+            if req.clear_speed_end.unwrap_or(false) {
+                clip.speed_end = None;
+            } else if let Some(se) = req.speed_end {
+                clip.speed_end = Some(se.clamp(0.25, 4.0));
+            }
+            if let Some(b) = req.brightness {
+                clip.brightness = b.clamp(-0.5, 0.5);
+            }
+            if let Some(c) = req.contrast {
+                clip.contrast = c.clamp(0.5, 2.0);
+            }
+            if let Some(s) = req.saturation {
+                clip.saturation = s.clamp(0.0, 2.0);
+            }
+            Ok(())
+        })?;
+        self.reload_metadata_only(emit_event)
     }
 
     fn get_or_compute_waveform(&self, path: &Path, bars: usize) -> Result<Vec<f32>, UiError> {
@@ -1729,6 +2099,32 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                         Response::from_data(Vec::new()).with_status_code(StatusCode(204)),
                     );
                     let _ = request.respond(resp);
+                    continue;
+                }
+
+                // Serve bundled AI Studio UI assets directly over HTTP for `--web` browser mode.
+                if method == Method::Get
+                    && matches!(
+                        path.as_str(),
+                        "/" | "/index.html" | "/app.js" | "/styles.css"
+                    )
+                {
+                    let (body_str, content_type) = match path.as_str() {
+                        "/" | "/index.html" => {
+                            (include_str!("../ui/index.html"), "text/html; charset=utf-8")
+                        }
+                        "/app.js" => (
+                            include_str!("../ui/app.js"),
+                            "application/javascript; charset=utf-8",
+                        ),
+                        _ => (include_str!("../ui/styles.css"), "text/css; charset=utf-8"),
+                    };
+                    let mut resp = Response::from_data(body_str.as_bytes().to_vec())
+                        .with_status_code(StatusCode(200));
+                    if let Ok(hdr) = Header::from_bytes("Content-Type", content_type) {
+                        resp = resp.with_header(hdr);
+                    }
+                    let _ = request.respond(add_cors_headers(resp));
                     continue;
                 }
 
@@ -1951,6 +2347,281 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                         let val = serde_json::to_value(&snap)
                             .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }));
                         json_response(200, &val)
+                    }
+                    (Method::Get, "/audit/cut") => match core.audit_cut() {
+                        Ok(val) => json_response(200, &val),
+                        Err(err) => json_response(
+                            500,
+                            &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                        ),
+                    },
+                    (Method::Post, "/director/auto-reframe") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let fps = v.get("sample_fps").and_then(|x| x.as_f64()).unwrap_or(3.0);
+                        let dyn_kf = v.get("dynamic").and_then(|x| x.as_bool()).unwrap_or(true);
+                        match core.run_auto_reframe(fps, dyn_kf, true) {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/auto-grade") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let ty = v.get("target_y").and_then(|x| x.as_f64());
+                        let soften = v
+                            .get("soften_seams")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(true);
+                        match core.run_auto_grade(ty, soften, true) {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/snap-beats") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let ms = v.get("max_shift").and_then(|x| x.as_f64()).unwrap_or(0.25);
+                        let pb = v
+                            .get("prefer_bars")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(true);
+                        match core.run_snap_beats(ms, pb, true) {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/polish") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let sb = v
+                            .get("snap_beats")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(true);
+                        let ar = v
+                            .get("auto_reframe")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false);
+                        let ag = v
+                            .get("auto_grade")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(true);
+                        match core.run_director_polish(sb, ar, ag, true) {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/auto-edit") => {
+                        match serde_json::from_str::<DirectorAutoEditReq>(&body) {
+                            Ok(req) => match core.run_director_auto_edit(req, true) {
+                                Ok(val) => json_response(200, &val),
+                                Err(err) => json_response(
+                                    400,
+                                    &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/undo") => match core.undo(true) {
+                        Ok(snap) => {
+                            json_response(200, &serde_json::to_value(&snap).unwrap_or_default())
+                        }
+                        Err(err) => json_response(
+                            400,
+                            &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                        ),
+                    },
+                    (Method::Post, "/redo") => match core.redo(true) {
+                        Ok(snap) => {
+                            json_response(200, &serde_json::to_value(&snap).unwrap_or_default())
+                        }
+                        Err(err) => json_response(
+                            400,
+                            &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                        ),
+                    },
+                    (Method::Post, "/split") => match core.split_at_playhead(true) {
+                        Ok(snap) => {
+                            json_response(200, &serde_json::to_value(&snap).unwrap_or_default())
+                        }
+                        Err(err) => json_response(
+                            400,
+                            &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                        ),
+                    },
+                    (Method::Post, "/clip/update") => {
+                        match serde_json::from_str::<ClipPropsUpdate>(&body) {
+                            Ok(req) => match core.update_clip_props(req, true) {
+                                Ok(snap) => json_response(
+                                    200,
+                                    &serde_json::to_value(&snap).unwrap_or_default(),
+                                ),
+                                Err(err) => json_response(
+                                    400,
+                                    &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/subtitle/add") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let start_sec = v.get("start_sec").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        let end_sec = v
+                            .get("end_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(start_sec + 2.5);
+                        let text = v
+                            .get("text")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let style = v.get("style").and_then(|x| x.as_str()).map(String::from);
+                        let pos = v.get("position").and_then(|x| x.as_str()).map(String::from);
+                        let anim = v.get("animation").and_then(|x| x.as_str());
+                        let mut res =
+                            core.add_quick_subtitle(start_sec, end_sec, text, style, pos, true);
+                        if res.is_ok()
+                            && let Some(a_str) = anim
+                        {
+                            let parsed_anim = match a_str {
+                                "karaoke_pop" | "karaoke-pop" => SubtitleAnimation::KaraokePop,
+                                "kinetic_pop" | "kinetic-pop" => SubtitleAnimation::KineticPop,
+                                "cinema_tracking" | "cinema-tracking" => {
+                                    SubtitleAnimation::CinemaTracking
+                                }
+                                "glow_reveal" | "glow-reveal" => SubtitleAnimation::GlowReveal,
+                                "slide_up" | "slide-up" => SubtitleAnimation::SlideUp,
+                                "typewriter" => SubtitleAnimation::Typewriter,
+                                _ => SubtitleAnimation::None,
+                            };
+                            let _ = update_project_locked(&core.project_path, "ui", |p| {
+                                if let Some(last) = p.subtitle_track.last_mut() {
+                                    last.animation = parsed_anim;
+                                }
+                                Ok(())
+                            });
+                            res = core.reload_metadata_only(true);
+                        }
+                        match res {
+                            Ok(snap) => {
+                                json_response(200, &serde_json::to_value(&snap).unwrap_or_default())
+                            }
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/effect/add") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let kind = v
+                            .get("kind")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("flash_white")
+                            .to_string();
+                        let start_sec = v.get("start_sec").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        let dur = v
+                            .get("duration_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.25);
+                        match core.add_quick_effect(kind, start_sec, dur, true) {
+                            Ok(snap) => {
+                                json_response(200, &serde_json::to_value(&snap).unwrap_or_default())
+                            }
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/transition/add") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let idx = v
+                            .get("after_clip_index")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0) as usize;
+                        let kind = v
+                            .get("kind")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("crossfade")
+                            .to_string();
+                        let dur = v
+                            .get("duration_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.4);
+                        match core.add_quick_transition(idx, kind, dur, true) {
+                            Ok(snap) => {
+                                json_response(200, &serde_json::to_value(&snap).unwrap_or_default())
+                            }
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/demo-clip") => match core.add_demo_clip() {
+                        Ok(rep) => {
+                            json_response(200, &serde_json::to_value(&rep).unwrap_or_default())
+                        }
+                        Err(err) => json_response(
+                            400,
+                            &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                        ),
+                    },
+                    (Method::Post, "/remove") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                        match core.remove_item(id, true) {
+                            Ok(snap) => {
+                                json_response(200, &serde_json::to_value(&snap).unwrap_or_default())
+                            }
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/export") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let out = v
+                            .get("output_path")
+                            .and_then(|x| x.as_str())
+                            .map(PathBuf::from);
+                        let lufs = v.get("target_lufs").and_then(|x| x.as_f64());
+                        match core.export_mp4(out, lufs) {
+                            Ok(res) => {
+                                json_response(200, &serde_json::to_value(&res).unwrap_or_default())
+                            }
+                            Err(err) => json_response(
+                                500,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
                     }
                     (Method::Post, "/seek") => {
                         #[derive(Deserialize)]
