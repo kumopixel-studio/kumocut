@@ -314,6 +314,47 @@ fn parse_first_float(raw: &str) -> Option<f64> {
     tok.parse::<f64>().ok()
 }
 
+/// Snaps a timestamp to the nearest detected cut boundary (or `0.0`) when within `tolerance_sec`.
+pub fn snap_time_to_cuts(time_sec: f64, cuts_sec: &[f64], tolerance_sec: f64) -> f64 {
+    let tol = tolerance_sec.max(0.0);
+    if tol <= 0.0 {
+        return time_sec;
+    }
+    let mut best = time_sec;
+    let mut best_dist = tol + f64::EPSILON;
+
+    if (time_sec - 0.0).abs() <= tol && (time_sec - 0.0).abs() < best_dist {
+        best = 0.0;
+        best_dist = time_sec.abs();
+    }
+
+    for &cut in cuts_sec {
+        let dist = (cut - time_sec).abs();
+        if dist <= tol && dist < best_dist {
+            best = cut;
+            best_dist = dist;
+        }
+    }
+    round3(best)
+}
+
+/// Snaps `[in_sec, out_sec]` endpoints independently to the nearest cut boundaries
+/// within `tolerance_sec`. Falls back to the original range if snapping would collapse it.
+pub fn snap_range_to_cuts(
+    in_sec: f64,
+    out_sec: f64,
+    cuts_sec: &[f64],
+    tolerance_sec: f64,
+) -> (f64, f64) {
+    let s = snap_time_to_cuts(in_sec, cuts_sec, tolerance_sec);
+    let e = snap_time_to_cuts(out_sec, cuts_sec, tolerance_sec);
+    if e > s + 0.05 {
+        (s, e)
+    } else {
+        (in_sec, out_sec)
+    }
+}
+
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }

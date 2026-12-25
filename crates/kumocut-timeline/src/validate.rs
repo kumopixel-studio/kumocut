@@ -68,6 +68,29 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
                 ),
             });
         }
+        if !clip.audio_lead_sec.is_finite()
+            || clip.audio_lead_sec < 0.0
+            || !clip.audio_lag_sec.is_finite()
+            || clip.audio_lag_sec < 0.0
+        {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(clip.id.clone()),
+                message: format!(
+                    "invalid audio overlap: audio_lead_sec={} audio_lag_sec={} (must be finite and >= 0)",
+                    clip.audio_lead_sec, clip.audio_lag_sec
+                ),
+            });
+        } else if clip.audio_lead_sec > clip.in_sec + 1e-6 {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Warning,
+                item_id: Some(clip.id.clone()),
+                message: format!(
+                    "audio_lead_sec ({:.3}s) exceeds clip in_sec ({:.3}s); will clamp to in_sec during render",
+                    clip.audio_lead_sec, clip.in_sec
+                ),
+            });
+        }
         if !Path::new(&clip.source).exists() {
             issues.push(ValidationIssue {
                 severity: IssueSeverity::Warning,

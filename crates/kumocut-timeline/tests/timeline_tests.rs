@@ -776,3 +776,73 @@ fn nle_trim_move_update_subtitle_and_cjk_ass_style() {
         "expected crisp white base color on Punch style"
     );
 }
+
+#[test]
+fn jl_cut_audio_overlap_ops_split_and_validation() {
+    let mut p = TimelineProject::new_with_preset("jl_test", ProjectPreset::ShortDrama9x16);
+    let v1 = p
+        .add_video_clip("a.mp4", 1.0, 6.0, 1.0, false, FitMode::Cover)
+        .unwrap();
+    let v2 = p
+        .add_video_clip("b.mp4", 0.5, 4.5, 1.0, false, FitMode::Cover)
+        .unwrap();
+
+    p.set_clip_audio_overlap(&v1, 0.2, 0.35).unwrap();
+    p.set_clip_audio_overlap(&v2, 0.4, 0.1).unwrap();
+    let insp = p.inspect();
+    assert!((insp.video_clips[0].audio_lead_sec - 0.2).abs() < 1e-6);
+    assert!((insp.video_clips[0].audio_lag_sec - 0.35).abs() < 1e-6);
+    assert!((insp.video_clips[1].audio_lead_sec - 0.4).abs() < 1e-6);
+    assert!((insp.video_clips[1].audio_lag_sec - 0.1).abs() < 1e-6);
+
+    // Invalid negative overlap rejected
+    assert!(p.set_clip_audio_overlap(&v1, -0.1, 0.0).is_err());
+    assert!(p.set_clip_audio_overlap(&v1, 0.0, f64::NAN).is_err());
+    assert!(p.set_clip_audio_overlap("missing", 0.1, 0.1).is_err());
+
+    // Splitting clears internal audio overlaps so audio is not doubled
+    let (left, right) = p.split_video_clip(&v1, 2.0).unwrap();
+    let split_insp = p.inspect();
+    let left_span = split_insp
+        .video_clips
+        .iter()
+        .find(|c| c.id == left)
+        .unwrap();
+    let right_span = split_insp
+        .video_clips
+        .iter()
+        .find(|c| c.id == right)
+        .unwrap();
+    assert!((left_span.audio_lead_sec - 0.2).abs() < 1e-6);
+    assert!((left_span.audio_lag_sec - 0.0).abs() < 1e-6);
+    assert!((right_span.audio_lead_sec - 0.0).abs() < 1e-6);
+    assert!((right_span.audio_lag_sec - 0.35).abs() < 1e-6);
+
+    // Validation warns when audio_lead_sec > in_sec and errors on negative values
+    p.set_clip_audio_overlap(&v2, 0.8, 0.0).unwrap();
+    let issues = validate_project(&p);
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.severity == IssueSeverity::Warning && i.item_id.as_deref() == Some("v2"))
+    );
+
+    p.video_track.last_mut().unwrap().audio_lag_sec = -0.2;
+    let issues_err = validate_project(&p);
+    assert!(
+        issues_err
+            .iter()
+            .any(|i| i.severity == IssueSeverity::Error && i.item_id.as_deref() == Some("v2"))
+    );
+
+    // Backwards-compatible serde default when fields are omitted
+    let legacy_json = serde_json::json!({
+        "id": "v9",
+        "source": "legacy.mp4",
+        "in_sec": 0.0,
+        "out_sec": 3.0
+    });
+    let clip: kumocut_timeline::VideoClip = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(clip.audio_lead_sec, 0.0);
+    assert_eq!(clip.audio_lag_sec, 0.0);
+}

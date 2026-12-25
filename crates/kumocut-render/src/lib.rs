@@ -16,7 +16,7 @@ pub use asr::{
 pub use audit::{AudioAuditReport, SilentSpan, audit_audio};
 pub use autocut::{
     AutoCutMode, SceneCutReport, SilenceCutReport, TimeRange, auto_cut_into_project,
-    detect_scene_cuts, detect_silence_gaps,
+    detect_scene_cuts, detect_silence_gaps, snap_range_to_cuts, snap_time_to_cuts,
 };
 pub use ffmpeg::{
     RenderError, ensure_ffmpeg, ensure_ffprobe, escape_ffmpeg_filter_path, find_default_font,

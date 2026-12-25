@@ -149,6 +149,12 @@ pub struct VideoClip {
     pub mute: bool,
     #[serde(default)]
     pub fit_mode: FitMode,
+    /// J-Cut: start this clip's audio before its visual cut (in seconds, >= 0).
+    #[serde(default)]
+    pub audio_lead_sec: f64,
+    /// L-Cut: extend this clip's audio past its visual cut (in seconds, >= 0).
+    #[serde(default)]
+    pub audio_lag_sec: f64,
     #[serde(default)]
     pub keyframes: Vec<Keyframe>,
 }

@@ -18,7 +18,7 @@ use kumocut_render::{
     TranscriptImportBackend, WhisperCliBackend, analyze_video, apply_transcript_to_project,
     audit_audio, auto_cut_into_project, detect_scene_cuts, detect_silence_gaps,
     download_whisper_model, ensure_ffmpeg, generate_contact_sheet, probe_media, render_project,
-    transcribe_media, whisper_model_path,
+    snap_range_to_cuts, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     BlendMode, ChromaKeyConfig, DuckingParams, EasingKind, EffectKind, FancyCaptionPreset, FitMode,
@@ -528,10 +528,49 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let volume = opt_f64(args, "volume").unwrap_or(1.0) as f32;
             let mute = opt_bool(args, "mute", false);
             let fit_mode = parse_fit_mode(opt_str(args, "fit_mode"))?;
+            let audio_lead_sec = opt_f64(args, "audio_lead_sec").unwrap_or(0.0);
+            let audio_lag_sec = opt_f64(args, "audio_lag_sec").unwrap_or(0.0);
+            let snap_cuts = opt_bool(args, "snap_cuts", false);
+            let snap_threshold = opt_f64(args, "snap_threshold").unwrap_or(0.25);
+            let snap_tolerance_sec = opt_f64(args, "snap_tolerance_sec").unwrap_or(0.40);
+            let (eff_in, eff_out) = if snap_cuts {
+                let report = detect_scene_cuts(Path::new(&source), snap_threshold)?;
+                snap_range_to_cuts(in_sec, out_sec, &report.cuts_sec, snap_tolerance_sec)
+            } else {
+                (in_sec, out_sec)
+            };
             let (id, inspection) = mutate_project(project_path, |p| {
-                Ok(p.add_video_clip(source, in_sec, out_sec, volume, mute, fit_mode)?)
+                let id = p.add_video_clip(source, eff_in, eff_out, volume, mute, fit_mode)?;
+                if audio_lead_sec > 0.0 || audio_lag_sec > 0.0 {
+                    p.set_clip_audio_overlap(&id, audio_lead_sec, audio_lag_sec)?;
+                }
+                Ok(id)
             })?;
-            Ok(json!({ "added_id": id, "timeline": inspection }))
+            Ok(json!({
+                "added_id": id,
+                "in_sec": eff_in,
+                "out_sec": eff_out,
+                "snapped": snap_cuts,
+                "audio_lead_sec": audio_lead_sec,
+                "audio_lag_sec": audio_lag_sec,
+                "timeline": inspection
+            }))
+        }
+        "timeline_set_audio_overlap" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let id = req_str(args, "id")?;
+            let audio_lead_sec = opt_f64(args, "audio_lead_sec").unwrap_or(0.0);
+            let audio_lag_sec = opt_f64(args, "audio_lag_sec").unwrap_or(0.0);
+            let (_, inspection) = mutate_project(project_path, |p| {
+                p.set_clip_audio_overlap(id, audio_lead_sec, audio_lag_sec)?;
+                Ok(())
+            })?;
+            Ok(json!({
+                "updated_id": id,
+                "audio_lead_sec": audio_lead_sec,
+                "audio_lag_sec": audio_lag_sec,
+                "timeline": inspection
+            }))
         }
         "timeline_split_clip" => {
             let project_path = Path::new(req_str(args, "project")?);
@@ -1251,7 +1290,7 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "timeline_add_clip",
-            "description": "Append a video clip segment to the sequential video track.",
+            "description": "Append a video clip segment to the sequential video track with optional scene-cut snapping and J-Cut/L-Cut audio overlap.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1261,9 +1300,28 @@ fn tool_definitions() -> Value {
                     "out_sec": { "type": "number" },
                     "volume": { "type": "number" },
                     "mute": { "type": "boolean" },
-                    "fit_mode": { "type": "string", "enum": ["cover", "contain"] }
+                    "fit_mode": { "type": "string", "enum": ["cover", "contain"] },
+                    "audio_lead_sec": { "type": "number" },
+                    "audio_lag_sec": { "type": "number" },
+                    "snap_cuts": { "type": "boolean" },
+                    "snap_threshold": { "type": "number" },
+                    "snap_tolerance_sec": { "type": "number" }
                 },
                 "required": ["project", "source", "in_sec", "out_sec"]
+            }
+        }),
+        json!({
+            "name": "timeline_set_audio_overlap",
+            "description": "Configure J-Cut (audio_lead_sec) and L-Cut (audio_lag_sec) audio overlaps on an existing video clip.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "id": { "type": "string" },
+                    "audio_lead_sec": { "type": "number" },
+                    "audio_lag_sec": { "type": "number" }
+                },
+                "required": ["project", "id"]
             }
         }),
         json!({

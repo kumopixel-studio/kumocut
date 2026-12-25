@@ -22,7 +22,7 @@ use kumocut_render::{
     TranscriptImportBackend, WhisperCliBackend, analyze_video, apply_transcript_to_project,
     audit_audio, auto_cut_into_project, detect_scene_cuts, detect_silence_gaps,
     download_whisper_model, ensure_ffmpeg, generate_contact_sheet, probe_media, render_project,
-    transcribe_media, whisper_model_path,
+    snap_range_to_cuts, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     BlendMode, ChromaKeyConfig, DuckingParams, EasingKind, EffectKind, FancyCaptionPreset, FitMode,
@@ -534,6 +534,25 @@ enum TimelineCommands {
         mute: bool,
         #[arg(long, value_enum, default_value_t = CliFitMode::Cover)]
         fit_mode: CliFitMode,
+        #[arg(long, default_value_t = 0.0)]
+        audio_lead: f64,
+        #[arg(long, default_value_t = 0.0)]
+        audio_lag: f64,
+        #[arg(long)]
+        snap_cuts: bool,
+        #[arg(long, default_value_t = 0.25)]
+        snap_threshold: f64,
+        #[arg(long, default_value_t = 0.40)]
+        snap_tolerance: f64,
+    },
+    SetAudioOverlap {
+        project: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long, default_value_t = 0.0)]
+        audio_lead: f64,
+        #[arg(long, default_value_t = 0.0)]
+        audio_lag: f64,
     },
     Split {
         project: PathBuf,
@@ -1266,12 +1285,58 @@ fn main() -> Result<()> {
                 volume,
                 mute,
                 fit_mode,
+                audio_lead,
+                audio_lag,
+                snap_cuts,
+                snap_threshold,
+                snap_tolerance,
             } => {
+                let (eff_in, eff_out) = if snap_cuts {
+                    let report = detect_scene_cuts(Path::new(&source), snap_threshold)?;
+                    snap_range_to_cuts(in_sec, out_sec, &report.cuts_sec, snap_tolerance)
+                } else {
+                    (in_sec, out_sec)
+                };
                 let (id, p) = mutate_and_save(&project, |p| {
-                    Ok(p.add_video_clip(source, in_sec, out_sec, volume, mute, fit_mode.into())?)
+                    let id =
+                        p.add_video_clip(source, eff_in, eff_out, volume, mute, fit_mode.into())?;
+                    if audio_lead > 0.0 || audio_lag > 0.0 {
+                        p.set_clip_audio_overlap(&id, audio_lead, audio_lag)?;
+                    }
+                    Ok(id)
                 })?;
-                let payload = json!({ "added_id": id, "timeline": p.inspect() });
+                let payload = json!({
+                    "added_id": id,
+                    "in_sec": eff_in,
+                    "out_sec": eff_out,
+                    "snapped": snap_cuts,
+                    "audio_lead_sec": audio_lead,
+                    "audio_lag_sec": audio_lag,
+                    "timeline": p.inspect()
+                });
                 emit(json_mode, &payload, &format!("Added video clip {id}"))?;
+            }
+            TimelineCommands::SetAudioOverlap {
+                project,
+                id,
+                audio_lead,
+                audio_lag,
+            } => {
+                let (_, p) = mutate_and_save(&project, |p| {
+                    p.set_clip_audio_overlap(&id, audio_lead, audio_lag)?;
+                    Ok(())
+                })?;
+                let payload = json!({
+                    "updated_id": id,
+                    "audio_lead_sec": audio_lead,
+                    "audio_lag_sec": audio_lag,
+                    "timeline": p.inspect()
+                });
+                emit(
+                    json_mode,
+                    &payload,
+                    &format!("Updated audio overlap for {id}"),
+                )?;
             }
             TimelineCommands::Split {
                 project,

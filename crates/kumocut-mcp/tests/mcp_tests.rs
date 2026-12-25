@@ -154,7 +154,7 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 36);
+    assert_eq!(tools.len(), 37);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     let expected_original_18 = [
@@ -196,6 +196,7 @@ fn mcp_initialize_list_and_tool_roundtrip() {
         "media_detect_silence",
         "media_detect_scenes",
         "timeline_auto_cut",
+        "timeline_set_audio_overlap",
         "asset_split_variations",
         "pack_install",
         "preview_state_get",
@@ -252,6 +253,7 @@ fn mcp_timeline_editing_macros_effects_and_atomic_undo() {
         json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"timeline_add_effect","arguments":{"project":proj,"kind":"chromatic_aberration","start_sec":1.5,"duration_sec":0.2}}}),
         json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"timeline_add_effect","arguments":{"project":proj,"kind":"grayscale","start_sec":2.0,"duration_sec":0.5}}}),
         json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"timeline_add_effect","arguments":{"project":proj,"kind":"blur","start_sec":2.5,"duration_sec":0.4,"radius":8.0}}}),
+        json!({"jsonrpc":"2.0","id":23,"method":"tools/call","params":{"name":"timeline_set_audio_overlap","arguments":{"project":proj,"id":"v2","audio_lead_sec":0.25,"audio_lag_sec":0.1}}}),
     ];
 
     let resps = call_mcp(&setup_reqs);
@@ -259,7 +261,9 @@ fn mcp_timeline_editing_macros_effects_and_atomic_undo() {
         assert_eq!(r["result"]["isError"], false, "failed response: {r}");
     }
 
-    let before_macro = parse_tool_payload(&resps[21])["timeline"].clone();
+    let before_macro = parse_tool_payload(&resps[22])["timeline"].clone();
+    assert_eq!(before_macro["video_clips"][1]["audio_lead_sec"], 0.25);
+    assert_eq!(before_macro["video_clips"][1]["audio_lag_sec"], 0.1);
     assert_eq!(before_macro["overlay_count"], 1);
     assert_eq!(before_macro["transition_count"], 1);
     assert_eq!(before_macro["ducking_count"], 1);

@@ -265,10 +265,12 @@ fn render_project_ffmpeg(
 
     // 1. Add video clip inputs & probe audio presence
     let mut clip_has_audio = Vec::with_capacity(project.video_track.len());
+    let mut clip_media_durations = Vec::with_capacity(project.video_track.len());
     let mut clip_input_indices = Vec::with_capacity(project.video_track.len());
     for clip in &project.video_track {
         let info = probe_media(Path::new(&clip.source))?;
         clip_has_audio.push(info.has_audio);
+        clip_media_durations.push(info.duration_sec.max(clip.out_sec));
         clip_input_indices.push(next_input_idx);
         args.push("-i".to_string());
         args.push(clip.source.clone());
@@ -360,9 +362,8 @@ fn render_project_ffmpeg(
         }
     }
 
-    // 6. Per-clip video chains (including keyframes) & audio chains
+    // 6. Per-clip video chains (including keyframes)
     let mut v_labels = Vec::with_capacity(project.video_track.len());
-    let mut a_labels = Vec::with_capacity(project.video_track.len());
     let spans = project.inspect().video_clips;
     let mut track_id_audio_sources: HashMap<String, String> = HashMap::new();
 
@@ -435,57 +436,16 @@ fn render_project_ffmpeg(
             ));
         }
         v_labels.push(v_lbl);
-
-        let a_lbl = format!("a{i}");
-        if clip_has_audio[i] && !clip.mute {
-            let vol_kf = build_keyframe_expr(&clip.keyframes, KeyframeProperty::VolumeDb, "t");
-            let vol_filter = match vol_kf {
-                Some(db_expr) => format!(
-                    "volume='{:.4}*pow(10\\,({db_expr})/20)':eval=frame",
-                    clip.volume
-                ),
-                None => format!("volume={:.4}", clip.volume),
-            };
-            filter_parts.push(format!(
-                "[{idx}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,{vol_filter},aformat=sample_rates=48000:channel_layouts=stereo[{a_lbl}]",
-                clip.in_sec, clip.out_sec
-            ));
-        } else {
-            filter_parts.push(format!(
-                "anullsrc=r=48000:cl=stereo,atrim=duration={:.4},asetpts=PTS-STARTPTS[{a_lbl}]",
-                clip_dur
-            ));
-        }
-        a_labels.push(a_lbl.clone());
-
-        // If any DuckingRule targets this clip's ID directly, create a timeline-aligned branch.
-        if project.ducking.iter().any(
-            |d| matches!(&d.sidechain_source, SidechainSource::TrackId { id } if id == &clip.id),
-        ) {
-            let main_branch = format!("a{i}_main");
-            let sc_src = format!("a{i}_sc_src");
-            filter_parts.push(format!("[{a_lbl}]asplit=2[{main_branch}][{sc_src}]"));
-            *a_labels.last_mut().unwrap() = main_branch;
-
-            let delay_ms = (spans[i].timeline_start_sec * 1000.0).round() as u64;
-            let sc_aligned = format!("sc_clip_{i}");
-            filter_parts.push(format!(
-                "[{sc_src}]adelay={delay_ms}:all=1,apad,atrim=0:{total_dur:.4},asetpts=PTS-STARTPTS[{sc_aligned}]"
-            ));
-            track_id_audio_sources.insert(clip.id.clone(), sc_aligned);
-        }
     }
 
-    // 7. Chain video_track + transitions (`xfade` + matching `acrossfade`)
+    // 7. Chain video_track + transitions (`xfade`)
     let n = project.video_track.len();
     let mut v_cur = v_labels[0].clone();
-    let mut a_cur = a_labels[0].clone();
     let mut cur_dur = project.video_track[0].duration_sec();
     let mut transitions_rendered = 0_usize;
 
     for i in 0..n.saturating_sub(1) {
         let next_v = &v_labels[i + 1];
-        let next_a = &a_labels[i + 1];
         let left_dur = project.video_track[i].duration_sec();
         let right_dur = project.video_track[i + 1].duration_sec();
 
@@ -495,39 +455,44 @@ fn render_project_ffmpeg(
             .unwrap_or(0.0);
 
         let out_v = format!("vx{i}");
-        let out_a = format!("ax{i}");
 
         if let Some(tr) = tr_opt
             && overlap > 0.001
         {
             let xfade_name = map_transition_to_xfade(tr.kind);
             let offset = (cur_dur - overlap).max(0.0);
+            let cur_tb = format!("{out_v}_tb0");
+            let next_tb = format!("{out_v}_tb1");
+            filter_parts.push(format!("[{v_cur}]settb=AVTB[{cur_tb}]"));
+            filter_parts.push(format!("[{next_v}]settb=AVTB[{next_tb}]"));
             filter_parts.push(format!(
-                "[{v_cur}][{next_v}]xfade=transition={xfade_name}:duration={overlap:.4}:offset={offset:.4}[{out_v}]"
-            ));
-            filter_parts.push(format!(
-                "[{a_cur}][{next_a}]acrossfade=d={overlap:.4}:c1=tri:c2=tri[{out_a}]"
+                "[{cur_tb}][{next_tb}]xfade=transition={xfade_name}:duration={overlap:.4}:offset={offset:.4}[{out_v}]"
             ));
             cur_dur = offset + right_dur;
             transitions_rendered += 1;
         } else {
             filter_parts.push(format!("[{v_cur}][{next_v}]concat=n=2:v=1:a=0[{out_v}]"));
-            filter_parts.push(format!("[{a_cur}][{next_a}]concat=n=2:v=0:a=1[{out_a}]"));
             cur_dur += right_dur;
         }
 
         v_cur = out_v;
-        a_cur = out_a;
     }
 
-    // Rename final main video/audio streams cleanly and normalize [amain] to exact total_dur
+    // Rename final main video stream cleanly and build main audio graph (supports J-Cut / L-Cut)
     let v_base_lbl = "vbase".to_string();
     filter_parts.push(format!("[{v_cur}]format=yuv420p[{v_base_lbl}]"));
     v_cur = v_base_lbl;
 
-    filter_parts.push(format!(
-        "[{a_cur}]apad,atrim=0:{total_dur:.4},asetpts=PTS-STARTPTS[amain_raw]"
-    ));
+    build_main_audio_graph(
+        project,
+        total_dur,
+        &spans,
+        &clip_input_indices,
+        &clip_has_audio,
+        &clip_media_durations,
+        &mut track_id_audio_sources,
+        &mut filter_parts,
+    );
 
     // 8. Multi-track `overlay_track` (PiP, LightLeak, FilmScratch, ChromaKey, VideoOverlay)
     let mut overlay_audio_labels: Vec<String> = Vec::new();
@@ -1236,10 +1201,12 @@ fn render_audio_mix_wav(
     let mut next_input_idx = 0_usize;
 
     let mut clip_has_audio = Vec::with_capacity(project.video_track.len());
+    let mut clip_media_durations = Vec::with_capacity(project.video_track.len());
     let mut clip_input_indices = Vec::with_capacity(project.video_track.len());
     for clip in &project.video_track {
         let info = probe_media(Path::new(&clip.source))?;
         clip_has_audio.push(info.has_audio);
+        clip_media_durations.push(info.duration_sec.max(clip.out_sec));
         clip_input_indices.push(next_input_idx);
         args.push("-i".to_string());
         args.push(clip.source.clone());
@@ -1294,76 +1261,18 @@ fn render_audio_mix_wav(
     }
 
     let spans = project.inspect().video_clips;
-    let mut a_labels = Vec::with_capacity(project.video_track.len());
     let mut track_id_audio_sources: HashMap<String, String> = HashMap::new();
 
-    for (i, clip) in project.video_track.iter().enumerate() {
-        let idx = clip_input_indices[i];
-        let clip_dur = clip.duration_sec().max(0.01);
-        let a_lbl = format!("a{i}");
-        if clip_has_audio[i] && !clip.mute {
-            let vol_kf = build_keyframe_expr(&clip.keyframes, KeyframeProperty::VolumeDb, "t");
-            let vol_filter = match vol_kf {
-                Some(db_expr) => format!(
-                    "volume='{:.4}*pow(10\\,({db_expr})/20)':eval=frame",
-                    clip.volume
-                ),
-                None => format!("volume={:.4}", clip.volume),
-            };
-            filter_parts.push(format!(
-                "[{idx}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,{vol_filter},aformat=sample_rates=48000:channel_layouts=stereo[{a_lbl}]",
-                clip.in_sec, clip.out_sec
-            ));
-        } else {
-            filter_parts.push(format!(
-                "anullsrc=r=48000:cl=stereo,atrim=duration={clip_dur:.4},asetpts=PTS-STARTPTS[{a_lbl}]"
-            ));
-        }
-        a_labels.push(a_lbl.clone());
-
-        if project.ducking.iter().any(
-            |d| matches!(&d.sidechain_source, SidechainSource::TrackId { id } if id == &clip.id),
-        ) {
-            let main_branch = format!("a{i}_main");
-            let sc_src = format!("a{i}_sc_src");
-            filter_parts.push(format!("[{a_lbl}]asplit=2[{main_branch}][{sc_src}]"));
-            *a_labels.last_mut().unwrap() = main_branch;
-
-            let delay_ms = (spans[i].timeline_start_sec * 1000.0).round() as u64;
-            let sc_aligned = format!("sc_clip_{i}");
-            filter_parts.push(format!(
-                "[{sc_src}]adelay={delay_ms}:all=1,apad,atrim=0:{total_dur:.4},asetpts=PTS-STARTPTS[{sc_aligned}]"
-            ));
-            track_id_audio_sources.insert(clip.id.clone(), sc_aligned);
-        }
-    }
-
-    let n = project.video_track.len();
-    let mut a_cur = a_labels[0].clone();
-    for i in 0..n.saturating_sub(1) {
-        let next_a = &a_labels[i + 1];
-        let left_dur = project.video_track[i].duration_sec();
-        let right_dur = project.video_track[i + 1].duration_sec();
-        let overlap = project
-            .transitions
-            .iter()
-            .find(|t| t.after_clip_index == i)
-            .map(|t| effective_transition_overlap_sec(left_dur, right_dur, t.duration_sec))
-            .unwrap_or(0.0);
-        let out_a = format!("ax{i}");
-        if overlap > 0.001 {
-            filter_parts.push(format!(
-                "[{a_cur}][{next_a}]acrossfade=d={overlap:.4}:c1=tri:c2=tri[{out_a}]"
-            ));
-        } else {
-            filter_parts.push(format!("[{a_cur}][{next_a}]concat=n=2:v=0:a=1[{out_a}]"));
-        }
-        a_cur = out_a;
-    }
-
-    filter_parts.push(format!(
-        "[{a_cur}]apad,atrim=0:{total_dur:.4},asetpts=PTS-STARTPTS[amain_raw]"
-    ));
+    build_main_audio_graph(
+        project,
+        total_dur,
+        &spans,
+        &clip_input_indices,
+        &clip_has_audio,
+        &clip_media_durations,
+        &mut track_id_audio_sources,
+        &mut filter_parts,
+    );
 
     let mut overlay_audio_labels = Vec::new();
     for (i, ov) in project.overlay_track.iter().enumerate() {
@@ -1441,6 +1350,239 @@ fn render_audio_mix_wav(
 // ---------------------------------------------------------------------------
 // Shared Audio Mix + True Sidechain Ducking Helpers
 // ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn build_main_audio_graph(
+    project: &TimelineProject,
+    total_dur: f64,
+    spans: &[kumocut_timeline::ClipSpan],
+    clip_input_indices: &[usize],
+    clip_has_audio: &[bool],
+    clip_media_durations: &[f64],
+    track_id_audio_sources: &mut HashMap<String, String>,
+    filter_parts: &mut Vec<String>,
+) {
+    let n = project.video_track.len();
+    let has_jl_cut = project
+        .video_track
+        .iter()
+        .any(|c| c.audio_lead_sec > 0.001 || c.audio_lag_sec > 0.001);
+
+    if !has_jl_cut {
+        let mut a_labels = Vec::with_capacity(n);
+        for (i, clip) in project.video_track.iter().enumerate() {
+            let idx = clip_input_indices[i];
+            let clip_dur = clip.duration_sec().max(0.01);
+            let a_lbl = format!("a{i}");
+            if clip_has_audio[i] && !clip.mute {
+                let vol_kf = build_keyframe_expr(&clip.keyframes, KeyframeProperty::VolumeDb, "t");
+                let vol_filter = match vol_kf {
+                    Some(db_expr) => format!(
+                        "volume='{:.4}*pow(10\\,({db_expr})/20)':eval=frame",
+                        clip.volume
+                    ),
+                    None => format!("volume={:.4}", clip.volume),
+                };
+                filter_parts.push(format!(
+                    "[{idx}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,{vol_filter},aformat=sample_rates=48000:channel_layouts=stereo[{a_lbl}]",
+                    clip.in_sec, clip.out_sec
+                ));
+            } else {
+                filter_parts.push(format!(
+                    "anullsrc=r=48000:cl=stereo,atrim=duration={clip_dur:.4},asetpts=PTS-STARTPTS[{a_lbl}]"
+                ));
+            }
+            a_labels.push(a_lbl.clone());
+
+            if project.ducking.iter().any(
+                |d| matches!(&d.sidechain_source, SidechainSource::TrackId { id } if id == &clip.id),
+            ) {
+                let main_branch = format!("a{i}_main");
+                let sc_src = format!("a{i}_sc_src");
+                filter_parts.push(format!("[{a_lbl}]asplit=2[{main_branch}][{sc_src}]"));
+                *a_labels.last_mut().unwrap() = main_branch;
+
+                let delay_ms = (spans[i].timeline_start_sec * 1000.0).round() as u64;
+                let sc_aligned = format!("sc_clip_{i}");
+                filter_parts.push(format!(
+                    "[{sc_src}]adelay={delay_ms}:all=1,apad,atrim=0:{total_dur:.4},asetpts=PTS-STARTPTS[{sc_aligned}]"
+                ));
+                track_id_audio_sources.insert(clip.id.clone(), sc_aligned);
+            }
+        }
+
+        let mut a_cur = a_labels[0].clone();
+        for i in 0..n.saturating_sub(1) {
+            let next_a = &a_labels[i + 1];
+            let left_dur = project.video_track[i].duration_sec();
+            let right_dur = project.video_track[i + 1].duration_sec();
+            let overlap = project
+                .transitions
+                .iter()
+                .find(|t| t.after_clip_index == i)
+                .map(|t| effective_transition_overlap_sec(left_dur, right_dur, t.duration_sec))
+                .unwrap_or(0.0);
+            let out_a = format!("ax{i}");
+            if overlap > 0.001 {
+                filter_parts.push(format!(
+                    "[{a_cur}][{next_a}]acrossfade=d={overlap:.4}:c1=tri:c2=tri[{out_a}]"
+                ));
+            } else {
+                filter_parts.push(format!("[{a_cur}][{next_a}]concat=n=2:v=0:a=1[{out_a}]"));
+            }
+            a_cur = out_a;
+        }
+
+        filter_parts.push(format!(
+            "[{a_cur}]apad,atrim=0:{total_dur:.4},asetpts=PTS-STARTPTS[amain_raw]"
+        ));
+        return;
+    }
+
+    // J-Cut / L-Cut independent audio timeline alignment path
+    let mut active_labels = Vec::with_capacity(n);
+    for (i, clip) in project.video_track.iter().enumerate() {
+        if !clip_has_audio[i] || clip.mute {
+            continue;
+        }
+        let idx = clip_input_indices[i];
+        let lead = clip
+            .audio_lead_sec
+            .max(0.0)
+            .min(clip.in_sec)
+            .min(spans[i].timeline_start_sec);
+        let lag = clip
+            .audio_lag_sec
+            .max(0.0)
+            .min((clip_media_durations[i] - clip.out_sec).max(0.0))
+            .min((total_dur - spans[i].timeline_end_sec).max(0.0));
+
+        let a_in = (clip.in_sec - lead).max(0.0);
+        let a_out = (clip.out_sec + lag).max(a_in + 0.01);
+        let a_dur = a_out - a_in;
+        let a_tl_start = (spans[i].timeline_start_sec - lead).max(0.0);
+        let delay_ms = (a_tl_start * 1000.0).round() as u64;
+
+        let prev_tr_ov = if i > 0 {
+            project
+                .transitions
+                .iter()
+                .find(|t| t.after_clip_index == i - 1)
+                .map(|t| {
+                    effective_transition_overlap_sec(
+                        project.video_track[i - 1].duration_sec(),
+                        clip.duration_sec(),
+                        t.duration_sec,
+                    )
+                })
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let next_tr_ov = if i + 1 < n {
+            project
+                .transitions
+                .iter()
+                .find(|t| t.after_clip_index == i)
+                .map(|t| {
+                    effective_transition_overlap_sec(
+                        clip.duration_sec(),
+                        project.video_track[i + 1].duration_sec(),
+                        t.duration_sec,
+                    )
+                })
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+
+        let mut fade_in_d = if i == 0 {
+            0.0
+        } else if lead > 0.001 {
+            (lead * 0.30).clamp(0.02, 0.08)
+        } else if prev_tr_ov > 0.001 {
+            prev_tr_ov
+        } else {
+            0.015
+        };
+        let mut fade_out_d = if i + 1 == n {
+            0.015
+        } else if lag > 0.001 {
+            (lag * 0.35).clamp(0.02, 0.12)
+        } else if next_tr_ov > 0.001 {
+            next_tr_ov
+        } else {
+            0.015
+        };
+        if fade_in_d + fade_out_d > a_dur * 0.9 {
+            let scale = (a_dur * 0.9) / (fade_in_d + fade_out_d);
+            fade_in_d *= scale;
+            fade_out_d *= scale;
+        }
+
+        let vol_kf = build_keyframe_expr(&clip.keyframes, KeyframeProperty::VolumeDb, "t");
+        let vol_filter = match vol_kf {
+            Some(db_expr) => format!(
+                "volume='{:.4}*pow(10\\,({db_expr})/20)':eval=frame",
+                clip.volume
+            ),
+            None => format!("volume={:.4}", clip.volume),
+        };
+
+        let mut chain = vec![
+            format!("atrim=start={a_in:.4}:end={a_out:.4}"),
+            "asetpts=PTS-STARTPTS".to_string(),
+            vol_filter,
+            "aformat=sample_rates=48000:channel_layouts=stereo".to_string(),
+        ];
+        if fade_in_d > 0.001 {
+            chain.push(format!("afade=t=in:st=0:d={fade_in_d:.4}"));
+        }
+        if fade_out_d > 0.001 {
+            let st = (a_dur - fade_out_d).max(0.0);
+            chain.push(format!("afade=t=out:st={st:.4}:d={fade_out_d:.4}"));
+        }
+        if delay_ms > 0 {
+            chain.push(format!(
+                "adelay={delay_ms}:all=1,aresample=async=1:first_pts=0"
+            ));
+        }
+        chain.push("apad".to_string());
+        chain.push(format!("atrim=0:{total_dur:.4}"));
+        chain.push("asetpts=PTS-STARTPTS".to_string());
+
+        let base_lbl = format!("a_jl_{i}");
+        filter_parts.push(format!("[{idx}:a]{}[{base_lbl}]", chain.join(",")));
+
+        if project.ducking.iter().any(
+            |d| matches!(&d.sidechain_source, SidechainSource::TrackId { id } if id == &clip.id),
+        ) {
+            let main_branch = format!("a_jl_{i}_main");
+            let sc_aligned = format!("sc_clip_{i}");
+            filter_parts.push(format!("[{base_lbl}]asplit=2[{main_branch}][{sc_aligned}]"));
+            track_id_audio_sources.insert(clip.id.clone(), sc_aligned);
+            active_labels.push(main_branch);
+        } else {
+            active_labels.push(base_lbl);
+        }
+    }
+
+    match active_labels.len() {
+        0 => filter_parts.push(format!(
+            "anullsrc=r=48000:cl=stereo,atrim=duration={total_dur:.4},asetpts=PTS-STARTPTS[amain_raw]"
+        )),
+        1 => filter_parts.push(format!("[{}]anull[amain_raw]", active_labels[0])),
+        k => {
+            let inputs = active_labels
+                .iter()
+                .map(|l| format!("[{l}]"))
+                .collect::<String>();
+            filter_parts.push(format!(
+                "{inputs}amix=inputs={k}:duration=first:dropout_transition=0:normalize=0,atrim=0:{total_dur:.4},asetpts=PTS-STARTPTS[amain_raw]"
+            ));
+        }
+    }
+}
 
 fn bgm_active_span(bgm: &kumocut_timeline::BgmClip, total_dur: f64) -> Option<(f64, f64)> {
     let start = bgm.start_sec.max(0.0);

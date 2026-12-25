@@ -53,6 +53,10 @@ pub struct ClipSpan {
     pub volume: f32,
     pub mute: bool,
     pub fit_mode: FitMode,
+    #[serde(default)]
+    pub audio_lead_sec: f64,
+    #[serde(default)]
+    pub audio_lag_sec: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -231,6 +235,8 @@ impl TimelineProject {
                 volume: clip.volume,
                 mute: clip.mute,
                 fit_mode: clip.fit_mode,
+                audio_lead_sec: clip.audio_lead_sec,
+                audio_lag_sec: clip.audio_lag_sec,
             };
             cursor += dur;
             spans.push(span);
@@ -272,6 +278,8 @@ impl TimelineProject {
             volume,
             mute,
             fit_mode,
+            audio_lead_sec: 0.0,
+            audio_lag_sec: 0.0,
             keyframes: Vec::new(),
         });
         Ok(id)
@@ -315,12 +323,14 @@ impl TimelineProject {
 
         let left = VideoClip {
             out_sec: split_at,
+            audio_lag_sec: 0.0,
             keyframes: left_keyframes,
             ..original.clone()
         };
         let right = VideoClip {
             id: right_id.clone(),
             in_sec: split_at,
+            audio_lead_sec: 0.0,
             keyframes: right_keyframes,
             ..original
         };
@@ -799,6 +809,34 @@ impl TimelineProject {
             .ok_or_else(|| TimelineError::ItemNotFound(id.to_string()))?;
         clip.volume = volume;
         clip.mute = mute;
+        Ok(())
+    }
+
+    /// Configures J-Cut (`audio_lead_sec`) and L-Cut (`audio_lag_sec`) audio overlaps
+    /// for a video clip. Both values must be finite and non-negative.
+    pub fn set_clip_audio_overlap(
+        &mut self,
+        clip_id: &str,
+        audio_lead_sec: f64,
+        audio_lag_sec: f64,
+    ) -> Result<(), TimelineError> {
+        if !audio_lead_sec.is_finite() || audio_lead_sec < 0.0 {
+            return Err(TimelineError::InvalidParam(
+                "audio_lead_sec must be a finite non-negative number".to_string(),
+            ));
+        }
+        if !audio_lag_sec.is_finite() || audio_lag_sec < 0.0 {
+            return Err(TimelineError::InvalidParam(
+                "audio_lag_sec must be a finite non-negative number".to_string(),
+            ));
+        }
+        let clip = self
+            .video_track
+            .iter_mut()
+            .find(|c| c.id == clip_id)
+            .ok_or_else(|| TimelineError::ItemNotFound(clip_id.to_string()))?;
+        clip.audio_lead_sec = audio_lead_sec;
+        clip.audio_lag_sec = audio_lag_sec;
         Ok(())
     }
 

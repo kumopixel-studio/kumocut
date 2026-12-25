@@ -1910,3 +1910,153 @@ fn ffmpeg_whisper_filter_escaping_and_storyboard_analysis() {
     assert!(Path::new(&dossier.storyboard_image).exists());
     assert!(Path::new(&dossier.dossier_path).exists());
 }
+
+#[test]
+fn jl_cut_render_and_scene_cut_snapping() {
+    use kumocut_render::snap_range_to_cuts;
+
+    // 1. Scene cut snapping helper
+    let cuts = [1.036, 4.215, 8.902];
+    assert_eq!(snap_range_to_cuts(0.95, 4.10, &cuts, 0.25), (1.036, 4.215));
+    assert_eq!(snap_range_to_cuts(0.10, 4.20, &cuts, 0.25), (0.0, 4.215));
+    assert_eq!(snap_range_to_cuts(2.00, 6.00, &cuts, 0.25), (2.0, 6.0));
+    // Collapse fallback preserves original range
+    assert_eq!(snap_range_to_cuts(1.00, 1.04, &cuts, 0.25), (1.0, 1.04));
+
+    // 2. J-Cut / L-Cut audio pre-lap rendering on both FFmpeg and GPU backends
+    let dir = TempDir::new().unwrap();
+    let silent_wav = dir.path().join("silent.wav");
+    write_sine_wav(&silent_wav, 48000, 2.0, &[]);
+    let clip1 = dir.path().join("clip1.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:duration=2.0:size=360x640:rate=24",
+        "-i",
+        silent_wav.to_str().unwrap(),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        clip1.to_str().unwrap(),
+    ]);
+
+    let tone_wav = dir.path().join("tone.wav");
+    write_sine_wav(&tone_wav, 48000, 3.0, &[(0.0, 3.0, 1000.0, 0.5)]);
+    let clip2 = dir.path().join("clip2.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:duration=3.0:size=360x640:rate=24",
+        "-i",
+        tone_wav.to_str().unwrap(),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        clip2.to_str().unwrap(),
+    ]);
+
+    let mut proj = TimelineProject::new_with_preset("jl_cut", ProjectPreset::ShortDrama9x16);
+    proj.canvas.width = 360;
+    proj.canvas.height = 640;
+    proj.canvas.fps = 24.0;
+    let v1 = proj
+        .add_video_clip(
+            clip1.to_string_lossy().to_string(),
+            0.0,
+            1.5,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    let v2 = proj
+        .add_video_clip(
+            clip2.to_string_lossy().to_string(),
+            1.0,
+            2.5,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    proj.set_clip_audio_overlap(&v1, 0.0, 0.2).unwrap();
+    proj.set_clip_audio_overlap(&v2, 0.4, 0.0).unwrap();
+
+    let window_rms = |media: &Path, start: f64, dur: f64| -> f32 {
+        let out = Command::new("ffmpeg")
+            .args([
+                "-ss",
+                &format!("{start:.3}"),
+                "-t",
+                &format!("{dur:.3}"),
+                "-i",
+                &media.to_string_lossy(),
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "48000",
+                "-f",
+                "f32le",
+                "-",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let samples: Vec<f32> = out
+            .stdout
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
+            .collect();
+        assert!(!samples.is_empty());
+        let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+        (sum_sq / samples.len() as f32).sqrt()
+    };
+
+    for (name, backend) in [
+        ("ffmpeg", RenderBackend::Ffmpeg),
+        ("gpu", RenderBackend::Gpu),
+    ] {
+        let out_mp4 = dir.path().join(format!("jl_out_{name}.mp4"));
+        let res = render_project(
+            &proj,
+            &RenderOptions {
+                output_path: out_mp4.clone(),
+                backend,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(out_mp4.exists());
+        assert!((res.duration_sec - 3.0).abs() < 0.05);
+
+        let early_rms = window_rms(&out_mp4, 0.1, 0.7);
+        let prelap_rms = window_rms(&out_mp4, 1.2, 0.25);
+        assert!(
+            early_rms < 0.01,
+            "{name}: expected silent start before J-cut, got rms={early_rms}"
+        );
+        assert!(
+            prelap_rms > 0.05,
+            "{name}: expected J-cut pre-lap tone at 1.2..1.45s before 1.5s visual cut, got rms={prelap_rms}"
+        );
+    }
+}
