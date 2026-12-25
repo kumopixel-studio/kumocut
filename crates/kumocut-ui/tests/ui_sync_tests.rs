@@ -422,3 +422,108 @@ fn import_media_paths_and_undo_redo_and_empty_play_guard() {
             .starts_with(&[0x89, b'P', b'N', b'G'])
     );
 }
+
+#[test]
+fn streaming_media_range_waveform_thumb_and_nle_ops() {
+    let dir = TempDir::new().unwrap();
+    let video_path = dir.path().join("微信测试.mp4");
+    let project_path = dir.path().join("nle_stream.timeline.json");
+    create_synthetic_video(&video_path);
+    ensure_project_exists(&project_path).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let url = session.ui_control_url().unwrap();
+    session
+        .import_media_paths(std::slice::from_ref(&video_path), None, false)
+        .unwrap();
+
+    // Helper for raw percent encoding in HTTP requests
+    let enc = |s: &str| -> String {
+        let mut out = String::new();
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    };
+    let vid_q = enc(&video_path.to_string_lossy());
+    let addr = url.strip_prefix("http://").unwrap();
+
+    // 1. HTTP 206 Range request on Chinese filename
+    let mut s = TcpStream::connect(addr).unwrap();
+    let req = format!(
+        "GET /media?path={vid_q} HTTP/1.1\r\nHost: {addr}\r\nRange: bytes=0-1023\r\nConnection: close\r\n\r\n"
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    let mut buf = Vec::new();
+    s.read_to_end(&mut buf).unwrap();
+    let split_pos = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let header_str = String::from_utf8_lossy(&buf[..split_pos]);
+    let body = &buf[split_pos + 4..];
+    assert!(
+        header_str.contains("206 Partial Content"),
+        "expected 206, got:\n{header_str}"
+    );
+    assert!(header_str.contains("bytes 0-1023/"));
+    assert_eq!(body.len(), 1024);
+
+    // 2. Waveform peaks JSON
+    let (wf_code, wf_json) = http_request(
+        &url,
+        "GET",
+        &format!("/waveform?path={vid_q}&bars=64"),
+        None,
+    );
+    assert_eq!(wf_code, 200);
+    let bars = wf_json["bars"].as_array().unwrap();
+    assert_eq!(bars.len(), 64);
+    assert!(bars.iter().all(|v| {
+        let f = v.as_f64().unwrap();
+        (0.0..=1.0).contains(&f)
+    }));
+
+    // 3. Thumbnail JPEG
+    let mut st = TcpStream::connect(addr).unwrap();
+    st.write_all(
+        format!(
+            "GET /thumb?path={vid_q}&t=0.5&w=96 HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut tbuf = Vec::new();
+    st.read_to_end(&mut tbuf).unwrap();
+    let tsplit = tbuf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let tbody = &tbuf[tsplit + 4..];
+    assert!(
+        tbody.len() > 2 && tbody[0] == 0xFF && tbody[1] == 0xD8,
+        "expected JPEG SOI marker, got len={}",
+        tbody.len()
+    );
+
+    // 4. NLE ops: split_at_playhead, trim_clip, add/update/move subtitle, lightweight sync
+    session.sync_playhead_lightweight(1.0, false).unwrap();
+    let after_split = session.split_at_playhead().unwrap();
+    assert_eq!(after_split.inspection.video_clip_count, 2);
+
+    let v1_id = after_split.inspection.video_clips[0].id.clone();
+    let after_trim = session.trim_clip(&v1_id, 0.2, 0.9).unwrap();
+    assert!((after_trim.inspection.video_clips[0].duration_sec - 0.7).abs() < 1e-4);
+
+    let after_sub = session
+        .add_quick_subtitle(0.1, 1.1, "初始字幕".into(), Some("punch".into()), None)
+        .unwrap();
+    let sub_id = after_sub.inspection.subtitle_track[0].id.clone();
+    session
+        .update_subtitle(&sub_id, Some("改后**爆点**".into()), None, None, None, None)
+        .unwrap();
+    session.move_item_time(&sub_id, 0.5).unwrap();
+
+    let reloaded = load_project(&project_path).unwrap();
+    assert_eq!(reloaded.video_track.len(), 2);
+    assert_eq!(reloaded.subtitle_track[0].text, "改后**爆点**");
+    assert!((reloaded.subtitle_track[0].start_sec - 0.5).abs() < 1e-4);
+}

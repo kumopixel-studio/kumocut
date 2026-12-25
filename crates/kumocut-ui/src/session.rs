@@ -1,5 +1,6 @@
-use std::fs;
-use std::io::Cursor;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -7,6 +8,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use hound::{SampleFormat, WavReader};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
 use kumocut_assets::{analyze_wav, synthesize_starter_sfx};
@@ -17,16 +19,18 @@ use kumocut_render::{
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
 use kumocut_timeline::{
-    FitMode, LutConfig, OverlayKind, OverlayParams, PreviewState, SubtitlePosition, SubtitleStyle,
-    TimelineError, TimelineInspection, TimelineProject, load_or_init_preview_state,
-    load_preview_state, load_project, mutate_preview_state_locked, redo as redo_timeline,
-    save_preview_state, undo as undo_timeline, update_project_locked, with_project_lock,
+    EffectKind, FitMode, LutConfig, MacroParams, OverlayKind, OverlayParams, PreviewState,
+    SubtitlePosition, SubtitleStyle, TimelineError, TimelineInspection, TimelineProject,
+    TransitionKind, WeChatTheme, apply_macro, load_or_init_preview_state, load_preview_state,
+    load_project, mutate_preview_state_locked, redo as redo_timeline, save_preview_state,
+    undo as undo_timeline, update_project_locked, with_project_lock,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 const MAX_PREVIEW_DIM: u32 = 640;
+const MAX_MEDIA_RANGE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB per HTTP 206 chunk
 
 #[derive(Debug, Error)]
 pub enum UiError {
@@ -100,6 +104,8 @@ struct SessionCore {
     engines: Mutex<RenderEngines>,
     cached: RwLock<CachedView>,
     on_update: RwLock<Option<UpdateCallback>>,
+    waveform_cache: Mutex<HashMap<String, Vec<f32>>>,
+    thumb_cache: Mutex<HashMap<String, Vec<u8>>>,
 }
 
 pub struct SharedPreviewSession {
@@ -109,10 +115,6 @@ pub struct SharedPreviewSession {
 }
 
 impl SharedPreviewSession {
-    /// Opens a collaborative preview session for `project_path`, binds an ephemeral
-    /// local HTTP control bridge (`127.0.0.1:0`), writes `ui_control_url` into
-    /// `<project>.preview.json` under `<project>.lock`, renders the initial frame,
-    /// and starts the background `/notify` + external-change poller threads.
     pub fn open(project_path: &Path) -> Result<Self, UiError> {
         let server = Server::http("127.0.0.1:0")
             .map_err(|e| UiError::Http(format!("failed to bind 127.0.0.1:0: {e}")))?;
@@ -131,7 +133,6 @@ impl SharedPreviewSession {
                 }
                 ps.ui_control_url = Some(control_url.clone());
                 ps.render_dirty = false;
-                // Avoid booting into an auto-play loop on an empty timeline.
                 if project.total_duration_sec() <= 0.0 {
                     ps.is_playing = false;
                 }
@@ -162,6 +163,8 @@ impl SharedPreviewSession {
                 last_timeline_hash: initial_hash,
             }),
             on_update: RwLock::new(None),
+            waveform_cache: Mutex::new(HashMap::new()),
+            thumb_cache: Mutex::new(HashMap::new()),
         });
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -215,36 +218,35 @@ impl SharedPreviewSession {
     }
 
     pub fn preview_png_base64(&self) -> String {
-        let bytes = self.preview_png_bytes();
-        encode_base64(&bytes)
+        encode_base64(&self.preview_png_bytes())
     }
 
-    /// Checks `<project>.preview.json` and `<project>.timeline.json` for external AI/CLI
-    /// updates, reloads the timeline if changed, re-renders the current playhead frame,
-    /// clears `render_dirty`, and triggers the update callback. Returns `true` if updated.
     pub fn poll_external_changes(&self) -> Result<bool, UiError> {
         self.core.poll_external_changes()
     }
 
-    /// Human seek by frame index: updates `PreviewState` (`last_updated_by = "ui"`),
-    /// renders the new frame when changed, and atomically persists `<project>.preview.json`.
     pub fn seek_frame(&self, frame: u64) -> Result<SessionSnapshot, UiError> {
         self.core.seek_frame(frame, false)
     }
 
-    /// Human seek by timestamp in seconds: updates `PreviewState` (`last_updated_by = "ui"`),
-    /// renders the new frame when changed, and atomically persists `<project>.preview.json`.
     pub fn seek_time(&self, time_sec: f64) -> Result<SessionSnapshot, UiError> {
         self.core.seek_time(time_sec, false)
     }
 
-    /// Toggles `is_playing` in `PreviewState` (`last_updated_by = "ui"`) and persists atomically.
-    /// Refuses to start playback on an empty timeline so the UI never spins on frame 0.
+    /// Lightweight playhead sync for 60fps HTML5 playback: persists `.preview.json`
+    /// without triggering expensive FFmpeg/GPU PNG frame rendering.
+    pub fn sync_playhead_lightweight(
+        &self,
+        time_sec: f64,
+        is_playing: bool,
+    ) -> Result<SessionSnapshot, UiError> {
+        self.core.sync_playhead_lightweight(time_sec, is_playing)
+    }
+
     pub fn toggle_play(&self) -> Result<SessionSnapshot, UiError> {
         self.core.toggle_play(false)
     }
 
-    /// Adds a human-authored `TimelineMarker` using `update_project_locked` under `<project>.lock`.
     pub fn add_marker(
         &self,
         time_sec: f64,
@@ -256,13 +258,10 @@ impl SharedPreviewSession {
             .add_marker(time_sec, label.into(), color, note, false)
     }
 
-    /// Removes a marker by ID using `update_project_locked` under `<project>.lock`.
     pub fn remove_marker(&self, id: &str) -> Result<bool, UiError> {
         self.core.remove_marker(id, false)
     }
 
-    /// Imports local video, audio, LUT (`.cube`), or subtitle (`.srt`/`.vtt`/`.txt`) files
-    /// into the shared project under `<project>.lock` and refreshes the preview frame.
     pub fn import_media_paths(
         &self,
         paths: &[PathBuf],
@@ -273,28 +272,111 @@ impl SharedPreviewSession {
             .import_media_paths(paths, target_override, emit_event)
     }
 
-    /// Removes any clip, overlay, SFX, BGM, subtitle, effect, or marker by short ID.
     pub fn remove_item(&self, id: &str) -> Result<SessionSnapshot, UiError> {
         self.core.remove_item(id, false)
     }
 
-    /// Undoes the last timeline mutation and refreshes the preview frame.
+    pub fn split_at_playhead(&self) -> Result<SessionSnapshot, UiError> {
+        self.core.split_at_playhead(false)
+    }
+
+    pub fn trim_clip(
+        &self,
+        id: &str,
+        in_sec: f64,
+        out_sec: f64,
+    ) -> Result<SessionSnapshot, UiError> {
+        self.core.trim_clip(id, in_sec, out_sec, false)
+    }
+
+    pub fn move_item_time(&self, id: &str, new_time_sec: f64) -> Result<SessionSnapshot, UiError> {
+        self.core.move_item_time(id, new_time_sec, false)
+    }
+
+    pub fn update_clip_audio(
+        &self,
+        id: &str,
+        volume: f32,
+        mute: bool,
+    ) -> Result<SessionSnapshot, UiError> {
+        self.core.update_clip_audio(id, volume, mute, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_subtitle(
+        &self,
+        id: &str,
+        text: Option<String>,
+        start_sec: Option<f64>,
+        end_sec: Option<f64>,
+        style: Option<String>,
+        position: Option<String>,
+    ) -> Result<SessionSnapshot, UiError> {
+        self.core
+            .update_subtitle(id, text, start_sec, end_sec, style, position, false)
+    }
+
+    pub fn add_quick_subtitle(
+        &self,
+        start_sec: f64,
+        end_sec: f64,
+        text: String,
+        style: Option<String>,
+        position: Option<String>,
+    ) -> Result<SessionSnapshot, UiError> {
+        self.core
+            .add_quick_subtitle(start_sec, end_sec, text, style, position, false)
+    }
+
+    pub fn add_quick_transition(
+        &self,
+        after_clip_index: usize,
+        kind: String,
+        duration_sec: f64,
+    ) -> Result<SessionSnapshot, UiError> {
+        self.core
+            .add_quick_transition(after_clip_index, kind, duration_sec, false)
+    }
+
+    pub fn add_quick_effect(
+        &self,
+        kind: String,
+        start_sec: f64,
+        duration_sec: f64,
+    ) -> Result<SessionSnapshot, UiError> {
+        self.core
+            .add_quick_effect(kind, start_sec, duration_sec, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_director_macro(
+        &self,
+        name: String,
+        at_sec: Option<f64>,
+        start_sec: Option<f64>,
+        end_sec: Option<f64>,
+        text: Option<String>,
+        sender: Option<String>,
+        character: Option<String>,
+        role: Option<String>,
+    ) -> Result<SessionSnapshot, UiError> {
+        self.core.apply_director_macro(
+            name, at_sec, start_sec, end_sec, text, sender, character, role, false,
+        )
+    }
+
     pub fn undo(&self) -> Result<SessionSnapshot, UiError> {
         self.core.undo(false)
     }
 
-    /// Redoes the next timeline mutation and refreshes the preview frame.
     pub fn redo(&self) -> Result<SessionSnapshot, UiError> {
         self.core.redo(false)
     }
 
-    /// Generates a 3-second synthetic CC0 demo clip + starter SFX locally under
-    /// `<project_dir>/demo_assets/` and imports them with a sample subtitle.
     pub fn add_demo_clip(&self) -> Result<ImportReport, UiError> {
         self.core.add_demo_clip()
     }
 
-    /// Renders the current project timeline to an MP4 file via FFmpeg.
     pub fn export_mp4(&self, output_path: Option<PathBuf>) -> Result<RenderResult, UiError> {
         self.core.export_mp4(output_path)
     }
@@ -400,6 +482,82 @@ impl SessionCore {
         Ok(snapshot)
     }
 
+    fn reload_metadata_only(&self, emit_event: bool) -> Result<SessionSnapshot, UiError> {
+        let snapshot = with_project_lock(&self.project_path, || {
+            let project = load_project(&self.project_path)?;
+            let inspection = project.inspect();
+            let hash = hash_file_bytes(&self.project_path);
+            let fps = if project.canvas.fps > 0.0 {
+                project.canvas.fps
+            } else {
+                30.0
+            };
+            let max_dur = inspection.total_duration_sec.max(0.0);
+            let ps = mutate_preview_state_locked(&self.project_path, "ui", |ps| {
+                ps.fps = fps;
+                ps.ui_control_url = Some(self.control_url.clone());
+                ps.render_dirty = false;
+                if max_dur <= 0.0 {
+                    ps.is_playing = false;
+                    ps.playhead_sec = 0.0;
+                    ps.playhead_frame = 0;
+                } else if ps.playhead_sec > max_dur {
+                    ps.playhead_sec = max_dur;
+                    ps.playhead_frame = (max_dur * fps).round() as u64;
+                }
+                Ok(())
+            })?;
+
+            let mut c = self.cached.write().expect("cached lock poisoned");
+            c.project = project;
+            c.inspection = inspection;
+            c.preview_state = ps;
+            c.last_timeline_hash = hash;
+            Ok(Self::snapshot_from_cached(&c))
+        })?;
+        if emit_event {
+            self.emit_update(&snapshot);
+        }
+        Ok(snapshot)
+    }
+
+    fn sync_playhead_lightweight(
+        &self,
+        time_sec: f64,
+        is_playing: bool,
+    ) -> Result<SessionSnapshot, UiError> {
+        let snapshot = with_project_lock(&self.project_path, || {
+            let mut c = self.cached.write().expect("cached lock poisoned");
+            let fps = if c.preview_state.fps > 0.0 {
+                c.preview_state.fps
+            } else if c.project.canvas.fps > 0.0 {
+                c.project.canvas.fps
+            } else {
+                30.0
+            };
+            let max_dur = c.inspection.total_duration_sec.max(0.0);
+            let clamped_sec = if !time_sec.is_finite() {
+                0.0
+            } else if max_dur > 0.0 {
+                time_sec.clamp(0.0, max_dur)
+            } else {
+                0.0
+            };
+            let frame = (clamped_sec * fps).round().max(0.0) as u64;
+            let ps = mutate_preview_state_locked(&self.project_path, "ui", |ps| {
+                ps.fps = fps;
+                ps.playhead_sec = clamped_sec;
+                ps.playhead_frame = frame;
+                ps.is_playing = is_playing && max_dur > 0.0;
+                ps.ui_control_url = Some(self.control_url.clone());
+                Ok(())
+            })?;
+            c.preview_state = ps;
+            Ok(Self::snapshot_from_cached(&c))
+        })?;
+        Ok(snapshot)
+    }
+
     fn poll_external_changes(&self) -> Result<bool, UiError> {
         let _op = self.op_mutex.lock().expect("op_mutex poisoned");
 
@@ -496,7 +654,6 @@ impl SessionCore {
             return Ok(false);
         };
 
-        // Render outside `<project>.lock` so external writers are never blocked on FFmpeg/GPU.
         let (png, render_err) = {
             let mut engines = self.engines.lock().expect("engines lock poisoned");
             render_project_png_or_fallback(&project, ps.playhead_sec, &mut engines)
@@ -1077,7 +1234,211 @@ impl SessionCore {
             project.remove_by_id(id)?;
             Ok(())
         })?;
-        self.reload_and_render(emit_event)
+        self.reload_metadata_only(emit_event)
+    }
+
+    fn split_at_playhead(&self, emit_event: bool) -> Result<SessionSnapshot, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let playhead_sec = self
+            .cached
+            .read()
+            .expect("cached lock poisoned")
+            .preview_state
+            .playhead_sec;
+        update_project_locked(&self.project_path, "ui", |project| {
+            let insp = project.inspect();
+            let target = insp.video_clips.iter().find(|c| {
+                playhead_sec > c.timeline_start_sec + 0.05
+                    && playhead_sec < c.timeline_end_sec - 0.05
+            });
+            let Some(clip) = target else {
+                return Err(TimelineError::InvalidParam(
+                    "move the playhead inside a video clip before splitting".to_string(),
+                ));
+            };
+            let offset = playhead_sec - clip.timeline_start_sec;
+            project.split_video_clip(&clip.id, offset)?;
+            Ok(())
+        })?;
+        self.reload_metadata_only(emit_event)
+    }
+
+    fn trim_clip(
+        &self,
+        id: &str,
+        in_sec: f64,
+        out_sec: f64,
+        emit_event: bool,
+    ) -> Result<SessionSnapshot, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        update_project_locked(&self.project_path, "ui", |project| {
+            project.trim_video_clip(id, in_sec, out_sec)
+        })?;
+        self.reload_metadata_only(emit_event)
+    }
+
+    fn move_item_time(
+        &self,
+        id: &str,
+        new_time_sec: f64,
+        emit_event: bool,
+    ) -> Result<SessionSnapshot, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        update_project_locked(&self.project_path, "ui", |project| {
+            let moved = project.move_item_time(id, new_time_sec)?;
+            if !moved {
+                return Err(TimelineError::ItemNotFound(id.to_string()));
+            }
+            Ok(())
+        })?;
+        self.reload_metadata_only(emit_event)
+    }
+
+    fn update_clip_audio(
+        &self,
+        id: &str,
+        volume: f32,
+        mute: bool,
+        emit_event: bool,
+    ) -> Result<SessionSnapshot, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        update_project_locked(&self.project_path, "ui", |project| {
+            project.update_video_clip_audio(id, volume, mute)
+        })?;
+        self.reload_metadata_only(emit_event)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_subtitle(
+        &self,
+        id: &str,
+        text: Option<String>,
+        start_sec: Option<f64>,
+        end_sec: Option<f64>,
+        style: Option<String>,
+        position: Option<String>,
+        emit_event: bool,
+    ) -> Result<SessionSnapshot, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let parsed_style = style.as_deref().map(parse_sub_style);
+        let parsed_pos = position.as_deref().map(parse_sub_pos);
+        update_project_locked(&self.project_path, "ui", |project| {
+            project.update_subtitle(id, text, start_sec, end_sec, parsed_style, parsed_pos)
+        })?;
+        self.reload_metadata_only(emit_event)
+    }
+
+    fn add_quick_subtitle(
+        &self,
+        start_sec: f64,
+        end_sec: f64,
+        text: String,
+        style: Option<String>,
+        position: Option<String>,
+        emit_event: bool,
+    ) -> Result<SessionSnapshot, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let st = style
+            .as_deref()
+            .map(parse_sub_style)
+            .unwrap_or(SubtitleStyle::Punch);
+        let pos = position
+            .as_deref()
+            .map(parse_sub_pos)
+            .unwrap_or(SubtitlePosition::Bottom);
+        update_project_locked(&self.project_path, "ui", |project| {
+            project.add_subtitle(start_sec, end_sec, text, st, pos)?;
+            Ok(())
+        })?;
+        self.reload_metadata_only(emit_event)
+    }
+
+    fn add_quick_transition(
+        &self,
+        after_clip_index: usize,
+        kind: String,
+        duration_sec: f64,
+        emit_event: bool,
+    ) -> Result<SessionSnapshot, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let tr_kind = parse_transition_kind(&kind)?;
+        update_project_locked(&self.project_path, "ui", |project| {
+            project.add_transition(after_clip_index, tr_kind, duration_sec)?;
+            Ok(())
+        })?;
+        self.reload_metadata_only(emit_event)
+    }
+
+    fn add_quick_effect(
+        &self,
+        kind: String,
+        start_sec: f64,
+        duration_sec: f64,
+        emit_event: bool,
+    ) -> Result<SessionSnapshot, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let eff = match kind.as_str() {
+            "flash_white" | "flash-white" => EffectKind::FlashWhite {
+                duration_sec,
+                opacity: 0.85,
+            },
+            "shake" => EffectKind::Shake {
+                duration_sec,
+                intensity: 14.0,
+            },
+            "zoom_punch" | "zoom-punch" => EffectKind::ZoomPunch {
+                duration_sec,
+                scale: 1.16,
+            },
+            "fade_in" | "fade-in" => EffectKind::FadeIn { duration_sec },
+            "fade_out" | "fade-out" => EffectKind::FadeOut { duration_sec },
+            "vignette" => EffectKind::Vignette {
+                duration_sec,
+                intensity: 0.55,
+            },
+            other => {
+                return Err(UiError::Timeline(TimelineError::InvalidParam(format!(
+                    "unsupported quick effect: {other}"
+                ))));
+            }
+        };
+        update_project_locked(&self.project_path, "ui", |project| {
+            project.add_effect(eff, start_sec)?;
+            Ok(())
+        })?;
+        self.reload_metadata_only(emit_event)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_director_macro(
+        &self,
+        name: String,
+        at_sec: Option<f64>,
+        start_sec: Option<f64>,
+        end_sec: Option<f64>,
+        text: Option<String>,
+        sender: Option<String>,
+        character: Option<String>,
+        role: Option<String>,
+        emit_event: bool,
+    ) -> Result<SessionSnapshot, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let params = MacroParams {
+            at_sec,
+            start_sec,
+            end_sec,
+            text,
+            sender,
+            character_name: character,
+            role_title: role,
+            theme: Some(WeChatTheme::Light),
+            ..Default::default()
+        };
+        update_project_locked(&self.project_path, "ui", |project| {
+            apply_macro(project, &name, &params)?;
+            Ok(())
+        })?;
+        self.reload_metadata_only(emit_event)
     }
 
     fn undo(&self, emit_event: bool) -> Result<SessionSnapshot, UiError> {
@@ -1086,7 +1447,7 @@ impl SessionCore {
             undo_timeline(&self.project_path)?;
             Ok(())
         })?;
-        self.reload_and_render(emit_event)
+        self.reload_metadata_only(emit_event)
     }
 
     fn redo(&self, emit_event: bool) -> Result<SessionSnapshot, UiError> {
@@ -1095,7 +1456,7 @@ impl SessionCore {
             redo_timeline(&self.project_path)?;
             Ok(())
         })?;
-        self.reload_and_render(emit_event)
+        self.reload_metadata_only(emit_event)
     }
 
     fn add_demo_clip(&self) -> Result<ImportReport, UiError> {
@@ -1150,7 +1511,7 @@ impl SessionCore {
             let sub_id = project.add_subtitle(
                 0.2,
                 2.5,
-                "Demo clip **ready** — drop your own MP4/WAV!",
+                "演示片段已就绪 — **拖入**你自己的 MP4/WAV！",
                 SubtitleStyle::Punch,
                 SubtitlePosition::Bottom,
             )?;
@@ -1187,24 +1548,391 @@ impl SessionCore {
         let result = render_project(&project, &RenderOptions::new(out_path))?;
         Ok(result)
     }
+
+    fn get_or_compute_waveform(&self, path: &Path, bars: usize) -> Result<Vec<f32>, UiError> {
+        let clamped_bars = bars.clamp(16, 512);
+        let key = format!("{}|{clamped_bars}", path.to_string_lossy());
+        if let Ok(guard) = self.waveform_cache.lock()
+            && let Some(cached) = guard.get(&key)
+        {
+            return Ok(cached.clone());
+        }
+
+        let is_wav = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+
+        let samples: Vec<f32> = if is_wav {
+            let mut reader = WavReader::open(path).map_err(kumocut_assets::AssetError::Wav)?;
+            let spec = reader.spec();
+            let ch = spec.channels.max(1) as usize;
+            let raw: Vec<f32> = match (spec.sample_format, spec.bits_per_sample) {
+                (SampleFormat::Float, 32) => reader
+                    .samples::<f32>()
+                    .filter_map(Result::ok)
+                    .map(|s| s.abs())
+                    .collect(),
+                (SampleFormat::Int, bits) if bits <= 32 => {
+                    let denom = ((1_i64 << bits.saturating_sub(1)) as f32).max(1.0);
+                    reader
+                        .samples::<i32>()
+                        .filter_map(Result::ok)
+                        .map(|s| (s as f32 / denom).abs())
+                        .collect()
+                }
+                _ => Vec::new(),
+            };
+            raw.chunks(ch)
+                .map(|frame| frame.iter().copied().fold(0.0_f32, f32::max))
+                .collect()
+        } else {
+            let output = Command::new("ffmpeg")
+                .args([
+                    "-i",
+                    &path.to_string_lossy(),
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "4000",
+                    "-f",
+                    "f32le",
+                    "-",
+                ])
+                .output()?;
+            if !output.status.success() {
+                return Ok(vec![0.0; clamped_bars]);
+            }
+            output
+                .stdout
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_le_bytes(*c).abs())
+                .collect()
+        };
+
+        let mut peaks = vec![0.0_f32; clamped_bars];
+        if !samples.is_empty() {
+            for (i, peak) in peaks.iter_mut().enumerate() {
+                let s0 = (i * samples.len()) / clamped_bars;
+                let s1 = (((i + 1) * samples.len()) / clamped_bars)
+                    .max(s0 + 1)
+                    .min(samples.len());
+                let max_amp = samples[s0..s1].iter().copied().fold(0.0_f32, f32::max);
+                *peak = max_amp.clamp(0.0, 1.0);
+            }
+            let global_max = peaks.iter().copied().fold(0.0_f32, f32::max);
+            if global_max > 1e-4 {
+                for p in &mut peaks {
+                    *p = ((*p / global_max) * 1000.0).round() / 1000.0;
+                }
+            }
+        }
+
+        if let Ok(mut guard) = self.waveform_cache.lock() {
+            if guard.len() > 64 {
+                guard.clear();
+            }
+            guard.insert(key, peaks.clone());
+        }
+        Ok(peaks)
+    }
+
+    fn get_or_compute_thumb(
+        &self,
+        path: &Path,
+        time_sec: f64,
+        width: u32,
+    ) -> Result<Vec<u8>, UiError> {
+        let q_time = (time_sec.max(0.0) * 4.0).round() / 4.0;
+        let w = width.clamp(48, 320);
+        let key = format!("{}|{q_time:.2}|{w}", path.to_string_lossy());
+        if let Ok(guard) = self.thumb_cache.lock()
+            && let Some(cached) = guard.get(&key)
+        {
+            return Ok(cached.clone());
+        }
+
+        let output = Command::new("ffmpeg")
+            .args([
+                "-ss",
+                &format!("{q_time:.2}"),
+                "-i",
+                &path.to_string_lossy(),
+                "-frames:v",
+                "1",
+                "-vf",
+                &format!("scale={w}:-2"),
+                "-f",
+                "image2",
+                "-vcodec",
+                "mjpeg",
+                "-q:v",
+                "6",
+                "-",
+            ])
+            .output()?;
+        if !output.status.success() || output.stdout.is_empty() {
+            return Err(UiError::Http("thumbnail extraction failed".to_string()));
+        }
+
+        let bytes = output.stdout;
+        if let Ok(mut guard) = self.thumb_cache.lock() {
+            if guard.len() > 256 {
+                guard.clear();
+            }
+            guard.insert(key, bytes.clone());
+        }
+        Ok(bytes)
+    }
+}
+
+fn add_cors_headers<R: Read>(mut resp: Response<R>) -> Response<R> {
+    for (k, v) in [
+        ("Access-Control-Allow-Origin", "*"),
+        ("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+        ("Access-Control-Allow-Headers", "Range, Content-Type"),
+        (
+            "Access-Control-Expose-Headers",
+            "Content-Range, Accept-Ranges, Content-Length, X-Overlay-X, X-Overlay-Y, X-Canvas-W, X-Canvas-H",
+        ),
+    ] {
+        if let Ok(hdr) = Header::from_bytes(k, v) {
+            resp = resp.with_header(hdr);
+        }
+    }
+    resp
+}
+
+fn json_response(status: u16, payload: &serde_json::Value) -> Response<Cursor<Vec<u8>>> {
+    let bytes = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    let mut resp = Response::from_data(bytes).with_status_code(StatusCode(status));
+    if let Ok(hdr) = Header::from_bytes("Content-Type", "application/json; charset=utf-8") {
+        resp = resp.with_header(hdr);
+    }
+    add_cors_headers(resp)
 }
 
 fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<AtomicBool>) {
     while !stop_flag.load(Ordering::Relaxed) {
         match server.recv_timeout(Duration::from_millis(100)) {
             Ok(Some(mut request)) => {
-                let path = request.url().split('?').next().unwrap_or("/").to_string();
+                let raw_url = request.url().to_string();
+                let (path, query_map) = split_url_query(&raw_url);
                 let method = request.method().clone();
+
+                if method == Method::Options {
+                    let resp = add_cors_headers(
+                        Response::from_data(Vec::new()).with_status_code(StatusCode(204)),
+                    );
+                    let _ = request.respond(resp);
+                    continue;
+                }
+
+                // Streaming media endpoint with HTTP 206 Range support
+                if method == Method::Get && path == "/media" {
+                    let Some(media_path_str) = query_map.get("path") else {
+                        let _ = request.respond(json_response(
+                            400,
+                            &serde_json::json!({ "error": "missing 'path' query param" }),
+                        ));
+                        continue;
+                    };
+                    let media_path = PathBuf::from(media_path_str);
+                    if !media_path.is_file() {
+                        let _ = request.respond(json_response(
+                            404,
+                            &serde_json::json!({ "error": "media file not found" }),
+                        ));
+                        continue;
+                    }
+                    let range_hdr = request
+                        .headers()
+                        .iter()
+                        .find(|h| h.field.as_str().to_string().eq_ignore_ascii_case("range"))
+                        .map(|h| h.value.as_str().to_string());
+                    serve_media_file(request, &media_path, range_hdr.as_deref());
+                    continue;
+                }
+
+                // Audio waveform peaks endpoint
+                if method == Method::Get && path == "/waveform" {
+                    let Some(media_path_str) = query_map.get("path") else {
+                        let _ = request.respond(json_response(
+                            400,
+                            &serde_json::json!({ "error": "missing 'path' query param" }),
+                        ));
+                        continue;
+                    };
+                    let bars = query_map
+                        .get("bars")
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(160);
+                    let resp = match core.get_or_compute_waveform(Path::new(media_path_str), bars) {
+                        Ok(peaks) => json_response(200, &serde_json::json!({ "bars": peaks })),
+                        Err(err) => {
+                            json_response(500, &serde_json::json!({ "error": err.to_string() }))
+                        }
+                    };
+                    let _ = request.respond(resp);
+                    continue;
+                }
+
+                // Video filmstrip thumbnail endpoint
+                if method == Method::Get && path == "/thumb" {
+                    let Some(media_path_str) = query_map.get("path") else {
+                        let _ = request.respond(json_response(
+                            400,
+                            &serde_json::json!({ "error": "missing 'path' query param" }),
+                        ));
+                        continue;
+                    };
+                    let t = query_map
+                        .get("t")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0);
+                    let w = query_map
+                        .get("w")
+                        .and_then(|s| s.parse::<u32>().ok())
+                        .unwrap_or(120);
+                    match core.get_or_compute_thumb(Path::new(media_path_str), t, w) {
+                        Ok(bytes) => {
+                            let mut resp =
+                                Response::from_data(bytes).with_status_code(StatusCode(200));
+                            if let Ok(hdr) = Header::from_bytes("Content-Type", "image/jpeg") {
+                                resp = resp.with_header(hdr);
+                            }
+                            if let Ok(hdr) = Header::from_bytes("Cache-Control", "max-age=300") {
+                                resp = resp.with_header(hdr);
+                            }
+                            let _ = request.respond(add_cors_headers(resp));
+                        }
+                        Err(err) => {
+                            let _ = request.respond(json_response(
+                                500,
+                                &serde_json::json!({ "error": err.to_string() }),
+                            ));
+                        }
+                    }
+                    continue;
+                }
+
+                // Active vector overlay metadata & rasterized PNG for 60fps HTML overlay stage
+                if method == Method::Get && path == "/vector-meta" {
+                    let t = query_map
+                        .get("t")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0);
+                    let proj = core
+                        .cached
+                        .read()
+                        .expect("cached lock poisoned")
+                        .project
+                        .clone();
+                    let active: Vec<serde_json::Value> = proj
+                        .vector_overlays
+                        .iter()
+                        .filter(|v| t >= v.start_sec && t <= v.end_sec)
+                        .map(|v| {
+                            serde_json::json!({
+                                "id": v.id,
+                                "start_sec": v.start_sec,
+                                "end_sec": v.end_sec,
+                                "url": format!("{}/vector-png?id={}&t={t:.2}", core.control_url, percent_encode(&v.id))
+                            })
+                        })
+                        .collect();
+                    let _ = request.respond(json_response(
+                        200,
+                        &serde_json::json!({
+                            "canvas_w": proj.canvas.width,
+                            "canvas_h": proj.canvas.height,
+                            "items": active
+                        }),
+                    ));
+                    continue;
+                }
+
+                if method == Method::Get && path == "/vector-png" {
+                    let Some(id) = query_map.get("id") else {
+                        let _ = request.respond(json_response(
+                            400,
+                            &serde_json::json!({ "error": "missing 'id'" }),
+                        ));
+                        continue;
+                    };
+                    let t = query_map
+                        .get("t")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(0.0);
+                    let proj = core
+                        .cached
+                        .read()
+                        .expect("cached lock poisoned")
+                        .project
+                        .clone();
+                    let preview_proj = preview_scaled_project(&proj);
+                    let pw = preview_proj.canvas.width.max(16);
+                    let ph = preview_proj.canvas.height.max(16);
+                    let Some(item) = preview_proj.vector_overlays.iter().find(|v| v.id == *id)
+                    else {
+                        let _ = request.respond(json_response(
+                            404,
+                            &serde_json::json!({ "error": "vector overlay not found" }),
+                        ));
+                        continue;
+                    };
+                    let res = {
+                        let mut engines = core.engines.lock().expect("engines lock poisoned");
+                        engines.text.rasterize_vector_overlay(item, pw, ph, t)
+                    };
+                    match res {
+                        Ok(ov) => match encode_rgba_png(&ov.rgba, ov.width, ov.height) {
+                            Ok(png) => {
+                                let mut resp =
+                                    Response::from_data(png).with_status_code(StatusCode(200));
+                                for (k, v) in [
+                                    ("Content-Type", "image/png".to_string()),
+                                    ("X-Overlay-X", ov.x_px.to_string()),
+                                    ("X-Overlay-Y", ov.y_px.to_string()),
+                                    ("X-Canvas-W", pw.to_string()),
+                                    ("X-Canvas-H", ph.to_string()),
+                                ] {
+                                    if let Ok(hdr) = Header::from_bytes(k, v) {
+                                        resp = resp.with_header(hdr);
+                                    }
+                                }
+                                let _ = request.respond(add_cors_headers(resp));
+                            }
+                            Err(err) => {
+                                let _ = request.respond(json_response(
+                                    500,
+                                    &serde_json::json!({ "error": err.to_string() }),
+                                ));
+                            }
+                        },
+                        Err(err) => {
+                            let _ = request.respond(json_response(
+                                500,
+                                &serde_json::json!({ "error": err.to_string() }),
+                            ));
+                        }
+                    }
+                    continue;
+                }
+
                 let mut body = String::new();
                 let _ = request.as_reader().read_to_string(&mut body);
 
-                let (status, payload) = match (method, path.as_str()) {
+                let resp = match (method, path.as_str()) {
                     (Method::Post, "/notify") => match core.poll_external_changes() {
                         Ok(updated) => {
                             let snap = core.snapshot();
-                            (
-                                StatusCode(200),
-                                serde_json::json!({
+                            json_response(
+                                200,
+                                &serde_json::json!({
                                     "ok": true,
                                     "updated": updated,
                                     "revision": snap.preview_state.revision,
@@ -1212,18 +1940,16 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                 }),
                             )
                         }
-                        Err(err) => (
-                            StatusCode(500),
-                            serde_json::json!({ "ok": false, "error": err.to_string() }),
+                        Err(err) => json_response(
+                            500,
+                            &serde_json::json!({ "ok": false, "error": err.to_string() }),
                         ),
                     },
                     (Method::Get, "/state") => {
                         let snap = core.snapshot();
-                        (
-                            StatusCode(200),
-                            serde_json::to_value(&snap)
-                                .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() })),
-                        )
+                        let val = serde_json::to_value(&snap)
+                            .unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }));
+                        json_response(200, &val)
                     }
                     (Method::Post, "/seek") => {
                         #[derive(Deserialize)]
@@ -1243,19 +1969,19 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                     ))
                                 };
                                 match res {
-                                    Ok(snap) => (
-                                        StatusCode(200),
-                                        serde_json::to_value(&snap).unwrap_or_default(),
+                                    Ok(snap) => json_response(
+                                        200,
+                                        &serde_json::to_value(&snap).unwrap_or_default(),
                                     ),
-                                    Err(err) => (
-                                        StatusCode(400),
-                                        serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    Err(err) => json_response(
+                                        400,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
                                     ),
                                 }
                             }
-                            Err(err) => (
-                                StatusCode(400),
-                                serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
                             ),
                         }
                     }
@@ -1268,47 +1994,247 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                             note: Option<String>,
                         }
                         match serde_json::from_str::<MarkerReq>(&body) {
-                            Ok(req) => {
-                                match core.add_marker(
-                                    req.time_sec,
-                                    req.label,
-                                    req.color,
-                                    req.note,
-                                    true,
-                                ) {
-                                    Ok(id) => (
-                                        StatusCode(200),
-                                        serde_json::json!({ "ok": true, "added_id": id }),
-                                    ),
-                                    Err(err) => (
-                                        StatusCode(400),
-                                        serde_json::json!({ "ok": false, "error": err.to_string() }),
-                                    ),
-                                }
-                            }
-                            Err(err) => (
-                                StatusCode(400),
-                                serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            Ok(req) => match core.add_marker(
+                                req.time_sec,
+                                req.label,
+                                req.color,
+                                req.note,
+                                true,
+                            ) {
+                                Ok(id) => json_response(
+                                    200,
+                                    &serde_json::json!({ "ok": true, "added_id": id }),
+                                ),
+                                Err(err) => json_response(
+                                    400,
+                                    &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
                             ),
                         }
                     }
-                    _ => (
-                        StatusCode(404),
-                        serde_json::json!({ "ok": false, "error": "not found" }),
+                    _ => json_response(
+                        404,
+                        &serde_json::json!({ "ok": false, "error": "not found" }),
                     ),
                 };
 
-                let json_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-                let mut resp = Response::from_data(json_bytes).with_status_code(status);
-                if let Ok(hdr) = Header::from_bytes("Content-Type", "application/json") {
-                    resp = resp.with_header(hdr);
-                }
                 let _ = request.respond(resp);
             }
             Ok(None) => {}
             Err(_) => break,
         }
     }
+}
+
+fn serve_media_file(request: tiny_http::Request, path: &Path, range_header: Option<&str>) {
+    let mut file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) => {
+            let _ = request.respond(json_response(
+                500,
+                &serde_json::json!({ "error": err.to_string() }),
+            ));
+            return;
+        }
+    };
+    let total_len = match file.metadata() {
+        Ok(m) => m.len(),
+        Err(err) => {
+            let _ = request.respond(json_response(
+                500,
+                &serde_json::json!({ "error": err.to_string() }),
+            ));
+            return;
+        }
+    };
+    let mime = guess_mime(path);
+
+    if let Some(raw_range) = range_header
+        && let Some((start, end_opt)) = parse_byte_range(raw_range, total_len)
+    {
+        let max_end = start
+            .saturating_add(MAX_MEDIA_RANGE_BYTES - 1)
+            .min(total_len.saturating_sub(1));
+        let end = end_opt.map(|e| e.min(max_end)).unwrap_or(max_end);
+        let chunk_len = end.saturating_sub(start) + 1;
+
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            let _ = request.respond(json_response(
+                500,
+                &serde_json::json!({ "error": "seek failed" }),
+            ));
+            return;
+        }
+        let mut buf = Vec::with_capacity(chunk_len as usize);
+        if file.take(chunk_len).read_to_end(&mut buf).is_err() {
+            let _ = request.respond(json_response(
+                500,
+                &serde_json::json!({ "error": "read failed" }),
+            ));
+            return;
+        }
+
+        let mut resp = Response::from_data(buf).with_status_code(StatusCode(206));
+        for (k, v) in [
+            ("Content-Type", mime.to_string()),
+            ("Accept-Ranges", "bytes".to_string()),
+            ("Content-Range", format!("bytes {start}-{end}/{total_len}")),
+            ("Content-Length", chunk_len.to_string()),
+        ] {
+            if let Ok(hdr) = Header::from_bytes(k, v) {
+                resp = resp.with_header(hdr);
+            }
+        }
+        let _ = request.respond(add_cors_headers(resp));
+        return;
+    }
+
+    // Fallback: serve initial chunk or full file via tiny_http reader
+    let mut resp = Response::from_file(file).with_status_code(StatusCode(200));
+    for (k, v) in [
+        ("Content-Type", mime.to_string()),
+        ("Accept-Ranges", "bytes".to_string()),
+        ("Content-Length", total_len.to_string()),
+    ] {
+        if let Ok(hdr) = Header::from_bytes(k, v) {
+            resp = resp.with_header(hdr);
+        }
+    }
+    let _ = request.respond(add_cors_headers(resp));
+}
+
+fn parse_byte_range(raw: &str, total_len: u64) -> Option<(u64, Option<u64>)> {
+    if total_len == 0 {
+        return None;
+    }
+    let spec = raw.trim().strip_prefix("bytes=")?;
+    let first = spec.split(',').next()?.trim();
+    let (start_s, end_s) = first.split_once('-')?;
+    let start = start_s.trim().parse::<u64>().ok()?;
+    if start >= total_len {
+        return None;
+    }
+    let end = if end_s.trim().is_empty() {
+        None
+    } else {
+        Some(end_s.trim().parse::<u64>().ok()?.min(total_len - 1))
+    };
+    if let Some(e) = end
+        && e < start
+    {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn guess_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("mp4" | "m4v") => "video/mp4",
+        Some("mov") => "video/quicktime",
+        Some("webm") => "video/webm",
+        Some("mkv") => "video/x-matroska",
+        Some("avi") => "video/x-msvideo",
+        Some("wav") => "audio/wav",
+        Some("mp3") => "audio/mpeg",
+        Some("flac") => "audio/flac",
+        Some("aac" | "m4a") => "audio/mp4",
+        Some("ogg") => "audio/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
+fn split_url_query(raw_url: &str) -> (String, HashMap<String, String>) {
+    let mut map = HashMap::new();
+    let Some((path, query)) = raw_url.split_once('?') else {
+        return (raw_url.to_string(), map);
+    };
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        map.insert(percent_decode(k), percent_decode(v));
+    }
+    (path.to_string(), map)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                } else {
+                    out.push(b'%');
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push('%');
+                out.push_str(&format!("{b:02X}"));
+            }
+        }
+    }
+    out
+}
+
+fn parse_sub_style(raw: &str) -> SubtitleStyle {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "punch" => SubtitleStyle::Punch,
+        "title_card" | "title-card" => SubtitleStyle::TitleCard,
+        _ => SubtitleStyle::Default,
+    }
+}
+
+fn parse_sub_pos(raw: &str) -> SubtitlePosition {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "top" => SubtitlePosition::Top,
+        "center" => SubtitlePosition::Center,
+        _ => SubtitlePosition::Bottom,
+    }
+}
+
+fn parse_transition_kind(raw: &str) -> Result<TransitionKind, UiError> {
+    let json_str = format!("\"{}\"", raw.trim().replace('-', "_"));
+    serde_json::from_str::<TransitionKind>(&json_str).map_err(|_| {
+        UiError::Timeline(TimelineError::InvalidParam(format!(
+            "unknown transition kind: {raw}"
+        )))
+    })
 }
 
 fn run_external_poller(core: Arc<SessionCore>, stop_flag: Arc<AtomicBool>) {

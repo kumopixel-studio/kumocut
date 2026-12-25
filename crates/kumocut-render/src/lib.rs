@@ -5,11 +5,13 @@ pub mod ffmpeg;
 pub mod preview;
 pub mod probe;
 pub mod render;
+pub mod storyboard;
 
 pub use asr::{
-    AsrBackend, AsrOptions, AsrSegment, AsrTranscript, AsrWord, MockAsrBackend,
-    OpenAiWhisperHttpBackend, TranscriptImportBackend, WhisperCliBackend,
-    apply_transcript_to_project, transcribe_media,
+    AsrBackend, AsrOptions, AsrSegment, AsrTranscript, AsrWord, FfmpegWhisperBackend,
+    MockAsrBackend, OpenAiWhisperHttpBackend, TranscriptImportBackend, WhisperCliBackend,
+    apply_transcript_to_project, build_ffmpeg_whisper_filter, default_whisper_model_dir,
+    download_whisper_model, download_whisper_model_from_url, transcribe_media, whisper_model_path,
 };
 pub use audit::{AudioAuditReport, SilentSpan, audit_audio};
 pub use autocut::{
@@ -22,3 +24,4 @@ pub use ffmpeg::{
 pub use preview::{ContactSheetOptions, ContactSheetResult, generate_contact_sheet};
 pub use probe::{MediaProbeInfo, probe_media};
 pub use render::{RenderBackend, RenderOptions, RenderResult, render_frame_rgba, render_project};
+pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};

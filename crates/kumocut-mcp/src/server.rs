@@ -10,14 +10,15 @@ use tempfile::TempDir;
 
 use kumocut_assets::{
     AssetCatalog, AssetQuery, AssetTier, AssetType, SplitVariationsOptions, analyze_wav,
-    install_pack_from_source, split_audio_variations,
+    fetch_bigsoundbank_cc0_starter, install_pack_from_source, split_audio_variations,
 };
 use kumocut_render::{
-    AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions, MockAsrBackend,
-    OpenAiWhisperHttpBackend, RenderBackend, RenderOptions, TranscriptImportBackend,
-    WhisperCliBackend, apply_transcript_to_project, audit_audio, auto_cut_into_project,
-    detect_scene_cuts, detect_silence_gaps, ensure_ffmpeg, generate_contact_sheet, probe_media,
-    render_project, transcribe_media,
+    AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions, FfmpegWhisperBackend,
+    MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
+    TranscriptImportBackend, WhisperCliBackend, analyze_video, apply_transcript_to_project,
+    audit_audio, auto_cut_into_project, detect_scene_cuts, detect_silence_gaps,
+    download_whisper_model, ensure_ffmpeg, generate_contact_sheet, probe_media, render_project,
+    transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     BlendMode, ChromaKeyConfig, DuckingParams, EasingKind, EffectKind, FancyCaptionPreset, FitMode,
@@ -899,6 +900,18 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 "mock" => Box::new(MockAsrBackend::new()),
                 "openai-http" | "openai_http" => Box::new(OpenAiWhisperHttpBackend::new()),
                 "whisper-cli" | "whisper_cli" => Box::new(WhisperCliBackend::new()),
+                "ffmpeg-whisper" | "ffmpeg_whisper" => {
+                    let model_ref = opts.model.as_deref().unwrap_or("base");
+                    let model_path = {
+                        let p = PathBuf::from(model_ref);
+                        if p.exists() {
+                            p
+                        } else {
+                            whisper_model_path(model_ref)
+                        }
+                    };
+                    Box::new(FfmpegWhisperBackend::new(model_path, true))
+                }
                 "import" => Box::new(TranscriptImportBackend::new()),
                 other => return Err(anyhow!("unknown ASR backend: {other}")),
             };
@@ -1177,6 +1190,36 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             }
             opts.backend = parse_render_backend(opt_str(args, "backend"))?;
             Ok(serde_json::to_value(render_project(&project, &opts)?)?)
+        }
+        "video_analyze" => {
+            let media = Path::new(req_str(args, "media")?);
+            let out_dir = Path::new(req_str(args, "out_dir")?);
+            let opts = AnalyzeOptions {
+                max_shots: opt_u32(args, "max_shots", 24) as usize,
+                scene_threshold: opt_f64(args, "scene_threshold").unwrap_or(0.30),
+                language: opt_str(args, "language")
+                    .map(ToString::to_string)
+                    .or_else(|| Some("zh".to_string())),
+                asr_model_name: opt_str(args, "asr_model").unwrap_or("base").to_string(),
+                asr_model_path: None,
+                run_asr: opt_bool(args, "run_asr", true),
+                use_gpu_asr: opt_bool(args, "use_gpu_asr", true),
+            };
+            Ok(serde_json::to_value(analyze_video(media, out_dir, &opts)?)?)
+        }
+        "asr_download_model" => {
+            let model = opt_str(args, "model").unwrap_or("base");
+            let dest_dir = opt_str(args, "dest_dir").map(PathBuf::from);
+            let path = download_whisper_model(model, dest_dir.as_deref())?;
+            Ok(json!({ "model": model, "path": path.to_string_lossy() }))
+        }
+        "asset_fetch_cc0_starter" => {
+            let out_dir = Path::new(req_str(args, "dir")?);
+            let catalog = opt_str(args, "catalog").map(PathBuf::from);
+            Ok(serde_json::to_value(fetch_bigsoundbank_cc0_starter(
+                out_dir,
+                catalog.as_deref(),
+            )?)?)
         }
         other => Err(anyhow!("unknown tool: {other}")),
     }
@@ -1552,7 +1595,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "media": { "type": "string" },
-                    "backend": { "type": "string", "enum": ["mock", "openai-http", "whisper-cli", "import"] },
+                    "backend": { "type": "string", "enum": ["mock", "openai-http", "whisper-cli", "ffmpeg-whisper", "import"] },
                     "language": { "type": "string" },
                     "model": { "type": "string" },
                     "prompt": { "type": "string" },
@@ -1750,6 +1793,47 @@ fn tool_definitions() -> Value {
                     "backend": { "type": "string", "enum": ["auto", "ffmpeg", "gpu"] }
                 },
                 "required": ["project", "out"]
+            }
+        }),
+        json!({
+            "name": "video_analyze",
+            "description": "Analyze a video into shots, optional offline GPU Whisper ASR transcript, baked-subtitle detection, numbered storyboard.jpg, and dossier.json.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "string" },
+                    "out_dir": { "type": "string" },
+                    "max_shots": { "type": "integer" },
+                    "scene_threshold": { "type": "number" },
+                    "language": { "type": "string" },
+                    "asr_model": { "type": "string" },
+                    "run_asr": { "type": "boolean" },
+                    "use_gpu_asr": { "type": "boolean" }
+                },
+                "required": ["media", "out_dir"]
+            }
+        }),
+        json!({
+            "name": "asr_download_model",
+            "description": "Download a whisper.cpp GGML model (tiny, base, small, medium) for offline GPU FFmpeg Whisper ASR.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "model": { "type": "string", "enum": ["tiny", "base", "small", "medium"] },
+                    "dest_dir": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "asset_fetch_cc0_starter",
+            "description": "Download real curated BigSoundBank CC0-1.0 SFX, normalize to -14 LUFS, extract hit_point_sec, and build catalog.json.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string" },
+                    "catalog": { "type": "string" }
+                },
+                "required": ["dir"]
             }
         }),
     ])

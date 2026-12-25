@@ -685,3 +685,50 @@ sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
             .is_file()
     );
 }
+
+#[test]
+fn fetch_cc0_starter_from_mock_server_normalizes_and_writes_catalog() {
+    use kumocut_assets::{STARTER_CC0_SFX, fetch_bigsoundbank_cc0_starter_from_base};
+
+    let tmp = TempDir::new().unwrap();
+    let sample_dir = tmp.path().join("samples");
+    let synth_files = synthesize_starter_sfx(&sample_dir).unwrap();
+    let sample_wav = fs::read(&synth_files[1]).unwrap(); // slap wav
+
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let count = STARTER_CC0_SFX.len();
+    let wav_clone = sample_wav.clone();
+    let handle = thread::spawn(move || {
+        for req in server.incoming_requests().take(count) {
+            let url = req.url().to_string();
+            if url.ends_with("0572.mp3") || url.ends_with("0597.mp3") {
+                let _ = req.respond(Response::from_data(wav_clone.clone()));
+            } else {
+                let _ = req.respond(Response::from_string("missing").with_status_code(404));
+            }
+        }
+    });
+
+    let out_dir = tmp.path().join("bsb_pack");
+    let catalog_path = tmp.path().join("catalog.json");
+    let report =
+        fetch_bigsoundbank_cc0_starter_from_base(&out_dir, Some(&catalog_path), &base_url).unwrap();
+    handle.join().unwrap();
+
+    assert_eq!(report.downloaded.len(), 2);
+    assert!(report.out_dir.contains("bsb_pack"));
+    assert!(Path::new(&report.manifest_path).exists());
+    assert!(catalog_path.exists());
+
+    let catalog = AssetCatalog::load(&catalog_path).unwrap();
+    assert_eq!(catalog.entries.len(), 2);
+    assert!(
+        catalog
+            .entries
+            .iter()
+            .all(|e| e.license == LicenseKind::Cc0 && e.redistribute_allowed)
+    );
+}

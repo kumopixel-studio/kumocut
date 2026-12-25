@@ -105,7 +105,7 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
-fn read_wav_f32(path: &Path) -> Result<(WavSpec, Vec<f32>), AssetError> {
+pub(crate) fn read_wav_f32(path: &Path) -> Result<(WavSpec, Vec<f32>), AssetError> {
     let mut reader = WavReader::open(path)?;
     let spec = reader.spec();
     let interleaved = match (spec.sample_format, spec.bits_per_sample) {
@@ -137,7 +137,11 @@ fn read_wav_f32(path: &Path) -> Result<(WavSpec, Vec<f32>), AssetError> {
     Ok((spec, interleaved))
 }
 
-fn write_wav_f32(path: &Path, in_spec: WavSpec, samples: &[f32]) -> Result<(), AssetError> {
+pub(crate) fn write_wav_f32(
+    path: &Path,
+    in_spec: WavSpec,
+    samples: &[f32],
+) -> Result<(), AssetError> {
     let out_spec = match (in_spec.sample_format, in_spec.bits_per_sample) {
         (SampleFormat::Float, 32) => WavSpec {
             channels: in_spec.channels.max(1),

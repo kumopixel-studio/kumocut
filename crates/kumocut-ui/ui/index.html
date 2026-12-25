@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>kumocut — 人机协同预览</title>
+  <title>kumocut — AI 原生协同剪辑器</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -14,133 +14,215 @@
     </div>
   </div>
 
-  <div class="shell">
+  <div class="app-shell">
+    <!-- Top Studio Bar -->
     <header class="topbar">
       <div class="brand">
         <span class="brand-dot"></span>
         <span class="brand-name">kumocut</span>
-        <span id="project-name" class="project-name">Loading project…</span>
+        <span id="project-name" class="project-name">Loading…</span>
+        <span id="canvas-dims" class="pill">-</span>
+      </div>
+      <div class="topbar-actions">
+        <button id="btn-undo" class="btn btn-sm" title="撤销 (Ctrl+Z)">撤销</button>
+        <button id="btn-redo" class="btn btn-sm" title="重做 (Ctrl+Y)">重做</button>
+        <button id="btn-split" class="btn btn-sm" title="在播放头分割视频 (S)">分割 S</button>
+        <button id="btn-quick-marker" class="btn btn-sm" title="在播放头留标记给 AI (M)">标记 M</button>
+        <button id="btn-export" class="btn btn-sm btn-accent" title="导出 MP4 成片">导出 MP4</button>
       </div>
       <div class="sync-bar">
-        <button id="btn-undo" class="btn btn-sm" title="撤销 Undo">撤销</button>
-        <button id="btn-redo" class="btn btn-sm" title="重做 Redo">重做</button>
-        <button id="btn-export" class="btn btn-sm btn-accent" title="导出 MP4 成片">导出 MP4</button>
         <span id="sync-actor-badge" class="badge badge-neutral">actor: -</span>
         <span id="sync-rev-badge" class="badge badge-rev">rev 0</span>
-        <span id="sync-play-badge" class="badge badge-paused">PAUSED</span>
-        <span id="sync-time-badge" class="badge badge-mono">0.000s (f0)</span>
-        <span id="sync-url-badge" class="badge badge-url" title="Local AI sync notify endpoint">bridge: -</span>
+        <span id="sync-url-badge" class="badge badge-url" title="Local HTTP streaming & AI sync bridge">bridge: -</span>
       </div>
     </header>
 
     <div id="toast-banner" class="toast hidden"></div>
 
-    <main class="workspace">
-      <section class="viewport-pane">
-        <div class="canvas-stage">
-          <img id="preview-frame" alt="Rendered video preview frame" />
-          <div id="empty-hint" class="empty-hint hidden">
-            <div class="empty-hint-title">时间线还是空的</div>
-            <div class="empty-hint-sub">直接从资源管理器拖入视频 / 音频 / LUT(.cube) / SRT 文件</div>
-            <button id="btn-empty-demo" class="btn btn-accent">一键生成 3s 演示素材</button>
-          </div>
-          <div id="render-error-banner" class="render-error hidden"></div>
+    <!-- Middle 3-column Studio Workspace -->
+    <main class="studio-main">
+      <!-- Left Library & AI Collaboration Pane -->
+      <aside class="left-pane">
+        <div class="tab-bar">
+          <button class="tab-btn active" data-tab="library">素材库</button>
+          <button class="tab-btn" data-tab="pack">短剧包装</button>
+          <button class="tab-btn" data-tab="collab">AI 协作 <span id="marker-count" class="pill-mini">0</span></button>
         </div>
 
-        <div class="transport-panel">
-          <div class="scrubber-wrap">
-            <div id="marker-track" class="marker-track"></div>
-            <input id="scrubber" type="range" min="0" max="1" value="0" step="1" />
+        <div id="tab-library" class="tab-body active">
+          <div class="drop-hint-box">
+            <strong>拖拽导入</strong>
+            <span>直接把本地 MP4 / MOV / WAV / MP3 / .cube / .srt 拖进窗口即可入轨</span>
           </div>
-          <div class="transport-controls">
-            <div class="btn-group">
-              <button id="btn-prev-frame" class="btn" title="Step -1 frame">-1f</button>
-              <button id="btn-play-pause" class="btn btn-primary">Play</button>
-              <button id="btn-next-frame" class="btn" title="Step +1 frame">+1f</button>
-            </div>
-            <div class="time-readout">
-              <span id="playhead-readout" class="mono">00:00.000 / 00:00.000</span>
-              <span id="frame-readout" class="mono muted">Frame 0 / 0 @ 30fps</span>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <aside class="sidebar">
-        <section class="panel">
-          <div class="panel-header">
-            <h2>导入素材</h2>
-            <span class="pill">支持拖拽</span>
-          </div>
-          <div class="import-tip">直接把本地文件拖进窗口即可自动识别入轨</div>
-          <form id="import-form" class="marker-form">
-            <label>
-              本地文件路径
-              <input id="import-path" type="text" placeholder="C:\path\to\video.mp4 或 sfx.wav" />
-            </label>
-            <div class="import-row">
+          <form id="import-form" class="stack-form">
+            <input id="import-path" type="text" placeholder="或粘贴本地文件路径…" />
+            <div class="row-2">
               <select id="import-target">
                 <option value="auto">自动识别</option>
                 <option value="video">视频轨</option>
                 <option value="overlay">画中画叠加</option>
                 <option value="sfx">音效 SFX</option>
                 <option value="bgm">背景音乐 BGM</option>
-                <option value="lut">调色 LUT (.cube)</option>
-                <option value="subtitle">字幕 (.srt/.vtt/.txt)</option>
+                <option value="lut">调色 LUT</option>
+                <option value="subtitle">字幕 SRT</option>
               </select>
-              <button type="submit" class="btn btn-primary">导入</button>
+              <button type="submit" class="btn btn-primary btn-sm">导入</button>
             </div>
           </form>
-          <button id="btn-demo-clip" class="btn btn-accent">一键生成 3s 演示素材</button>
-        </section>
+          <button id="btn-demo-clip" class="btn btn-accent btn-sm btn-block">一键生成 3s 演示素材</button>
+        </div>
 
-        <section class="panel">
-          <div class="panel-header">
-            <h2>素材与轨道列表</h2>
-            <span id="item-count" class="pill">0</span>
-          </div>
-          <ul id="item-list" class="item-list"></ul>
-        </section>
-
-        <section class="panel">
-          <div class="panel-header">
-            <h2>Timeline Markers</h2>
-            <span id="marker-count" class="pill">0</span>
-          </div>
-          <form id="marker-form" class="marker-form">
-            <div class="form-row">
-              <label>
-                Time (s)
-                <input id="marker-time" type="number" step="0.01" min="0" value="0.00" required />
-              </label>
-              <label>
-                Color
-                <input id="marker-color" type="color" value="#f59e0b" />
-              </label>
+        <div id="tab-pack" class="tab-body">
+          <div class="section-label">快捷添加字幕</div>
+          <form id="quick-sub-form" class="stack-form">
+            <input id="quick-sub-text" type="text" placeholder="用 **关键词** 高亮放大" required />
+            <div class="row-2">
+              <select id="quick-sub-style">
+                <option value="punch">短剧强调</option>
+                <option value="default">标准对白</option>
+                <option value="title_card">居中标题</option>
+              </select>
+              <select id="quick-sub-pos">
+                <option value="bottom">底部</option>
+                <option value="top">顶部</option>
+                <option value="center">居中</option>
+              </select>
             </div>
-            <label>
-              Label (visible immediately to AI)
-              <input id="marker-label" type="text" placeholder="e.g. Fix lip sync / Cut tighter" required />
-            </label>
-            <label>
-              Note (optional)
-              <input id="marker-note" type="text" placeholder="Director note for AI agent…" />
-            </label>
-            <button type="submit" class="btn btn-accent">Add Human Marker</button>
+            <button type="submit" class="btn btn-primary btn-sm">添加到播放头 (+2.5s)</button>
+          </form>
+
+          <div class="section-label">转场与特效</div>
+          <div class="chip-grid">
+            <button class="chip-btn" data-tr="crossfade">交叉溶解</button>
+            <button class="chip-btn" data-tr="zoom_in">推进缩放</button>
+            <button class="chip-btn" data-tr="flash_cut">闪白转场</button>
+            <button class="chip-btn" data-tr="glitch_slice">故障切片</button>
+            <button class="chip-btn" data-fx="flash_white">闪白特效</button>
+            <button class="chip-btn" data-fx="shake">震屏冲击</button>
+            <button class="chip-btn" data-fx="zoom_punch">卡点缩放</button>
+            <button class="chip-btn" data-fx="vignette">悬疑暗角</button>
+          </div>
+
+          <div class="section-label">短剧包装宏</div>
+          <form id="macro-form" class="stack-form">
+            <select id="macro-kind">
+              <option value="drama.wechat_reveal">微信弹窗</option>
+              <option value="drama.character_intro">人物铭牌</option>
+              <option value="drama.slap_combo">打脸冲击组合</option>
+              <option value="drama.flashback">回忆闪回组合</option>
+              <option value="drama.cliffhanger_freeze">悬念定格</option>
+            </select>
+            <input id="macro-arg1" type="text" placeholder="发送人 / 人物名 / 标题" />
+            <input id="macro-arg2" type="text" placeholder="消息内容 / 身份头衔" />
+            <button type="submit" class="btn btn-accent btn-sm">应用到播放头</button>
+          </form>
+        </div>
+
+        <div id="tab-collab" class="tab-body">
+          <form id="marker-form" class="stack-form">
+            <div class="row-2">
+              <input id="marker-time" type="number" step="0.01" min="0" value="0.00" required />
+              <input id="marker-color" type="color" value="#f59e0b" />
+            </div>
+            <input id="marker-label" type="text" placeholder="批注标题（AI 立即感知）" required />
+            <input id="marker-note" type="text" placeholder="详细修改意见（可选）" />
+            <button type="submit" class="btn btn-accent btn-sm">添加人类标记</button>
           </form>
           <ul id="marker-list" class="marker-list"></ul>
-        </section>
+        </div>
+      </aside>
 
-        <section class="panel">
-          <div class="panel-header">
-            <h2>Track Summary</h2>
-            <span id="canvas-dims" class="pill">-</span>
+      <!-- Center 60fps Live Player Stage -->
+      <section class="player-pane">
+        <div class="player-header">
+          <span class="mode-group">
+            <button id="mode-live" class="pill-btn active" title="HTML5 原生 60fps 有声播放">60fps 实时有声</button>
+            <button id="mode-gpu" class="pill-btn" title="wgpu 着色器精确单帧预览">GPU 单帧精确</button>
+          </span>
+          <span id="player-status" class="muted mono">准备就绪</span>
+        </div>
+
+        <div class="canvas-stage">
+          <div id="aspect-frame" class="aspect-frame">
+            <div id="fx-layer" class="fx-layer">
+              <video id="live-video" playsinline preload="auto"></video>
+              <img id="gpu-frame" class="hidden" alt="GPU rendered frame" />
+              <div id="flash-layer" class="flash-layer"></div>
+              <div id="vignette-layer" class="vignette-layer hidden"></div>
+              <div id="vector-layer" class="vector-layer"></div>
+              <div id="subtitle-layer" class="subtitle-layer"></div>
+            </div>
+            <div id="empty-hint" class="empty-hint hidden">
+              <div class="empty-hint-title">时间线还是空的</div>
+              <div class="empty-hint-sub">拖入本地视频 / 音频 / 字幕，或一键生成演示片段</div>
+              <button id="btn-empty-demo" class="btn btn-accent">一键生成 3s 演示素材</button>
+            </div>
+            <div id="render-error-banner" class="render-error hidden"></div>
           </div>
-          <div id="track-summary" class="track-grid"></div>
-        </section>
+        </div>
+
+        <div class="transport-bar">
+          <div class="transport-left">
+            <button id="btn-prev-frame" class="btn btn-sm" title="上一帧 (←)">-1f</button>
+            <button id="btn-play-pause" class="btn btn-primary btn-sm" title="播放/暂停 (Space)">播放</button>
+            <button id="btn-next-frame" class="btn btn-sm" title="下一帧 (→)">+1f</button>
+            <span id="playhead-readout" class="mono timecode">00:00.000 / 00:00.000</span>
+          </div>
+          <div class="transport-right">
+            <label class="inline-ctrl" title="预览主音量">
+              <span>音量</span>
+              <input id="master-volume" type="range" min="0" max="1" step="0.05" value="0.9" />
+            </label>
+            <label class="inline-ctrl" title="时间线缩放">
+              <span>缩放</span>
+              <input id="timeline-zoom" type="range" min="20" max="200" step="5" value="80" />
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Context Inspector -->
+      <aside class="inspector-pane">
+        <div class="inspector-header">
+          <h2>属性检查器</h2>
+          <span id="selected-id-pill" class="pill">未选中</span>
+        </div>
+        <div id="inspector-body" class="inspector-body">
+          <div class="empty-inspector">点击下方时间线上的任意片段、字幕、音效或标记即可编辑属性。</div>
+        </div>
       </aside>
     </main>
+
+    <!-- Bottom Interactive Multi-Track Timeline -->
+    <section class="timeline-dock">
+      <div class="timeline-scroll-wrap">
+        <div class="track-headers">
+          <div class="ruler-corner mono" id="frame-readout">f0</div>
+          <div class="track-header">标记</div>
+          <div class="track-header">T1 字幕/包装</div>
+          <div class="track-header">V2 叠加/特效</div>
+          <div class="track-header">V1 主视频</div>
+          <div class="track-header">A1 音效 SFX</div>
+          <div class="track-header">A2 配乐 BGM</div>
+        </div>
+        <div id="timeline-viewport" class="timeline-viewport">
+          <div id="timeline-canvas" class="timeline-canvas">
+            <div id="time-ruler" class="time-ruler"></div>
+            <div id="lane-markers" class="track-lane lane-markers"></div>
+            <div id="lane-text" class="track-lane lane-text"></div>
+            <div id="lane-overlay" class="track-lane lane-overlay"></div>
+            <div id="lane-video" class="track-lane lane-video"></div>
+            <div id="lane-sfx" class="track-lane lane-sfx"></div>
+            <div id="lane-bgm" class="track-lane lane-bgm"></div>
+            <div id="playhead-needle" class="playhead-needle">
+              <div class="playhead-cap"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
+
   <script src="app.js"></script>
 </body>
 </html>

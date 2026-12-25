@@ -5,11 +5,21 @@ use crate::model::{SubtitlePosition, SubtitleStyle, TimelineProject};
 pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> String {
     let w = project.canvas.width;
     let h = project.canvas.height;
-    let font = font_name.unwrap_or("Arial");
-    let base_size = ((h as f32) * 0.042).round().clamp(24.0, 96.0) as u32;
-    let punch_size = ((base_size as f32) * 1.18).round() as u32;
-    let title_size = ((base_size as f32) * 1.38).round() as u32;
+    let has_cjk = project.subtitle_track.iter().any(|s| {
+        s.text
+            .chars()
+            .any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+    });
+    let font = font_name.unwrap_or(if has_cjk { "Microsoft YaHei" } else { "Arial" });
+    let base_size = ((h as f32) * 0.040)
+        .min((w as f32) * 0.066)
+        .round()
+        .clamp(24.0, 96.0) as u32;
+    let punch_size = ((base_size as f32) * 1.14).min((w as f32) * 0.076).round() as u32;
+    let title_size = ((base_size as f32) * 1.18).min((w as f32) * 0.080).round() as u32;
+    let margin_h = ((w as f32) * 0.06).round().max(48.0) as u32;
     let margin_v = ((h as f32) * 0.14).round().max(24.0) as u32;
+    let title_margin_v = ((h as f32) * 0.075).round().max(48.0) as u32;
     let outline = ((base_size as f32) * 0.08).round().clamp(2.0, 8.0) as u32;
 
     let mut out = String::new();
@@ -28,16 +38,16 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
     );
     let _ = writeln!(
         out,
-        "Style: Default,{font},{base_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,{outline},2,2,48,48,{margin_v},1"
+        "Style: Default,{font},{base_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H80000000,-1,0,0,0,100,100,0,0,1,{outline},2,2,{margin_h},{margin_h},{margin_v},1"
     );
     let _ = writeln!(
         out,
-        "Style: Punch,{font},{punch_size},&H0000FFFF,&H00FFFFFF,&H00000000,&H90000000,-1,0,0,0,100,100,1,0,1,{},3,2,48,48,{margin_v},1",
-        outline + 1
+        "Style: Punch,{font},{punch_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H90000000,-1,0,0,0,100,100,1,0,1,{},3,2,{margin_h},{margin_h},{margin_v},1",
+        outline + 2
     );
     let _ = writeln!(
         out,
-        "Style: TitleCard,{font},{title_size},&H00FFFFFF,&H0000FFFF,&H00101010,&H90000000,-1,0,0,0,100,100,2,0,1,{},3,5,48,48,48,1",
+        "Style: TitleCard,{font},{title_size},&H00FFFFFF,&H0000FFFF,&H00101010,&H90000000,-1,0,0,0,100,100,1,0,1,{},3,5,{margin_h},{margin_h},{title_margin_v},1",
         outline + 1
     );
     let _ = writeln!(out);

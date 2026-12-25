@@ -13,6 +13,7 @@ tiny_http = "0.12"
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+hound = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["png"] }
 kumocut-assets = { workspace = true }
 kumocut-timeline = { workspace = true }

@@ -1620,12 +1620,12 @@ fn append_audio_mix_and_ducking(
 
     if mix_inputs.len() == 1 {
         filter_parts.push(format!(
-            "{}atrim=0:{total_dur:.4},alimiter=limit=0.95[aout]",
+            "{}atrim=0:{total_dur:.4},alimiter=limit=0.86:attack=5:release=60:level=disabled[aout]",
             mix_inputs[0]
         ));
     } else {
         filter_parts.push(format!(
-            "{}amix=inputs={}:duration=first:dropout_transition=0:normalize=0,atrim=0:{total_dur:.4},alimiter=limit=0.95[aout]",
+            "{}amix=inputs={}:duration=first:dropout_transition=0:normalize=0,atrim=0:{total_dur:.4},alimiter=limit=0.86:attack=5:release=60:level=disabled[aout]",
             mix_inputs.join(""),
             mix_inputs.len()
         ));

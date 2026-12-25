@@ -12,15 +12,17 @@ use tempfile::TempDir;
 
 use kumocut_assets::{
     AssetCatalog, AssetQuery, AssetTier, AssetType, LicenseKind, SplitVariationsOptions,
-    analyze_wav, install_pack_from_source, split_audio_variations, synthesize_starter_sfx,
+    analyze_wav, fetch_bigsoundbank_cc0_starter, install_pack_from_source, split_audio_variations,
+    synthesize_starter_sfx,
 };
 use kumocut_mcp::run_stdio_server;
 use kumocut_render::{
-    AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions, MockAsrBackend,
-    OpenAiWhisperHttpBackend, RenderBackend, RenderOptions, TranscriptImportBackend,
-    WhisperCliBackend, apply_transcript_to_project, audit_audio, auto_cut_into_project,
-    detect_scene_cuts, detect_silence_gaps, ensure_ffmpeg, generate_contact_sheet, probe_media,
-    render_project, transcribe_media,
+    AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions, FfmpegWhisperBackend,
+    MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
+    TranscriptImportBackend, WhisperCliBackend, analyze_video, apply_transcript_to_project,
+    audit_audio, auto_cut_into_project, detect_scene_cuts, detect_silence_gaps,
+    download_whisper_model, ensure_ffmpeg, generate_contact_sheet, probe_media, render_project,
+    transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     BlendMode, ChromaKeyConfig, DuckingParams, EasingKind, EffectKind, FancyCaptionPreset, FitMode,
@@ -347,6 +349,7 @@ enum CliAsrBackend {
     Mock,
     OpenaiHttp,
     WhisperCli,
+    FfmpegWhisper,
     Import,
 }
 
@@ -444,6 +447,24 @@ enum Commands {
     Inspect { project: PathBuf },
     /// Probe media file properties via ffprobe.
     Probe { media: PathBuf },
+    /// Analyze a video into shots, optional offline Whisper transcript, baked-subtitle detection, numbered storyboard.jpg, and dossier.json.
+    Analyze {
+        media: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 24)]
+        max_shots: usize,
+        #[arg(long, default_value_t = 0.30)]
+        scene_threshold: f64,
+        #[arg(long, default_value = "zh")]
+        language: String,
+        #[arg(long, default_value = "base")]
+        asr_model: String,
+        #[arg(long)]
+        no_asr: bool,
+        #[arg(long)]
+        cpu_asr: bool,
+    },
     /// Timeline editing operations.
     Timeline {
         #[command(subcommand)]
@@ -804,6 +825,12 @@ struct AddVectorArgs {
 enum AssetCommands {
     /// Synthesize 4 original CC0 starter SFX WAV files (whoosh, slap, sub boom, ui ping).
     SynthStarter { dir: PathBuf },
+    /// Download real curated BigSoundBank CC0-1.0 SFX, normalize to -14 LUFS, extract hit points, and build catalog.json.
+    FetchCc0Starter {
+        dir: PathBuf,
+        #[arg(long)]
+        catalog: Option<PathBuf>,
+    },
     /// Analyze a WAV file (peak/RMS dBFS, silence trim bounds, hit_point_sec).
     Analyze { wav: PathBuf },
     /// Split a multi-take audio file into single-hit WAV variations normalized to -14 LUFS.
@@ -870,6 +897,7 @@ enum PackCommands {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum AsrCommands {
     /// Transcribe media speech into timestamped segments and optionally apply to timeline subtitles.
     Transcribe {
@@ -898,6 +926,13 @@ enum AsrCommands {
         style: CliSubtitleStyle,
         #[arg(long, value_enum, default_value_t = CliSubtitlePosition::Bottom)]
         position: CliSubtitlePosition,
+    },
+    /// Download a whisper.cpp GGML model (tiny, base, small, medium) for offline GPU FFmpeg Whisper ASR.
+    DownloadModel {
+        #[arg(long, default_value = "base")]
+        model: String,
+        #[arg(long)]
+        dest_dir: Option<PathBuf>,
     },
 }
 
@@ -1183,6 +1218,44 @@ fn main() -> Result<()> {
                 info.has_audio
             );
             emit(json_mode, &info, &msg)?;
+        }
+        Commands::Analyze {
+            media,
+            out_dir,
+            max_shots,
+            scene_threshold,
+            language,
+            asr_model,
+            no_asr,
+            cpu_asr,
+        } => {
+            let dossier = analyze_video(
+                &media,
+                &out_dir,
+                &AnalyzeOptions {
+                    max_shots,
+                    scene_threshold,
+                    language: if language.trim().is_empty() {
+                        None
+                    } else {
+                        Some(language)
+                    },
+                    asr_model_name: asr_model,
+                    asr_model_path: None,
+                    run_asr: !no_asr,
+                    use_gpu_asr: !cpu_asr,
+                },
+            )?;
+            let msg = format!(
+                "Analyzed {} | shots={} | baked_subs={} ({:.0}%) | storyboard={} | dossier={}",
+                dossier.media_path,
+                dossier.shots.len(),
+                dossier.likely_has_baked_subtitles,
+                dossier.baked_subtitle_confidence * 100.0,
+                dossier.storyboard_image,
+                dossier.dossier_path
+            );
+            emit(json_mode, &dossier, &msg)?;
         }
         Commands::Timeline { action } => match action {
             TimelineCommands::AddClip {
@@ -1671,6 +1744,16 @@ fn main() -> Result<()> {
                     &format!("Synthesized {} starter CC0 SFX files", paths.len()),
                 )?;
             }
+            AssetCommands::FetchCc0Starter { dir, catalog } => {
+                let report = fetch_bigsoundbank_cc0_starter(&dir, catalog.as_deref())?;
+                let msg = format!(
+                    "Fetched {} real BigSoundBank CC0 SFX into {} (errors={})",
+                    report.downloaded.len(),
+                    report.out_dir,
+                    report.errors.len()
+                );
+                emit(json_mode, &report, &msg)?;
+            }
             AssetCommands::Analyze { wav } => {
                 let a = analyze_wav(&wav)?;
                 let msg = format!(
@@ -1807,6 +1890,18 @@ fn main() -> Result<()> {
             }
         },
         Commands::Asr { action } => match action {
+            AsrCommands::DownloadModel { model, dest_dir } => {
+                let path = download_whisper_model(&model, dest_dir.as_deref())?;
+                let payload = json!({
+                    "model": model,
+                    "path": path.to_string_lossy()
+                });
+                emit(
+                    json_mode,
+                    &payload,
+                    &format!("Whisper model ready at {}", path.display()),
+                )?;
+            }
             AsrCommands::Transcribe {
                 media,
                 backend,
@@ -1835,6 +1930,18 @@ fn main() -> Result<()> {
                     CliAsrBackend::Mock => Box::new(MockAsrBackend::new()),
                     CliAsrBackend::OpenaiHttp => Box::new(OpenAiWhisperHttpBackend::new()),
                     CliAsrBackend::WhisperCli => Box::new(WhisperCliBackend::new()),
+                    CliAsrBackend::FfmpegWhisper => {
+                        let model_ref = opts.model.as_deref().unwrap_or("base");
+                        let model_path = {
+                            let p = PathBuf::from(model_ref);
+                            if p.exists() {
+                                p
+                            } else {
+                                whisper_model_path(model_ref)
+                            }
+                        };
+                        Box::new(FfmpegWhisperBackend::new(model_path, true))
+                    }
                     CliAsrBackend::Import => Box::new(TranscriptImportBackend::new()),
                 };
 

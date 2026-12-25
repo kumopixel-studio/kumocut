@@ -531,6 +531,200 @@ impl AsrBackend for MockAsrBackend {
 }
 
 // ---------------------------------------------------------------------------
+// 5. Offline FFmpeg Built-in Whisper Backend (GPU + automatic CPU fallback)
+// ---------------------------------------------------------------------------
+
+pub const WHISPER_HF_BASE_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main";
+
+/// Default local directory for cached whisper.cpp GGML model files.
+pub fn default_whisper_model_dir() -> PathBuf {
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return PathBuf::from(local).join("kumocut").join("models");
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(xdg).join("kumocut").join("models");
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        return PathBuf::from(home)
+            .join(".local")
+            .join("share")
+            .join("kumocut")
+            .join("models");
+    }
+    PathBuf::from("models")
+}
+
+/// Returns the expected local path for a named GGML Whisper model (`tiny`, `base`, `small`, `medium`).
+pub fn whisper_model_path(model_name: &str) -> PathBuf {
+    let clean = model_name
+        .trim()
+        .trim_start_matches("ggml-")
+        .trim_end_matches(".bin");
+    default_whisper_model_dir().join(format!("ggml-{clean}.bin"))
+}
+
+/// Downloads a whisper.cpp GGML model (`tiny`, `base`, `small`, `medium`) using pure-Rust TLS.
+pub fn download_whisper_model(
+    model_name: &str,
+    dest_dir: Option<&Path>,
+) -> Result<PathBuf, RenderError> {
+    let clean = model_name
+        .trim()
+        .trim_start_matches("ggml-")
+        .trim_end_matches(".bin");
+    match clean {
+        "tiny" | "base" | "small" | "medium" | "tiny.en" | "base.en" | "small.en" => {}
+        other => {
+            return Err(RenderError::Asr(format!(
+                "unsupported whisper model '{other}'; expected tiny, base, small, or medium"
+            )));
+        }
+    }
+    let dir = dest_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(default_whisper_model_dir);
+    let dest = dir.join(format!("ggml-{clean}.bin"));
+    let url = format!("{WHISPER_HF_BASE_URL}/ggml-{clean}.bin");
+    download_whisper_model_from_url(&url, &dest)
+}
+
+/// Downloads a Whisper model binary from an explicit URL to `dest` via atomic `.part` rename.
+pub fn download_whisper_model_from_url(url: &str, dest: &Path) -> Result<PathBuf, RenderError> {
+    if dest.exists() && dest.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+        return Ok(dest.to_path_buf());
+    }
+    if let Some(parent) = dest.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+
+    ensure_rustls_provider();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(600)))
+        .build()
+        .into();
+
+    let mut resp = agent
+        .get(url)
+        .call()
+        .map_err(|e| RenderError::Http(format!("GET {url}: {e}")))?;
+
+    let part_path = dest.with_extension("bin.part");
+    let mut reader = resp.body_mut().as_reader();
+    let mut file = fs::File::create(&part_path)?;
+    let copied = std::io::copy(&mut reader, &mut file)
+        .map_err(|e| RenderError::Http(format!("download stream {url}: {e}")))?;
+    if copied == 0 {
+        let _ = fs::remove_file(&part_path);
+        return Err(RenderError::Http(format!("empty download from {url}")));
+    }
+    drop(file);
+    fs::rename(&part_path, dest)?;
+    Ok(dest.to_path_buf())
+}
+
+/// Builds the FFmpeg `whisper` audio filter expression with proper Windows path escaping.
+pub fn build_ffmpeg_whisper_filter(
+    model_path: &Path,
+    dest_srt_path: &Path,
+    language: Option<&str>,
+    use_gpu: bool,
+) -> String {
+    let escaped_model = crate::ffmpeg::escape_ffmpeg_filter_path(model_path);
+    let escaped_dest = crate::ffmpeg::escape_ffmpeg_filter_path(dest_srt_path);
+    let lang = language
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("auto");
+    let gpu_flag = if use_gpu { 1 } else { 0 };
+    format!(
+        "whisper=model='{escaped_model}':language={lang}:use_gpu={gpu_flag}:format=srt:destination='{escaped_dest}'"
+    )
+}
+
+#[derive(Debug, Clone)]
+pub struct FfmpegWhisperBackend {
+    pub model_path: PathBuf,
+    pub use_gpu: bool,
+}
+
+impl FfmpegWhisperBackend {
+    pub fn new(model_path: impl Into<PathBuf>, use_gpu: bool) -> Self {
+        Self {
+            model_path: model_path.into(),
+            use_gpu,
+        }
+    }
+
+    pub fn from_model_name(model_name: &str, use_gpu: bool) -> Self {
+        Self {
+            model_path: whisper_model_path(model_name),
+            use_gpu,
+        }
+    }
+}
+
+impl AsrBackend for FfmpegWhisperBackend {
+    fn name(&self) -> &str {
+        "ffmpeg-whisper"
+    }
+
+    fn transcribe(
+        &self,
+        audio_wav: &Path,
+        opts: &AsrOptions,
+    ) -> Result<AsrTranscript, RenderError> {
+        ensure_ffmpeg()?;
+        if !self.model_path.exists() {
+            return Err(RenderError::Asr(format!(
+                "whisper model file not found: {} (run `kumocut asr download-model --model base`)",
+                self.model_path.display()
+            )));
+        }
+
+        let td = TempDir::new()?;
+        let srt_path = td.path().join("transcript.srt");
+        let lang = opts.language.as_deref();
+
+        let try_run = |use_gpu: bool| -> Result<(), RenderError> {
+            let _ = fs::remove_file(&srt_path);
+            let filter = build_ffmpeg_whisper_filter(&self.model_path, &srt_path, lang, use_gpu);
+            let args = vec![
+                "-i".to_string(),
+                audio_wav.to_string_lossy().to_string(),
+                "-vn".to_string(),
+                "-af".to_string(),
+                filter,
+                "-f".to_string(),
+                "null".to_string(),
+                "-".to_string(),
+            ];
+            run_command("ffmpeg", &args)?;
+            Ok(())
+        };
+
+        if let Err(gpu_err) = try_run(self.use_gpu) {
+            if self.use_gpu {
+                eprintln!("kumocut: ffmpeg whisper GPU run failed ({gpu_err}), retrying on CPU...");
+                try_run(false)?;
+            } else {
+                return Err(gpu_err);
+            }
+        }
+
+        let raw = if srt_path.exists() {
+            fs::read_to_string(&srt_path)?
+        } else {
+            String::new()
+        };
+        let duration_hint = wav_duration_sec(audio_wav).unwrap_or(0.0);
+        parse_srt_str(self.name(), &raw, opts.language.clone(), duration_hint)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Parsers & Helpers
 // ---------------------------------------------------------------------------
 

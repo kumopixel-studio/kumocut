@@ -2430,6 +2430,7 @@ dependencies = [
 name = "kumocut-ui"
 version = "0.1.0"
 dependencies = [
+ "hound",
  "image",
  "kumocut-assets",
  "kumocut-render",

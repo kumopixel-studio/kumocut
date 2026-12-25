@@ -737,3 +737,42 @@ fn concurrent_update_project_locked_preserves_all_30_markers_and_reenters_cleanl
     let final_state = load_preview_state(&project_path).unwrap().unwrap();
     assert_eq!(final_state.revision, baseline_rev + 30);
 }
+
+#[test]
+fn nle_trim_move_update_subtitle_and_cjk_ass_style() {
+    let mut p = TimelineProject::new_with_preset("nle", ProjectPreset::ShortDrama9x16);
+    let v1 = p
+        .add_video_clip("a.mp4", 1.0, 6.0, 1.0, false, FitMode::Cover)
+        .unwrap();
+    p.trim_video_clip(&v1, 1.5, 5.0).unwrap();
+    assert!((p.video_track[0].duration_sec() - 3.5).abs() < 1e-6);
+
+    p.update_video_clip_audio(&v1, 0.7, true).unwrap();
+    assert!((p.video_track[0].volume - 0.7).abs() < 1e-6);
+    assert!(p.video_track[0].mute);
+
+    let sub1 = p
+        .add_subtitle(
+            0.5,
+            2.0,
+            "你好 **世界**",
+            SubtitleStyle::Punch,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    assert!(p.move_item_time(&sub1, 1.0).unwrap());
+    assert!((p.subtitle_track[0].start_sec - 1.0).abs() < 1e-6);
+    assert!((p.subtitle_track[0].end_sec - 2.5).abs() < 1e-6);
+
+    p.update_subtitle(&sub1, Some("真相**反转**".into()), None, None, None, None)
+        .unwrap();
+    let ass = generate_ass(&p, None);
+    assert!(
+        ass.contains("Microsoft YaHei"),
+        "expected CJK font auto-selection in ASS"
+    );
+    assert!(
+        ass.contains("Style: Punch,Microsoft YaHei,") && ass.contains(",&H00FFFFFF,&H0000FFFF,"),
+        "expected crisp white base color on Punch style"
+    );
+}

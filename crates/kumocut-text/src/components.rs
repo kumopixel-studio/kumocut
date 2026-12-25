@@ -180,15 +180,15 @@ fn render_wechat_popup(
     let s = (base_scale * p.kf_scale * pop_scale).clamp(0.25, 4.0);
     let final_alpha = (p.kf_opacity * pop_alpha).clamp(0.0, 1.0);
 
-    let card_w = (760.0 * s).clamp(
-        180.0,
-        (p.canvas_w as f32 * 0.92).max(200.0) * p.kf_scale.max(1.0),
+    let card_w = (920.0 * s).clamp(
+        220.0,
+        (p.canvas_w as f32 * 0.94).max(240.0) * p.kf_scale.max(1.0),
     );
-    let pad = 22.0 * s;
-    let avatar_r = 30.0 * s;
-    let gap = 18.0 * s;
+    let pad = 28.0 * s;
+    let avatar_r = 40.0 * s;
+    let gap = 22.0 * s;
     let text_x_in_card = pad + avatar_r * 2.0 + gap;
-    let text_max_w = (card_w - text_x_in_card - pad).max(80.0);
+    let text_max_w = (card_w - text_x_in_card - pad).max(96.0);
 
     let (
         card_bg,
@@ -226,8 +226,8 @@ fn render_wechat_popup(
     };
 
     // Measure sender
-    let sender_font = (26.0 * s).max(10.0);
-    let sender_lh = (34.0 * s).max(12.0);
+    let sender_font = (34.0 * s).max(12.0);
+    let sender_lh = (44.0 * s).max(15.0);
     let mut sender_buf = Buffer::new(font_system, Metrics::new(sender_font, sender_lh));
     let sender_attrs = Attrs::new()
         .family(Family::SansSerif)
@@ -242,8 +242,8 @@ fn render_wechat_popup(
     let (_, sender_h) = measure_buffer(font_system, &mut sender_buf, sender_lh);
 
     // Optional time label
-    let meta_font = (19.0 * s).max(9.0);
-    let meta_lh = (24.0 * s).max(11.0);
+    let meta_font = (22.0 * s).max(10.0);
+    let meta_lh = (28.0 * s).max(12.0);
     let mut time_buf = p.time_label.filter(|t| !t.trim().is_empty()).map(|lbl| {
         let mut buf = Buffer::new(font_system, Metrics::new(meta_font, meta_lh));
         let attrs = Attrs::new()
@@ -286,8 +286,8 @@ fn render_wechat_popup(
         .unwrap_or(0.0);
 
     // Message body
-    let msg_font = (23.0 * s).max(10.0);
-    let msg_lh = (32.0 * s).max(12.0);
+    let msg_font = (30.0 * s).max(11.0);
+    let msg_lh = (42.0 * s).max(15.0);
     let mut msg_buf = Buffer::new(font_system, Metrics::new(msg_font, msg_lh));
     let msg_attrs = Attrs::new()
         .family(Family::SansSerif)
@@ -301,11 +301,11 @@ fn render_wechat_popup(
     let (_, msg_h) = measure_buffer(font_system, &mut msg_buf, msg_lh);
 
     let header_h = sender_h.max(meta_lh);
-    let text_block_h = header_h + 8.0 * s + msg_h;
+    let text_block_h = header_h + 10.0 * s + msg_h;
     let card_h = (pad * 2.0 + text_block_h).max(pad * 2.0 + avatar_r * 2.0);
 
-    let shadow_margin = (18.0 * s).ceil().max(6.0);
-    let shadow_offset_y = 6.0 * s;
+    let shadow_margin = (22.0 * s).ceil().max(8.0);
+    let shadow_offset_y = 8.0 * s;
     let pix_w = (card_w + shadow_margin * 2.0).ceil().max(1.0) as u32;
     let pix_h = (card_h + shadow_margin * 2.0 + shadow_offset_y)
         .ceil()
@@ -314,7 +314,7 @@ fn render_wechat_popup(
     let mut pixmap = new_pixmap(pix_w, pix_h)?;
     let card_x = shadow_margin;
     let card_y = shadow_margin;
-    let corner_r = 18.0 * s;
+    let corner_r = 24.0 * s;
 
     // Drop shadow
     draw_soft_shadow(
@@ -324,9 +324,9 @@ fn render_wechat_popup(
         card_w,
         card_h,
         corner_r,
-        14.0 * s,
+        18.0 * s,
         shadow_offset_y,
-        75,
+        105,
     );
 
     // Card background + subtle 1px border
@@ -508,9 +508,9 @@ fn render_character_nameplate(
     let name_col = [255, 255, 255, 255];
     let role_col = [203, 213, 225, 255];
 
-    let max_text_w = (p.canvas_w as f32 * 0.68).max(160.0);
-    let name_font = (38.0 * s).max(12.0);
-    let name_lh = (46.0 * s).max(14.0);
+    let max_text_w = (p.canvas_w as f32 * 0.72).max(180.0);
+    let name_font = (52.0 * s).max(14.0);
+    let name_lh = (62.0 * s).max(18.0);
     let mut name_buf = Buffer::new(font_system, Metrics::new(name_font, name_lh));
     let name_attrs = Attrs::new()
         .family(Family::SansSerif)
@@ -529,8 +529,8 @@ fn render_character_nameplate(
     let (name_w, name_h) = measure_buffer(font_system, &mut name_buf, name_lh);
 
     let has_role = !p.role_title.trim().is_empty();
-    let role_font = (22.0 * s).max(10.0);
-    let role_lh = (28.0 * s).max(12.0);
+    let role_font = (28.0 * s).max(11.0);
+    let role_lh = (36.0 * s).max(14.0);
     let mut role_buf = if has_role {
         let mut buf = Buffer::new(font_system, Metrics::new(role_font, role_lh));
         let attrs = Attrs::new()
@@ -549,11 +549,11 @@ fn render_character_nameplate(
         .map(|b| measure_buffer(font_system, b, role_lh))
         .unwrap_or((0.0, 0.0));
 
-    let content_w = name_w.max(role_w).max(140.0 * s);
-    let pad_x = 22.0 * s;
-    let pad_y = 16.0 * s;
-    let bar_w = 8.0 * s;
-    let bar_gap = 16.0 * s;
+    let content_w = name_w.max(role_w).max(240.0 * s);
+    let pad_x = 28.0 * s;
+    let pad_y = 20.0 * s;
+    let bar_w = 10.0 * s;
+    let bar_gap = 20.0 * s;
     let card_w = (pad_x * 2.0 + bar_w + bar_gap + content_w).min(p.canvas_w as f32 * 0.90);
     let effective_text_w = (card_w - pad_x * 2.0 - bar_w - bar_gap).max(80.0);
 

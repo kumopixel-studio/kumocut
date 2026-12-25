@@ -5,34 +5,31 @@
 
   const els = {
     projectName: document.getElementById("project-name"),
+    canvasDims: document.getElementById("canvas-dims"),
     actorBadge: document.getElementById("sync-actor-badge"),
     revBadge: document.getElementById("sync-rev-badge"),
-    playBadge: document.getElementById("sync-play-badge"),
-    timeBadge: document.getElementById("sync-time-badge"),
     urlBadge: document.getElementById("sync-url-badge"),
     btnUndo: document.getElementById("btn-undo"),
     btnRedo: document.getElementById("btn-redo"),
+    btnSplit: document.getElementById("btn-split"),
+    btnQuickMarker: document.getElementById("btn-quick-marker"),
     btnExport: document.getElementById("btn-export"),
     toast: document.getElementById("toast-banner"),
     dropOverlay: document.getElementById("drop-overlay"),
     dropSubtitle: document.getElementById("drop-subtitle"),
-    previewFrame: document.getElementById("preview-frame"),
-    emptyHint: document.getElementById("empty-hint"),
-    btnEmptyDemo: document.getElementById("btn-empty-demo"),
-    renderError: document.getElementById("render-error-banner"),
-    scrubber: document.getElementById("scrubber"),
-    markerTrack: document.getElementById("marker-track"),
-    btnPrev: document.getElementById("btn-prev-frame"),
-    btnPlay: document.getElementById("btn-play-pause"),
-    btnNext: document.getElementById("btn-next-frame"),
-    playheadReadout: document.getElementById("playhead-readout"),
-    frameReadout: document.getElementById("frame-readout"),
     importForm: document.getElementById("import-form"),
     importPath: document.getElementById("import-path"),
     importTarget: document.getElementById("import-target"),
     btnDemoClip: document.getElementById("btn-demo-clip"),
-    itemCount: document.getElementById("item-count"),
-    itemList: document.getElementById("item-list"),
+    btnEmptyDemo: document.getElementById("btn-empty-demo"),
+    quickSubForm: document.getElementById("quick-sub-form"),
+    quickSubText: document.getElementById("quick-sub-text"),
+    quickSubStyle: document.getElementById("quick-sub-style"),
+    quickSubPos: document.getElementById("quick-sub-pos"),
+    macroForm: document.getElementById("macro-form"),
+    macroKind: document.getElementById("macro-kind"),
+    macroArg1: document.getElementById("macro-arg1"),
+    macroArg2: document.getElementById("macro-arg2"),
     markerCount: document.getElementById("marker-count"),
     markerForm: document.getElementById("marker-form"),
     markerTime: document.getElementById("marker-time"),
@@ -40,375 +37,1018 @@
     markerLabel: document.getElementById("marker-label"),
     markerNote: document.getElementById("marker-note"),
     markerList: document.getElementById("marker-list"),
-    canvasDims: document.getElementById("canvas-dims"),
-    trackSummary: document.getElementById("track-summary"),
+    modeLive: document.getElementById("mode-live"),
+    modeGpu: document.getElementById("mode-gpu"),
+    playerStatus: document.getElementById("player-status"),
+    aspectFrame: document.getElementById("aspect-frame"),
+    fxLayer: document.getElementById("fx-layer"),
+    liveVideo: document.getElementById("live-video"),
+    gpuFrame: document.getElementById("gpu-frame"),
+    flashLayer: document.getElementById("flash-layer"),
+    vignetteLayer: document.getElementById("vignette-layer"),
+    vectorLayer: document.getElementById("vector-layer"),
+    subtitleLayer: document.getElementById("subtitle-layer"),
+    emptyHint: document.getElementById("empty-hint"),
+    renderError: document.getElementById("render-error-banner"),
+    btnPrev: document.getElementById("btn-prev-frame"),
+    btnPlay: document.getElementById("btn-play-pause"),
+    btnNext: document.getElementById("btn-next-frame"),
+    playheadReadout: document.getElementById("playhead-readout"),
+    frameReadout: document.getElementById("frame-readout"),
+    masterVolume: document.getElementById("master-volume"),
+    timelineZoom: document.getElementById("timeline-zoom"),
+    selectedIdPill: document.getElementById("selected-id-pill"),
+    inspectorBody: document.getElementById("inspector-body"),
+    timelineViewport: document.getElementById("timeline-viewport"),
+    timelineCanvas: document.getElementById("timeline-canvas"),
+    timeRuler: document.getElementById("time-ruler"),
+    laneMarkers: document.getElementById("lane-markers"),
+    laneText: document.getElementById("lane-text"),
+    laneOverlay: document.getElementById("lane-overlay"),
+    laneVideo: document.getElementById("lane-video"),
+    laneSfx: document.getElementById("lane-sfx"),
+    laneBgm: document.getElementById("lane-bgm"),
+    playheadNeedle: document.getElementById("playhead-needle"),
   };
 
-  let currentSnapshot = null;
-  let scrubberDragging = false;
-  let frameFetchInFlight = false;
-  let seekInFlight = false;
-  let playbackToken = 0;
+  let snap = null;
+  let bridgeUrl = "";
+  let pxPerSec = 80;
+  let previewMode = "live"; // "live" | "gpu"
+  let masterVolume = 0.9;
+  let masterTimeSec = 0;
+  let isPlaying = false;
+  let lastRafTs = 0;
+  let lastSyncTs = 0;
+  let activeVideoKey = "";
+  let selectedId = null;
+  let selectedKind = null;
   let toastTimer = null;
+  let waveformMemo = new Map();
+  let sfxAudioMap = new Map();
+  let bgmAudioMap = new Map();
+  let sfxTriggeredThisRun = new Set();
+  let lastVectorFetchKey = "";
+  let gpuFetchToken = 0;
 
-  function showToast(message, kind = "info") {
-    els.toast.textContent = message;
+  function showToast(msg, kind = "info") {
+    els.toast.textContent = msg;
     els.toast.className = "toast";
-    if (kind === "error") els.toast.classList.add("toast-error");
     if (kind === "ok") els.toast.classList.add("toast-ok");
+    if (kind === "error") els.toast.classList.add("toast-error");
     if (toastTimer) clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      els.toast.classList.add("hidden");
-    }, 5000);
+    toastTimer = setTimeout(() => els.toast.classList.add("hidden"), 4500);
   }
 
   function baseName(p) {
-    if (!p) return "";
-    const parts = String(p).split(/[\\/]/);
-    return parts[parts.length - 1] || p;
+    const parts = String(p || "").split(/[\\/]/);
+    return parts[parts.length - 1] || p || "";
   }
 
   function fmtTime(sec) {
     const s = Math.max(0, Number(sec) || 0);
-    const mins = Math.floor(s / 60);
-    const rem = (s - mins * 60).toFixed(3).padStart(6, "0");
-    return `${String(mins).padStart(2, "0")}:${rem}`;
+    const m = Math.floor(s / 60);
+    const r = (s - m * 60).toFixed(3).padStart(6, "0");
+    return `${String(m).padStart(2, "0")}:${r}`;
   }
 
-  async function refreshFrame() {
-    if (!invoke || frameFetchInFlight) return;
-    frameFetchInFlight = true;
+  function dbToGain(db) {
+    return Math.max(0, Math.min(1.5, Math.pow(10, (Number(db) || 0) / 20)));
+  }
+
+  function mediaUrl(filePath) {
+    return `${bridgeUrl}/media?path=${encodeURIComponent(filePath)}`;
+  }
+
+  function thumbUrl(filePath, sec, width = 96) {
+    return `${bridgeUrl}/thumb?path=${encodeURIComponent(filePath)}&t=${sec.toFixed(2)}&w=${width}`;
+  }
+
+  async function fetchWaveform(filePath, bars = 120) {
+    const key = `${filePath}|${bars}`;
+    if (waveformMemo.has(key)) return waveformMemo.get(key);
     try {
-      const b64 = await invoke("get_preview_frame_png_base64");
-      if (b64 && b64.length > 0) {
-        els.previewFrame.src = `data:image/png;base64,${b64}`;
-      }
-    } catch (err) {
-      console.error("Failed to fetch preview frame:", err);
-    } finally {
-      frameFetchInFlight = false;
+      const resp = await fetch(`${bridgeUrl}/waveform?path=${encodeURIComponent(filePath)}&bars=${bars}`);
+      if (!resp.ok) return null;
+      const data = await resp.json();
+      waveformMemo.set(key, data.bars || []);
+      return data.bars || [];
+    } catch {
+      return null;
     }
   }
 
-  function stopPlaybackLoop() {
-    playbackToken += 1;
+  function drawWaveformCanvas(canvas, bars, color) {
+    if (!bars || bars.length === 0) return;
+    const w = Math.max(20, canvas.clientWidth || 120);
+    const h = Math.max(12, canvas.clientHeight || 28);
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = color;
+    const step = w / bars.length;
+    for (let i = 0; i < bars.length; i++) {
+      const amp = Math.max(0.06, bars[i] || 0);
+      const bh = amp * (h - 2);
+      ctx.fillRect(i * step, (h - bh) * 0.5, Math.max(1, step - 0.8), bh);
+    }
   }
 
-  function syncPlaybackLoop(snapshot) {
-    const playing = Boolean(snapshot?.preview_state?.is_playing);
-    const hasVideo = (snapshot?.inspection?.video_clip_count || 0) > 0;
-    if (!playing || !hasVideo) {
-      stopPlaybackLoop();
+  function totalDuration() {
+    return Math.max(0, Number(snap?.inspection?.total_duration_sec) || 0);
+  }
+
+  function fpsValue() {
+    return Math.max(1, Number(snap?.preview_state?.fps) || Number(snap?.project?.canvas?.fps) || 30);
+  }
+
+  function findActiveVideoClip(t) {
+    const clips = snap?.inspection?.video_clips || [];
+    for (const c of clips) {
+      if (t >= c.timeline_start_sec && t <= c.timeline_end_sec) return c;
+    }
+    return clips.length > 0 ? clips[clips.length - 1] : null;
+  }
+
+  function setPlayheadUI(t) {
+    const dur = totalDuration();
+    const fps = fpsValue();
+    els.playheadReadout.textContent = `${fmtTime(t)} / ${fmtTime(dur)}`;
+    els.frameReadout.textContent = `f${Math.round(t * fps)}`;
+    els.playheadNeedle.style.left = `${t * pxPerSec}px`;
+    if (document.activeElement !== els.markerTime) {
+      els.markerTime.value = t.toFixed(2);
+    }
+  }
+
+  function renderSubtitleOverlay(t) {
+    const subs = snap?.inspection?.subtitle_track || [];
+    const active = subs.find((s) => t >= s.start_sec && t <= s.end_sec);
+    els.subtitleLayer.innerHTML = "";
+    if (!active) return;
+    els.subtitleLayer.className = `subtitle-layer pos-${active.position || "bottom"}`;
+    const div = document.createElement("div");
+    div.className = `sub-bubble style-${active.style || "default"}`;
+
+    // Safe DOM rendering for **keyword** highlights (no raw innerHTML)
+    let rest = String(active.text || "");
+    while (true) {
+      const i0 = rest.indexOf("**");
+      if (i0 < 0) {
+        if (rest) div.appendChild(document.createTextNode(rest));
+        break;
+      }
+      if (i0 > 0) div.appendChild(document.createTextNode(rest.slice(0, i0)));
+      const after = rest.slice(i0 + 2);
+      const i1 = after.indexOf("**");
+      if (i1 < 0) {
+        div.appendChild(document.createTextNode("**" + after));
+        break;
+      }
+      const kw = document.createElement("span");
+      kw.className = "sub-kw";
+      kw.textContent = after.slice(0, i1);
+      div.appendChild(kw);
+      rest = after.slice(i1 + 2);
+    }
+    els.subtitleLayer.appendChild(div);
+  }
+
+  function renderEffectsOverlay(t) {
+    const effects = snap?.inspection?.effects || [];
+    let flashOpacity = 0;
+    let shakeX = 0;
+    let shakeY = 0;
+    let scale = 1;
+    let showVignette = false;
+    let opacity = 1;
+
+    for (const fx of effects) {
+      const k = fx.kind || {};
+      const dur = Math.max(0.01, Number(k.duration_sec) || 0.2);
+      if (t < fx.start_sec || t > fx.start_sec + dur) continue;
+      const u = (t - fx.start_sec) / dur;
+      if (k.type === "flash_white") {
+        flashOpacity = Math.max(flashOpacity, (Number(k.opacity) || 0.85) * (1 - u));
+      } else if (k.type === "shake") {
+        const amp = (Number(k.intensity) || 12) * 0.65 * (1 - u);
+        shakeX += Math.sin(t * 95) * amp;
+        shakeY += Math.cos(t * 115) * amp;
+      } else if (k.type === "zoom_punch") {
+        const sAmp = (Number(k.scale) || 1.15) - 1;
+        scale *= 1 + sAmp * Math.sin(Math.PI * u);
+      } else if (k.type === "vignette") {
+        showVignette = true;
+      } else if (k.type === "fade_in") {
+        opacity = Math.min(opacity, u);
+      } else if (k.type === "fade_out") {
+        opacity = Math.min(opacity, 1 - u);
+      }
+    }
+
+    els.flashLayer.style.opacity = String(flashOpacity.toFixed(3));
+    els.vignetteLayer.classList.toggle("hidden", !showVignette);
+    els.fxLayer.style.transform = `translate(${shakeX.toFixed(1)}px, ${shakeY.toFixed(1)}px) scale(${scale.toFixed(3)})`;
+    els.fxLayer.style.opacity = String(Math.max(0, Math.min(1, opacity)).toFixed(3));
+  }
+
+  async function renderVectorOverlays(t) {
+    if (!bridgeUrl || previewMode !== "live") {
+      els.vectorLayer.innerHTML = "";
+      return;
+    }
+    const bucket = (Math.round(t * 10) / 10).toFixed(1);
+    const activeIds = (snap?.inspection?.vector_overlays || [])
+      .filter((v) => t >= v.start_sec && t <= v.end_sec)
+      .map((v) => v.id)
+      .join(",");
+    const cacheKey = `${snap?.preview_state?.revision || 0}|${activeIds}|${activeIds ? bucket : "none"}`;
+    if (cacheKey === lastVectorFetchKey) return;
+    lastVectorFetchKey = cacheKey;
+
+    if (!activeIds) {
+      els.vectorLayer.innerHTML = "";
+      return;
+    }
+    try {
+      const resp = await fetch(`${bridgeUrl}/vector-meta?t=${bucket}`);
+      if (!resp.ok) return;
+      const meta = await resp.json();
+      els.vectorLayer.innerHTML = "";
+      for (const item of meta.items || []) {
+        const pngResp = await fetch(item.url);
+        if (!pngResp.ok) continue;
+        const ox = Number(pngResp.headers.get("X-Overlay-X") || 0);
+        const oy = Number(pngResp.headers.get("X-Overlay-Y") || 0);
+        const cw = Math.max(1, Number(pngResp.headers.get("X-Canvas-W") || 1));
+        const ch = Math.max(1, Number(pngResp.headers.get("X-Canvas-H") || 1));
+        const blob = await pngResp.blob();
+        const img = document.createElement("img");
+        img.src = URL.createObjectURL(blob);
+        img.style.left = `${(ox / cw) * 100}%`;
+        img.style.top = `${(oy / ch) * 100}%`;
+        img.onload = () => {
+          img.style.width = `${(img.naturalWidth / cw) * 100}%`;
+          img.style.height = "auto";
+        };
+        els.vectorLayer.appendChild(img);
+      }
+    } catch {
+      // ignore transient preview overlay fetch failures
+    }
+  }
+
+  function syncAudioElements(t, playing) {
+    // SFX triggers
+    const sfxList = snap?.inspection?.sfx_placements || [];
+    for (const s of sfxList) {
+      let audio = sfxAudioMap.get(s.id);
+      if (!audio || audio.dataset.src !== s.source) {
+        audio = new Audio(mediaUrl(s.source));
+        audio.dataset.src = s.source;
+        audio.preload = "auto";
+        sfxAudioMap.set(s.id, audio);
+      }
+      audio.volume = Math.min(1, masterVolume * dbToGain(s.volume_db));
+      if (!playing) {
+        audio.pause();
+        continue;
+      }
+      const effStart = Number(s.effective_start_sec) || 0;
+      if (t >= effStart && t < effStart + 0.18 && !sfxTriggeredThisRun.has(s.id)) {
+        sfxTriggeredThisRun.add(s.id);
+        audio.currentTime = Number(s.effective_trim_start_sec) || 0;
+        audio.play().catch(() => {});
+      }
+    }
+
+    // BGM loops
+    const bgmList = snap?.inspection?.bgm_track || [];
+    for (const b of bgmList) {
+      let audio = bgmAudioMap.get(b.id);
+      if (!audio || audio.dataset.src !== b.source) {
+        audio = new Audio(mediaUrl(b.source));
+        audio.dataset.src = b.source;
+        audio.loop = Boolean(b.loop_audio);
+        audio.preload = "auto";
+        bgmAudioMap.set(b.id, audio);
+      }
+      const endSec = b.end_sec ?? totalDuration();
+      const inSpan = t >= b.start_sec && t <= endSec;
+      audio.volume = Math.min(1, masterVolume * dbToGain(b.volume_db));
+      if (playing && inSpan) {
+        const target = Math.max(0, t - b.start_sec);
+        if (Math.abs(audio.currentTime - target) > 0.35 && audio.readyState >= 1) {
+          audio.currentTime = audio.duration ? target % audio.duration : target;
+        }
+        if (audio.paused) audio.play().catch(() => {});
+      } else if (!audio.paused) {
+        audio.pause();
+      }
+    }
+  }
+
+  function syncVideoElement(t, playing, forceSeek = false) {
+    if (!bridgeUrl) return;
+    const clip = findActiveVideoClip(t);
+    if (!clip) {
+      els.liveVideo.pause();
+      els.liveVideo.removeAttribute("src");
+      activeVideoKey = "";
       return;
     }
 
-    const myToken = ++playbackToken;
-    const runLoop = async () => {
-      while (myToken === playbackToken && currentSnapshot?.preview_state?.is_playing) {
-        const t0 = performance.now();
-        const fps = Math.max(1, Math.min(30, Number(currentSnapshot?.preview_state?.fps) || 30));
-        const maxFrame = Math.max(0, (currentSnapshot?.total_frames || 1) - 1);
-        const cur = currentSnapshot?.preview_state?.playhead_frame || 0;
-        const next = cur >= maxFrame ? 0 : cur + 1;
-        try {
-          const updated = await invoke("seek_frame", { frame: next });
-          if (myToken !== playbackToken) break;
-          renderSnapshot(updated, false);
-          await refreshFrame();
-        } catch (err) {
-          console.error("Playback tick error:", err);
-          showToast(`播放已停止：${err}`, "error");
-          stopPlaybackLoop();
-          break;
-        }
-        const elapsed = performance.now() - t0;
-        const targetMs = Math.round(1000 / fps);
-        const waitMs = Math.max(16, targetMs - elapsed);
-        await new Promise((resolve) => setTimeout(resolve, waitMs));
+    const wantUrl = mediaUrl(clip.source);
+    if (activeVideoKey !== clip.id + "|" + wantUrl) {
+      activeVideoKey = clip.id + "|" + wantUrl;
+      els.liveVideo.src = wantUrl;
+    }
+    const localT = Math.max(clip.in_sec, Math.min(clip.out_sec, clip.in_sec + (t - clip.timeline_start_sec)));
+    els.liveVideo.muted = Boolean(clip.mute);
+    els.liveVideo.volume = Math.min(1, Math.max(0, masterVolume * (Number(clip.volume) || 1)));
+
+    if (forceSeek || !playing || Math.abs(els.liveVideo.currentTime - localT) > 0.16) {
+      if (els.liveVideo.readyState >= 1) {
+        try { els.liveVideo.currentTime = localT; } catch {}
+      } else {
+        const target = localT;
+        els.liveVideo.addEventListener("loadedmetadata", () => {
+          try { els.liveVideo.currentTime = target; } catch {}
+        }, { once: true });
       }
-    };
-    runLoop();
+    }
+
+    if (previewMode === "live" && playing) {
+      if (els.liveVideo.paused) els.liveVideo.play().catch(() => {});
+    } else if (!els.liveVideo.paused) {
+      els.liveVideo.pause();
+    }
   }
 
-  function renderItems(snapshot) {
-    const ins = snapshot.inspection;
-    const proj = snapshot.project;
-    if (!ins || !proj) return;
+  async function refreshGpuFrameIfNeeded() {
+    if (previewMode !== "gpu" || !invoke) return;
+    const token = ++gpuFetchToken;
+    els.playerStatus.textContent = "GPU 精确渲染中…";
+    try {
+      await invoke("seek_time", { timeSec: masterTimeSec });
+      const b64 = await invoke("get_preview_frame_png_base64");
+      if (token !== gpuFetchToken) return;
+      if (b64) els.gpuFrame.src = `data:image/png;base64,${b64}`;
+      els.playerStatus.textContent = "GPU 单帧精确";
+    } catch (err) {
+      els.playerStatus.textContent = String(err);
+    }
+  }
 
-    const rows = [];
-    for (const c of ins.video_clips || []) {
-      rows.push({
-        id: c.id,
-        kind: "video",
-        title: `${c.id} · ${baseName(c.source)}`,
-        meta: `${c.timeline_start_sec.toFixed(2)}s - ${c.timeline_end_sec.toFixed(2)}s`,
-        seekSec: c.timeline_start_sec,
-      });
+  function pauseAllPlayback() {
+    isPlaying = false;
+    els.btnPlay.textContent = "播放";
+    els.liveVideo.pause();
+    for (const a of sfxAudioMap.values()) a.pause();
+    for (const a of bgmAudioMap.values()) a.pause();
+    if (invoke) {
+      invoke("sync_playhead", { timeSec: masterTimeSec, isPlaying: false }).catch(() => {});
     }
-    for (const o of proj.overlay_track || []) {
-      rows.push({
-        id: o.id,
-        kind: "overlay",
-        title: `${o.id} · ${baseName(o.source)}`,
-        meta: `${o.timeline_start_sec.toFixed(2)}s (+${(o.out_sec - o.in_sec).toFixed(2)}s)`,
-        seekSec: o.timeline_start_sec,
-      });
+  }
+
+  function startPlayback() {
+    if (totalDuration() <= 0) {
+      showToast("时间线还是空的，先拖入视频或点击「一键生成 3s 演示素材」", "error");
+      return;
     }
-    for (const s of ins.sfx_placements || []) {
-      rows.push({
-        id: s.id,
-        kind: "sfx",
-        title: `${s.id} · ${baseName(s.source)}`,
-        meta: `at ${s.at_sec.toFixed(2)}s (hit ${s.hit_point_sec.toFixed(2)}s)`,
-        seekSec: s.at_sec,
-      });
+    if (previewMode === "gpu") {
+      setPreviewMode("live");
     }
-    for (const b of ins.bgm_track || []) {
-      rows.push({
-        id: b.id,
-        kind: "bgm",
-        title: `${b.id} · ${baseName(b.source)}`,
-        meta: `from ${b.start_sec.toFixed(2)}s ${b.loop_audio ? "(loop)" : ""}`,
-        seekSec: b.start_sec,
-      });
+    if (masterTimeSec >= totalDuration() - 0.02) {
+      masterTimeSec = 0;
     }
+    sfxTriggeredThisRun.clear();
+    isPlaying = true;
+    lastRafTs = performance.now();
+    els.btnPlay.textContent = "暂停";
+    syncVideoElement(masterTimeSec, true, true);
+    if (invoke) {
+      invoke("sync_playhead", { timeSec: masterTimeSec, isPlaying: true }).catch(() => {});
+    }
+  }
+
+  function seekTo(sec, pushRemote = true) {
+    const dur = totalDuration();
+    masterTimeSec = dur > 0 ? Math.max(0, Math.min(dur, sec)) : 0;
+    sfxTriggeredThisRun.clear();
+    setPlayheadUI(masterTimeSec);
+    syncVideoElement(masterTimeSec, isPlaying, true);
+    syncAudioElements(masterTimeSec, isPlaying);
+    renderSubtitleOverlay(masterTimeSec);
+    renderEffectsOverlay(masterTimeSec);
+    renderVectorOverlays(masterTimeSec);
+    if (previewMode === "gpu") {
+      refreshGpuFrameIfNeeded();
+    } else if (pushRemote && invoke) {
+      invoke("sync_playhead", { timeSec: masterTimeSec, isPlaying }).catch(() => {});
+    }
+  }
+
+  function rafLoop(now) {
+    if (isPlaying) {
+      const dt = Math.min(0.1, Math.max(0, (now - lastRafTs) / 1000));
+      lastRafTs = now;
+      masterTimeSec += dt;
+      const dur = totalDuration();
+      if (masterTimeSec >= dur) {
+        masterTimeSec = 0;
+        sfxTriggeredThisRun.clear();
+        syncVideoElement(0, true, true);
+      }
+      setPlayheadUI(masterTimeSec);
+      syncVideoElement(masterTimeSec, true, false);
+      syncAudioElements(masterTimeSec, true);
+      renderSubtitleOverlay(masterTimeSec);
+      renderEffectsOverlay(masterTimeSec);
+      renderVectorOverlays(masterTimeSec);
+
+      if (now - lastSyncTs > 350 && invoke) {
+        lastSyncTs = now;
+        invoke("sync_playhead", { timeSec: masterTimeSec, isPlaying: true }).catch(() => {});
+      }
+    }
+    requestAnimationFrame(rafLoop);
+  }
+
+  function setPreviewMode(mode) {
+    previewMode = mode;
+    els.modeLive.classList.toggle("active", mode === "live");
+    els.modeGpu.classList.toggle("active", mode === "gpu");
+    els.liveVideo.classList.toggle("hidden", mode !== "live");
+    els.gpuFrame.classList.toggle("hidden", mode !== "gpu");
+    els.subtitleLayer.classList.toggle("hidden", mode !== "live");
+    els.vectorLayer.classList.toggle("hidden", mode !== "live");
+    if (mode === "gpu") {
+      pauseAllPlayback();
+      refreshGpuFrameIfNeeded();
+    } else {
+      els.playerStatus.textContent = "60fps 实时有声";
+      seekTo(masterTimeSec, false);
+    }
+  }
+
+  function makeDraggable(el, itemId, getStartSec, onCommit) {
+    let startX = 0;
+    let origTime = 0;
+    let moved = false;
+    el.addEventListener("pointerdown", (ev) => {
+      if (ev.target.closest(".trim-handle")) return;
+      ev.stopPropagation();
+      startX = ev.clientX;
+      origTime = getStartSec();
+      moved = false;
+      el.setPointerCapture(ev.pointerId);
+      const onMove = (me) => {
+        const dx = me.clientX - startX;
+        if (Math.abs(dx) > 3) moved = true;
+        if (moved) {
+          const nt = Math.max(0, origTime + dx / pxPerSec);
+          el.style.left = `${nt * pxPerSec}px`;
+        }
+      };
+      const onUp = async (ue) => {
+        el.releasePointerCapture(ue.pointerId);
+        el.removeEventListener("pointermove", onMove);
+        el.removeEventListener("pointerup", onUp);
+        if (moved) {
+          const dx = ue.clientX - startX;
+          const nt = Math.max(0, origTime + dx / pxPerSec);
+          await onCommit(itemId, nt);
+        }
+      };
+      el.addEventListener("pointermove", onMove);
+      el.addEventListener("pointerup", onUp);
+    });
+  }
+
+  function renderTimeline() {
+    if (!snap) return;
+    const ins = snap.inspection;
+    const dur = Math.max(10, totalDuration() + 4);
+    const totalW = Math.max(els.timelineViewport.clientWidth || 800, Math.ceil(dur * pxPerSec));
+    els.timelineCanvas.style.width = `${totalW}px`;
+
+    // Ruler
+    els.timeRuler.innerHTML = "";
+    const step = pxPerSec >= 100 ? 1 : pxPerSec >= 45 ? 2 : 5;
+    for (let s = 0; s <= dur; s += 1) {
+      const tick = document.createElement("div");
+      const major = s % step === 0;
+      tick.className = `ruler-tick ${major ? "major" : ""}`;
+      tick.style.left = `${s * pxPerSec}px`;
+      els.timeRuler.appendChild(tick);
+      if (major) {
+        const lbl = document.createElement("div");
+        lbl.className = "ruler-label";
+        lbl.style.left = `${s * pxPerSec}px`;
+        lbl.textContent = `${s}s`;
+        els.timeRuler.appendChild(lbl);
+      }
+    }
+
+    // Clear lanes
+    for (const lane of [els.laneMarkers, els.laneText, els.laneOverlay, els.laneVideo, els.laneSfx, els.laneBgm]) {
+      lane.innerHTML = "";
+    }
+
+    // Markers
+    for (const m of ins.markers || []) {
+      const b = document.createElement("div");
+      b.className = `tl-block blk-marker ${selectedId === m.id ? "selected" : ""}`;
+      b.style.left = `${m.time_sec * pxPerSec}px`;
+      b.style.background = m.color || "#f59e0b";
+      b.title = `${m.author}: ${m.label} (${m.time_sec.toFixed(2)}s)`;
+      b.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        selectItem("marker", m.id);
+        seekTo(m.time_sec, true);
+      });
+      els.laneMarkers.appendChild(b);
+    }
+
+    // Subtitles & Vector overlays
     for (const sub of ins.subtitle_track || []) {
-      rows.push({
-        id: sub.id,
-        kind: "sub",
-        title: `${sub.id} · ${sub.text}`,
-        meta: `${sub.start_sec.toFixed(2)}s - ${sub.end_sec.toFixed(2)}s`,
-        seekSec: sub.start_sec,
+      const b = document.createElement("div");
+      b.className = `tl-block blk-sub ${selectedId === sub.id ? "selected" : ""}`;
+      b.style.left = `${sub.start_sec * pxPerSec}px`;
+      b.style.width = `${Math.max(18, (sub.end_sec - sub.start_sec) * pxPerSec)}px`;
+      const lbl = document.createElement("span");
+      lbl.className = "blk-label";
+      lbl.textContent = sub.text;
+      b.appendChild(lbl);
+      b.addEventListener("click", (ev) => { ev.stopPropagation(); selectItem("subtitle", sub.id); });
+      makeDraggable(b, sub.id, () => sub.start_sec, async (id, nt) => {
+        await callAndRefresh("move_item_time", { id, newTimeSec: nt });
       });
+      els.laneText.appendChild(b);
+    }
+    for (const vec of ins.vector_overlays || []) {
+      const b = document.createElement("div");
+      b.className = `tl-block blk-vec ${selectedId === vec.id ? "selected" : ""}`;
+      b.style.left = `${vec.start_sec * pxPerSec}px`;
+      b.style.width = `${Math.max(20, (vec.end_sec - vec.start_sec) * pxPerSec)}px`;
+      const lbl = document.createElement("span");
+      lbl.className = "blk-label";
+      lbl.textContent = `包装 ${vec.id}`;
+      b.appendChild(lbl);
+      b.addEventListener("click", (ev) => { ev.stopPropagation(); selectItem("vector", vec.id); });
+      makeDraggable(b, vec.id, () => vec.start_sec, async (id, nt) => {
+        await callAndRefresh("move_item_time", { id, newTimeSec: nt });
+      });
+      els.laneText.appendChild(b);
     }
 
-    els.itemCount.textContent = String(rows.length);
-    els.itemList.innerHTML = "";
-    for (const row of rows) {
-      const li = document.createElement("li");
-      li.className = `track-item kind-${row.kind}`;
-      li.addEventListener("click", async (ev) => {
-        if (ev.target.closest("button")) return;
-        try {
-          const updated = await invoke("seek_time", { timeSec: row.seekSec });
-          renderSnapshot(updated, true);
-        } catch (err) {
-          showToast(String(err), "error");
-        }
+    // Overlays & FX
+    for (const ov of ins.overlay_track || []) {
+      const durOv = Math.max(0.1, ov.out_sec - ov.in_sec);
+      const b = document.createElement("div");
+      b.className = `tl-block blk-overlay ${selectedId === ov.id ? "selected" : ""}`;
+      b.style.left = `${ov.timeline_start_sec * pxPerSec}px`;
+      b.style.width = `${Math.max(20, durOv * pxPerSec)}px`;
+      const lbl = document.createElement("span");
+      lbl.className = "blk-label";
+      lbl.textContent = `${ov.id} · ${baseName(ov.source)}`;
+      b.appendChild(lbl);
+      b.addEventListener("click", (ev) => { ev.stopPropagation(); selectItem("overlay", ov.id); });
+      makeDraggable(b, ov.id, () => ov.timeline_start_sec, async (id, nt) => {
+        await callAndRefresh("move_item_time", { id, newTimeSec: nt });
       });
-
-      const info = document.createElement("div");
-      info.className = "track-item-info";
-      const title = document.createElement("div");
-      title.className = "track-item-title";
-      title.textContent = row.title;
-      const meta = document.createElement("div");
-      meta.className = "track-item-meta";
-      meta.textContent = row.meta;
-      info.appendChild(title);
-      info.appendChild(meta);
-
-      const rm = document.createElement("button");
-      rm.className = "btn-danger-sm";
-      rm.textContent = "✕";
-      rm.title = `删除 ${row.id}`;
-      rm.addEventListener("click", async () => {
-        try {
-          const updated = await invoke("remove_item", { id: row.id });
-          renderSnapshot(updated, true);
-          showToast(`已移除 ${row.id}`, "ok");
-        } catch (err) {
-          showToast(`移除失败：${err}`, "error");
-        }
-      });
-
-      li.appendChild(info);
-      li.appendChild(rm);
-      els.itemList.appendChild(li);
+      els.laneOverlay.appendChild(b);
     }
+    for (const fx of ins.effects || []) {
+      const fxDur = Math.max(0.1, Number(fx.kind?.duration_sec) || 0.25);
+      const b = document.createElement("div");
+      b.className = `tl-block blk-fx ${selectedId === fx.id ? "selected" : ""}`;
+      b.style.left = `${fx.start_sec * pxPerSec}px`;
+      b.style.width = `${Math.max(16, fxDur * pxPerSec)}px`;
+      const lbl = document.createElement("span");
+      lbl.className = "blk-label";
+      lbl.textContent = fx.kind?.type || fx.id;
+      b.appendChild(lbl);
+      b.addEventListener("click", (ev) => { ev.stopPropagation(); selectItem("effect", fx.id); });
+      makeDraggable(b, fx.id, () => fx.start_sec, async (id, nt) => {
+        await callAndRefresh("move_item_time", { id, newTimeSec: nt });
+      });
+      els.laneOverlay.appendChild(b);
+    }
+
+    // Video clips with filmstrip thumbnails, waveforms, and trim handles
+    const vClips = ins.video_clips || [];
+    for (const clip of vClips) {
+      const clipW = Math.max(28, clip.duration_sec * pxPerSec);
+      const b = document.createElement("div");
+      b.className = `tl-block blk-video ${selectedId === clip.id ? "selected" : ""}`;
+      b.style.left = `${clip.timeline_start_sec * pxPerSec}px`;
+      b.style.width = `${clipW}px`;
+
+      if (bridgeUrl) {
+        const thumbs = document.createElement("div");
+        thumbs.className = "blk-thumbs";
+        const thumbCount = Math.min(12, Math.max(1, Math.ceil(clipW / 44)));
+        for (let i = 0; i < thumbCount; i++) {
+          const tSample = clip.in_sec + ((i + 0.5) / thumbCount) * clip.duration_sec;
+          const img = document.createElement("img");
+          img.loading = "lazy";
+          img.src = thumbUrl(clip.source, tSample, 96);
+          thumbs.appendChild(img);
+        }
+        b.appendChild(thumbs);
+
+        const wave = document.createElement("canvas");
+        wave.className = "blk-wave";
+        b.appendChild(wave);
+        fetchWaveform(clip.source, 100).then((bars) => {
+          if (bars) drawWaveformCanvas(wave, bars, "rgba(125,211,252,0.72)");
+        });
+      }
+
+      const lbl = document.createElement("span");
+      lbl.className = "blk-label";
+      lbl.textContent = `${clip.id} · ${baseName(clip.source)}`;
+      b.appendChild(lbl);
+
+      // Left trim handle
+      const hL = document.createElement("div");
+      hL.className = "trim-handle trim-left";
+      hL.addEventListener("pointerdown", (ev) => {
+        ev.stopPropagation();
+        const startX = ev.clientX;
+        const origIn = clip.in_sec;
+        hL.setPointerCapture(ev.pointerId);
+        const onUp = async (ue) => {
+          hL.releasePointerCapture(ue.pointerId);
+          hL.removeEventListener("pointerup", onUp);
+          const dx = ue.clientX - startX;
+          const newIn = Math.max(0, Math.min(clip.out_sec - 0.1, origIn + dx / pxPerSec));
+          if (Math.abs(newIn - origIn) > 0.02) {
+            await callAndRefresh("trim_clip", { id: clip.id, inSec: newIn, outSec: clip.out_sec });
+          }
+        };
+        hL.addEventListener("pointerup", onUp);
+      });
+      b.appendChild(hL);
+
+      // Right trim handle
+      const hR = document.createElement("div");
+      hR.className = "trim-handle trim-right";
+      hR.addEventListener("pointerdown", (ev) => {
+        ev.stopPropagation();
+        const startX = ev.clientX;
+        const origOut = clip.out_sec;
+        hR.setPointerCapture(ev.pointerId);
+        const onUp = async (ue) => {
+          hR.releasePointerCapture(ue.pointerId);
+          hR.removeEventListener("pointerup", onUp);
+          const dx = ue.clientX - startX;
+          const newOut = Math.max(clip.in_sec + 0.1, origOut + dx / pxPerSec);
+          if (Math.abs(newOut - origOut) > 0.02) {
+            await callAndRefresh("trim_clip", { id: clip.id, inSec: clip.in_sec, outSec: newOut });
+          }
+        };
+        hR.addEventListener("pointerup", onUp);
+      });
+      b.appendChild(hR);
+
+      b.addEventListener("click", (ev) => { ev.stopPropagation(); selectItem("video", clip.id); });
+      els.laneVideo.appendChild(b);
+    }
+
+    // Transition badges between video clips
+    for (const tr of ins.transitions || []) {
+      const leftClip = vClips[tr.after_clip_index];
+      if (!leftClip) continue;
+      const badge = document.createElement("div");
+      badge.className = "tr-badge";
+      badge.style.left = `${leftClip.timeline_end_sec * pxPerSec}px`;
+      badge.textContent = "⇄";
+      badge.title = `${tr.kind} (${tr.duration_sec}s) — 点击删除`;
+      badge.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        selectItem("transition", tr.id);
+      });
+      els.laneVideo.appendChild(badge);
+    }
+
+    // SFX lane with waveforms & yellow hit-point markers
+    for (const s of ins.sfx_placements || []) {
+      const wPx = Math.max(36, 0.85 * pxPerSec);
+      const b = document.createElement("div");
+      b.className = `tl-block blk-sfx ${selectedId === s.id ? "selected" : ""}`;
+      b.style.left = `${s.effective_start_sec * pxPerSec}px`;
+      b.style.width = `${wPx}px`;
+
+      if (bridgeUrl) {
+        const wave = document.createElement("canvas");
+        wave.className = "blk-wave blk-wave-full";
+        b.appendChild(wave);
+        fetchWaveform(s.source, 64).then((bars) => {
+          if (bars) drawWaveformCanvas(wave, bars, "rgba(253,224,71,0.65)");
+        });
+      }
+
+      const hitX = Math.max(2, (s.at_sec - s.effective_start_sec) * pxPerSec);
+      const hl = document.createElement("div");
+      hl.className = "hit-line";
+      hl.style.left = `${Math.min(wPx - 2, hitX)}px`;
+      hl.title = `爆点 hit_point @ ${s.at_sec.toFixed(2)}s`;
+      b.appendChild(hl);
+
+      const lbl = document.createElement("span");
+      lbl.className = "blk-label";
+      lbl.textContent = `${s.id} · ${baseName(s.source)}`;
+      b.appendChild(lbl);
+
+      b.addEventListener("click", (ev) => { ev.stopPropagation(); selectItem("sfx", s.id); });
+      makeDraggable(b, s.id, () => s.at_sec, async (id, nt) => {
+        await callAndRefresh("move_item_time", { id, newTimeSec: nt });
+      });
+      els.laneSfx.appendChild(b);
+    }
+
+    // BGM lane
+    for (const bgm of ins.bgm_track || []) {
+      const bgmEnd = bgm.end_sec ?? totalDuration();
+      const bDur = Math.max(1.0, bgmEnd - bgm.start_sec);
+      const b = document.createElement("div");
+      b.className = `tl-block blk-bgm ${selectedId === bgm.id ? "selected" : ""}`;
+      b.style.left = `${bgm.start_sec * pxPerSec}px`;
+      b.style.width = `${Math.max(40, bDur * pxPerSec)}px`;
+
+      if (bridgeUrl) {
+        const wave = document.createElement("canvas");
+        wave.className = "blk-wave blk-wave-full";
+        b.appendChild(wave);
+        fetchWaveform(bgm.source, 128).then((bars) => {
+          if (bars) drawWaveformCanvas(wave, bars, "rgba(110,231,183,0.62)");
+        });
+      }
+
+      const lbl = document.createElement("span");
+      lbl.className = "blk-label";
+      lbl.textContent = `${bgm.id} · ${baseName(bgm.source)} (${bgm.volume_db}dB)`;
+      b.appendChild(lbl);
+
+      b.addEventListener("click", (ev) => { ev.stopPropagation(); selectItem("bgm", bgm.id); });
+      makeDraggable(b, bgm.id, () => bgm.start_sec, async (id, nt) => {
+        await callAndRefresh("move_item_time", { id, newTimeSec: nt });
+      });
+      els.laneBgm.appendChild(b);
+    }
+
+    setPlayheadUI(masterTimeSec);
   }
 
-  function renderMarkers(snapshot) {
-    const markers = snapshot.project?.markers || [];
-    const totalDur = Math.max(0.001, Number(snapshot.inspection?.total_duration_sec) || 1);
+  function renderMarkersList() {
+    const markers = snap?.inspection?.markers || [];
     els.markerCount.textContent = String(markers.length);
     els.markerList.innerHTML = "";
-    els.markerTrack.innerHTML = "";
-
     for (const m of markers) {
-      const pct = Math.max(0, Math.min(100, (m.time_sec / totalDur) * 100));
-      const tick = document.createElement("div");
-      tick.className = "marker-tick";
-      tick.style.left = `${pct}%`;
-      tick.style.background = m.color || "#f59e0b";
-      els.markerTrack.appendChild(tick);
-
       const li = document.createElement("li");
       li.className = "marker-item";
       li.style.borderLeftColor = m.color || "#f59e0b";
-      li.addEventListener("click", async (ev) => {
+      li.addEventListener("click", (ev) => {
         if (ev.target.closest("button")) return;
-        try {
-          const updated = await invoke("seek_time", { timeSec: m.time_sec });
-          renderSnapshot(updated, true);
-        } catch (err) {
-          showToast(String(err), "error");
-        }
+        selectItem("marker", m.id);
+        seekTo(m.time_sec, true);
       });
-
       const top = document.createElement("div");
       top.className = "marker-top";
-
-      const meta = document.createElement("div");
-      meta.className = "marker-meta";
-
-      const authorSpan = document.createElement("span");
-      const isHuman = m.author === "human";
-      authorSpan.className = `marker-author ${isHuman ? "author-human" : "author-ai"}`;
-      authorSpan.textContent = m.author || "ai";
-
-      const timeSpan = document.createElement("span");
-      timeSpan.className = "mono muted";
-      timeSpan.textContent = `${m.time_sec.toFixed(2)}s`;
-
-      meta.appendChild(authorSpan);
-      meta.appendChild(timeSpan);
-
-      const removeBtn = document.createElement("button");
-      removeBtn.className = "btn-danger-sm";
-      removeBtn.textContent = "✕";
-      removeBtn.title = "Remove marker";
-      removeBtn.addEventListener("click", async () => {
-        try {
-          const updated = await invoke("remove_marker", { id: m.id });
-          renderSnapshot(updated, false);
-        } catch (err) {
-          showToast(String(err), "error");
-        }
-      });
-
-      top.appendChild(meta);
-      top.appendChild(removeBtn);
-
-      const labelDiv = document.createElement("div");
-      labelDiv.className = "marker-label";
-      labelDiv.textContent = m.label;
-
+      const author = document.createElement("span");
+      author.className = `marker-author ${m.author === "human" ? "author-human" : "author-ai"}`;
+      author.textContent = `${m.author} · ${m.time_sec.toFixed(2)}s`;
+      const x = document.createElement("button");
+      x.className = "btn-x";
+      x.textContent = "✕";
+      x.addEventListener("click", () => callAndRefresh("remove_marker", { id: m.id }));
+      top.appendChild(author);
+      top.appendChild(x);
+      const lbl = document.createElement("div");
+      lbl.textContent = m.label;
       li.appendChild(top);
-      li.appendChild(labelDiv);
-
+      li.appendChild(lbl);
       if (m.note) {
-        const noteDiv = document.createElement("div");
-        noteDiv.className = "marker-note";
-        noteDiv.textContent = m.note;
-        li.appendChild(noteDiv);
+        const nt = document.createElement("div");
+        nt.className = "muted";
+        nt.textContent = m.note;
+        li.appendChild(nt);
       }
-
       els.markerList.appendChild(li);
     }
   }
 
-  function renderTrackSummary(snapshot) {
-    const ins = snapshot.inspection;
-    if (!ins) return;
-    els.canvasDims.textContent = `${ins.width}×${ins.height} @ ${ins.fps}fps`;
-    const stats = [
-      ["Video Clips", ins.video_clip_count],
-      ["Overlays", ins.overlay_count || 0],
-      ["Transitions", ins.transition_count || 0],
-      ["Vector UI", ins.vector_overlay_count || 0],
-      ["Effects", ins.effect_count || 0],
-      ["Subtitles", ins.subtitle_count || 0],
-      ["SFX", ins.sfx_count || 0],
-      ["BGM / Duck", `${ins.bgm_count || 0}/${ins.ducking_count || 0}`],
-    ];
-    els.trackSummary.innerHTML = "";
-    for (const [label, val] of stats) {
-      const card = document.createElement("div");
-      card.className = "track-stat";
-      card.innerHTML = `<span class="track-stat-label">${label}</span><span class="track-stat-val">${val}</span>`;
-      els.trackSummary.appendChild(card);
+  function selectItem(kind, id) {
+    selectedKind = kind;
+    selectedId = id;
+    els.selectedIdPill.textContent = id || "未选中";
+    renderTimeline();
+    renderInspector();
+  }
+
+  function renderInspector() {
+    const body = els.inspectorBody;
+    body.innerHTML = "";
+    if (!snap || !selectedId) {
+      const div = document.createElement("div");
+      div.className = "empty-inspector";
+      div.textContent = "点击下方时间线上的任意片段、字幕、音效或标记即可编辑属性。";
+      body.appendChild(div);
+      return;
+    }
+
+    const ins = snap.inspection;
+    const addField = (labelText, inputEl) => {
+      const lbl = document.createElement("label");
+      lbl.textContent = labelText;
+      lbl.appendChild(inputEl);
+      body.appendChild(lbl);
+    };
+    const addDeleteBtn = (cmd = "remove_item") => {
+      const btn = document.createElement("button");
+      btn.className = "btn btn-danger btn-sm btn-block";
+      btn.textContent = `删除 ${selectedId}`;
+      btn.addEventListener("click", async () => {
+        const rmId = selectedId;
+        selectedId = null;
+        selectedKind = null;
+        await callAndRefresh(cmd, { id: rmId });
+      });
+      body.appendChild(btn);
+    };
+
+    if (selectedKind === "video") {
+      const clip = (ins.video_clips || []).find((c) => c.id === selectedId);
+      if (!clip) return;
+      const inEl = document.createElement("input");
+      inEl.type = "number"; inEl.step = "0.05"; inEl.value = clip.in_sec.toFixed(2);
+      const outEl = document.createElement("input");
+      outEl.type = "number"; outEl.step = "0.05"; outEl.value = clip.out_sec.toFixed(2);
+      const volEl = document.createElement("input");
+      volEl.type = "range"; volEl.min = "0"; volEl.max = "2"; volEl.step = "0.05"; volEl.value = String(clip.volume);
+      const muteEl = document.createElement("input");
+      muteEl.type = "checkbox"; muteEl.checked = Boolean(clip.mute);
+
+      addField("素材文件", Object.assign(document.createElement("input"), { value: baseName(clip.source), readOnly: true }));
+      addField("源入点 In (s)", inEl);
+      addField("源出点 Out (s)", outEl);
+      addField("片段音量", volEl);
+      const muteLbl = document.createElement("label");
+      muteLbl.style.flexDirection = "row";
+      muteLbl.style.alignItems = "center";
+      muteLbl.appendChild(muteEl);
+      muteLbl.appendChild(document.createTextNode(" 静音该片段"));
+      body.appendChild(muteLbl);
+
+      const applyBtn = document.createElement("button");
+      applyBtn.className = "btn btn-primary btn-sm btn-block";
+      applyBtn.textContent = "应用裁剪与音量";
+      applyBtn.addEventListener("click", async () => {
+        await callAndRefresh("trim_clip", { id: clip.id, inSec: Number(inEl.value), outSec: Number(outEl.value) });
+        await callAndRefresh("update_clip_audio", { id: clip.id, volume: Number(volEl.value), mute: muteEl.checked });
+      });
+      body.appendChild(applyBtn);
+      addDeleteBtn();
+    } else if (selectedKind === "subtitle") {
+      const sub = (ins.subtitle_track || []).find((s) => s.id === selectedId);
+      if (!sub) return;
+      const txtEl = document.createElement("textarea");
+      txtEl.rows = 3; txtEl.value = sub.text;
+      const stEl = document.createElement("input");
+      stEl.type = "number"; stEl.step = "0.05"; stEl.value = sub.start_sec.toFixed(2);
+      const enEl = document.createElement("input");
+      enEl.type = "number"; enEl.step = "0.05"; enEl.value = sub.end_sec.toFixed(2);
+      const styleEl = document.createElement("select");
+      for (const [v, t] of [["punch", "短剧强调"], ["default", "标准对白"], ["title_card", "居中标题"]]) {
+        const o = document.createElement("option"); o.value = v; o.textContent = t;
+        if (sub.style === v) o.selected = true;
+        styleEl.appendChild(o);
+      }
+      const posEl = document.createElement("select");
+      for (const [v, t] of [["bottom", "底部"], ["top", "顶部"], ["center", "居中"]]) {
+        const o = document.createElement("option"); o.value = v; o.textContent = t;
+        if (sub.position === v) o.selected = true;
+        posEl.appendChild(o);
+      }
+      addField("字幕文本（**词**高亮）", txtEl);
+      addField("开始 (s)", stEl);
+      addField("结束 (s)", enEl);
+      addField("样式", styleEl);
+      addField("位置", posEl);
+
+      const saveBtn = document.createElement("button");
+      saveBtn.className = "btn btn-primary btn-sm btn-block";
+      saveBtn.textContent = "保存字幕修改";
+      saveBtn.addEventListener("click", () => {
+        callAndRefresh("update_subtitle", {
+          id: sub.id, text: txtEl.value, startSec: Number(stEl.value), endSec: Number(enEl.value),
+          style: styleEl.value, position: posEl.value,
+        });
+      });
+      body.appendChild(saveBtn);
+      addDeleteBtn();
+    } else if (selectedKind === "sfx") {
+      const s = (ins.sfx_placements || []).find((x) => x.id === selectedId);
+      if (!s) return;
+      const atEl = document.createElement("input");
+      atEl.type = "number"; atEl.step = "0.05"; atEl.value = s.at_sec.toFixed(2);
+      addField("音效文件", Object.assign(document.createElement("input"), { value: baseName(s.source), readOnly: true }));
+      addField("爆点对齐时刻 (s)", atEl);
+      addField("Hit Point (s)", Object.assign(document.createElement("input"), { value: s.hit_point_sec.toFixed(3), readOnly: true }));
+      const moveBtn = document.createElement("button");
+      moveBtn.className = "btn btn-primary btn-sm btn-block";
+      moveBtn.textContent = "移动音效";
+      moveBtn.addEventListener("click", () => callAndRefresh("move_item_time", { id: s.id, newTimeSec: Number(atEl.value) }));
+      body.appendChild(moveBtn);
+      addDeleteBtn();
+    } else if (selectedKind === "marker") {
+      const m = (ins.markers || []).find((x) => x.id === selectedId);
+      if (!m) return;
+      addField("作者", Object.assign(document.createElement("input"), { value: m.author, readOnly: true }));
+      addField("标题", Object.assign(document.createElement("input"), { value: m.label, readOnly: true }));
+      addField("备注", Object.assign(document.createElement("textarea"), { value: m.note || "", readOnly: true, rows: 3 }));
+      addDeleteBtn("remove_marker");
+    } else {
+      addField("对象 ID", Object.assign(document.createElement("input"), { value: selectedId, readOnly: true }));
+      addDeleteBtn();
     }
   }
 
-  function renderSnapshot(snapshot, alsoRefreshFrame) {
-    if (!snapshot) return;
-    const wasPlaying = Boolean(currentSnapshot?.preview_state?.is_playing);
-    currentSnapshot = snapshot;
-    const ps = snapshot.preview_state;
-    const ins = snapshot.inspection;
+  function applySnapshot(nextSnap, resetPlayhead = false) {
+    if (!nextSnap) return;
+    snap = nextSnap;
+    const ps = nextSnap.preview_state;
+    const ins = nextSnap.inspection;
+    if (ps.ui_control_url) bridgeUrl = ps.ui_control_url;
 
-    els.projectName.textContent = ins?.name || "kumocut project";
+    els.projectName.textContent = ins?.name || "kumocut";
+    els.canvasDims.textContent = `${ins.width}×${ins.height} @ ${ins.fps}fps`;
     const actor = ps.last_updated_by || "cli";
     els.actorBadge.textContent = `actor: ${actor}`;
     els.actorBadge.className = `badge ${actor === "ui" ? "badge-human" : "badge-ai"}`;
     els.revBadge.textContent = `rev ${ps.revision}`;
-    els.playBadge.textContent = ps.is_playing ? "PLAYING" : "PAUSED";
-    els.playBadge.className = `badge ${ps.is_playing ? "badge-playing" : "badge-paused"}`;
-    els.btnPlay.textContent = ps.is_playing ? "Pause" : "Play";
-    els.timeBadge.textContent = `${ps.playhead_sec.toFixed(3)}s (f${ps.playhead_frame})`;
-    els.urlBadge.textContent = ps.ui_control_url ? `bridge: ${ps.ui_control_url.replace("http://", "")}` : "bridge: -";
+    els.urlBadge.textContent = bridgeUrl ? `bridge: ${bridgeUrl.replace("http://", "")}` : "bridge: -";
 
-    const totalFrames = Math.max(1, snapshot.total_frames || 1);
-    els.scrubber.max = String(Math.max(0, totalFrames - 1));
-    if (!scrubberDragging) {
-      els.scrubber.value = String(Math.min(ps.playhead_frame, totalFrames - 1));
+    if (ins.width > 0 && ins.height > 0) {
+      els.aspectFrame.style.aspectRatio = `${ins.width} / ${ins.height}`;
     }
 
-    els.playheadReadout.textContent = `${fmtTime(ps.playhead_sec)} / ${fmtTime(ins?.total_duration_sec || 0)}`;
-    els.frameReadout.textContent = `Frame ${ps.playhead_frame} / ${Math.max(0, totalFrames - 1)} @ ${ps.fps}fps`;
-
-    if (!document.activeElement || document.activeElement !== els.markerTime) {
-      els.markerTime.value = ps.playhead_sec.toFixed(2);
-    }
-
-    const empty = (ins?.video_clip_count || 0) === 0;
+    const empty = (ins.video_clip_count || 0) === 0;
     els.emptyHint.classList.toggle("hidden", !empty);
-
-    if (snapshot.last_render_error) {
-      els.renderError.textContent = snapshot.last_render_error;
+    if (nextSnap.last_render_error) {
+      els.renderError.textContent = nextSnap.last_render_error;
       els.renderError.classList.remove("hidden");
     } else {
       els.renderError.classList.add("hidden");
     }
 
-    renderItems(snapshot);
-    renderMarkers(snapshot);
-    renderTrackSummary(snapshot);
-
-    if (wasPlaying !== Boolean(ps.is_playing)) {
-      syncPlaybackLoop(snapshot);
+    if (resetPlayhead || !isPlaying) {
+      masterTimeSec = Math.max(0, Math.min(totalDuration(), Number(ps.playhead_sec) || 0));
     }
 
-    if (alsoRefreshFrame) {
-      refreshFrame();
+    renderTimeline();
+    renderMarkersList();
+    renderInspector();
+    syncVideoElement(masterTimeSec, isPlaying, resetPlayhead);
+    renderSubtitleOverlay(masterTimeSec);
+    renderEffectsOverlay(masterTimeSec);
+    renderVectorOverlays(masterTimeSec);
+  }
+
+  async function callAndRefresh(cmd, args = {}) {
+    if (!invoke) return null;
+    try {
+      const updated = await invoke(cmd, args);
+      applySnapshot(updated, false);
+      return updated;
+    } catch (err) {
+      showToast(String(err), "error");
+      return null;
     }
   }
 
   function handleImportReport(report) {
     if (!report) return;
-    if (report.snapshot) {
-      renderSnapshot(report.snapshot, true);
-    }
+    if (report.snapshot) applySnapshot(report.snapshot, false);
     const okCount = (report.imported || []).length;
     const errs = report.errors || [];
-    if (errs.length > 0 && okCount === 0) {
-      showToast(`导入失败：${errs.join("；")}`, "error");
-    } else if (errs.length > 0) {
-      showToast(`已导入 ${okCount} 项，部分失败：${errs.join("；")}`, "error");
-    } else if (okCount > 0) {
-      const desc = report.imported.map((i) => `${i.id}(${i.kind})`).join(", ");
-      showToast(`成功导入 ${okCount} 项：${desc}`, "ok");
-    }
+    if (errs.length > 0 && okCount === 0) showToast(`导入失败：${errs.join("；")}`, "error");
+    else if (errs.length > 0) showToast(`已导入 ${okCount} 项，部分失败：${errs.join("；")}`, "error");
+    else if (okCount > 0) showToast(`已导入 ${okCount} 项：${report.imported.map((i) => i.id).join(", ")}`, "ok");
   }
 
   async function triggerDemoClip() {
     els.btnDemoClip.disabled = true;
     els.btnEmptyDemo.disabled = true;
-    showToast("正在生成 3s 合成演示视频与音效…");
+    showToast("正在生成 3s 合成演示素材…");
     try {
       const report = await invoke("add_demo_clip");
       handleImportReport(report);
+      seekTo(0.3, false);
     } catch (err) {
       showToast(`生成演示素材失败：${err}`, "error");
     } finally {
@@ -418,151 +1058,196 @@
   }
 
   async function init() {
-    if (!invoke) {
-      els.projectName.textContent = "Tauri API unavailable";
-      return;
-    }
-
-    els.scrubber.addEventListener("pointerdown", () => { scrubberDragging = true; });
-    els.scrubber.addEventListener("pointerup", () => { scrubberDragging = false; });
-    els.scrubber.addEventListener("input", () => {
-      const frame = Number(els.scrubber.value) || 0;
-      const fps = Math.max(1, Number(currentSnapshot?.preview_state?.fps) || 30);
-      const totalFrames = Math.max(1, currentSnapshot?.total_frames || 1);
-      els.playheadReadout.textContent = `${fmtTime(frame / fps)} / ${fmtTime(currentSnapshot?.inspection?.total_duration_sec || 0)}`;
-      els.frameReadout.textContent = `Frame ${frame} / ${Math.max(0, totalFrames - 1)} @ ${fps}fps`;
-    });
-    els.scrubber.addEventListener("change", async () => {
-      scrubberDragging = false;
-      if (seekInFlight) return;
-      seekInFlight = true;
-      try {
-        const frame = Number(els.scrubber.value) || 0;
-        const updated = await invoke("seek_frame", { frame });
-        renderSnapshot(updated, true);
-      } catch (err) {
-        showToast(`跳转失败：${err}`, "error");
-      } finally {
-        seekInFlight = false;
-      }
+    // Tabs
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const target = btn.dataset.tab;
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
+        document.querySelectorAll(".tab-body").forEach((p) => p.classList.toggle("active", p.id === `tab-${target}`));
+      });
     });
 
-    els.btnPrev.addEventListener("click", async () => {
-      if (seekInFlight) return;
-      seekInFlight = true;
-      try {
-        const cur = currentSnapshot?.preview_state?.playhead_frame || 0;
-        const next = Math.max(0, cur - 1);
-        const updated = await invoke("seek_frame", { frame: next });
-        renderSnapshot(updated, true);
-      } catch (err) {
-        showToast(String(err), "error");
-      } finally {
-        seekInFlight = false;
-      }
+    // Ruler scrub
+    const scrubFromEvent = (ev) => {
+      const rect = els.timeRuler.getBoundingClientRect();
+      const x = Math.max(0, ev.clientX - rect.left);
+      seekTo(x / pxPerSec, true);
+    };
+    els.timeRuler.addEventListener("pointerdown", (ev) => {
+      els.timeRuler.setPointerCapture(ev.pointerId);
+      scrubFromEvent(ev);
+      const onMove = (me) => scrubFromEvent(me);
+      const onUp = (ue) => {
+        els.timeRuler.releasePointerCapture(ue.pointerId);
+        els.timeRuler.removeEventListener("pointermove", onMove);
+        els.timeRuler.removeEventListener("pointerup", onUp);
+      };
+      els.timeRuler.addEventListener("pointermove", onMove);
+      els.timeRuler.addEventListener("pointerup", onUp);
     });
 
-    els.btnNext.addEventListener("click", async () => {
-      if (seekInFlight) return;
-      seekInFlight = true;
-      try {
-        const cur = currentSnapshot?.preview_state?.playhead_frame || 0;
-        const maxFrame = Math.max(0, (currentSnapshot?.total_frames || 1) - 1);
-        const next = Math.min(maxFrame, cur + 1);
-        const updated = await invoke("seek_frame", { frame: next });
-        renderSnapshot(updated, true);
-      } catch (err) {
-        showToast(String(err), "error");
-      } finally {
-        seekInFlight = false;
-      }
+    // Buttons
+    els.btnPlay.addEventListener("click", () => (isPlaying ? pauseAllPlayback() : startPlayback()));
+    els.btnPrev.addEventListener("click", () => { pauseAllPlayback(); seekTo(masterTimeSec - 1 / fpsValue(), true); });
+    els.btnNext.addEventListener("click", () => { pauseAllPlayback(); seekTo(masterTimeSec + 1 / fpsValue(), true); });
+    els.btnUndo.addEventListener("click", async () => { if (await callAndRefresh("undo_project")) showToast("已撤销", "ok"); });
+    els.btnRedo.addEventListener("click", async () => { if (await callAndRefresh("redo_project")) showToast("已重做", "ok"); });
+    els.btnSplit.addEventListener("click", async () => { if (await callAndRefresh("split_at_playhead")) showToast("已在播放头分割", "ok"); });
+    els.btnQuickMarker.addEventListener("click", () => {
+      document.querySelector('.tab-btn[data-tab="collab"]')?.click();
+      els.markerTime.value = masterTimeSec.toFixed(2);
+      els.markerLabel.focus();
     });
-
-    els.btnPlay.addEventListener("click", async () => {
-      try {
-        const updated = await invoke("toggle_play");
-        renderSnapshot(updated, false);
-      } catch (err) {
-        showToast(`无法播放：${err}`, "error");
-      }
-    });
-
-    els.btnUndo.addEventListener("click", async () => {
-      try {
-        const updated = await invoke("undo_project");
-        renderSnapshot(updated, true);
-        showToast("已撤销上一步操作", "ok");
-      } catch (err) {
-        showToast(`撤销失败：${err}`, "error");
-      }
-    });
-
-    els.btnRedo.addEventListener("click", async () => {
-      try {
-        const updated = await invoke("redo_project");
-        renderSnapshot(updated, true);
-        showToast("已重做操作", "ok");
-      } catch (err) {
-        showToast(`重做失败：${err}`, "error");
-      }
-    });
-
     els.btnExport.addEventListener("click", async () => {
       els.btnExport.disabled = true;
       showToast("正在通过 FFmpeg 导出 MP4 成片…");
       try {
         const res = await invoke("export_mp4", { outputPath: null });
-        showToast(`导出成功：${res.output_path} (${res.duration_sec.toFixed(2)}s)`, "ok");
+        showToast(`导出成功：${res.output_path}`, "ok");
       } catch (err) {
         showToast(`导出失败：${err}`, "error");
       } finally {
         els.btnExport.disabled = false;
       }
     });
+    els.modeLive.addEventListener("click", () => setPreviewMode("live"));
+    els.modeGpu.addEventListener("click", () => setPreviewMode("gpu"));
+    els.masterVolume.addEventListener("input", () => {
+      masterVolume = Number(els.masterVolume.value) || 0;
+      syncVideoElement(masterTimeSec, isPlaying, false);
+      syncAudioElements(masterTimeSec, isPlaying);
+    });
+    els.timelineZoom.addEventListener("input", () => {
+      pxPerSec = Number(els.timelineZoom.value) || 80;
+      renderTimeline();
+    });
 
+    // Import form
     els.importForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       const raw = els.importPath.value.trim();
       if (!raw) return;
       const target = els.importTarget.value;
-      showToast("正在导入素材…");
       try {
-        const report = await invoke("import_media_paths", {
-          paths: [raw],
-          target: target === "auto" ? null : target,
-        });
+        const report = await invoke("import_media_paths", { paths: [raw], target: target === "auto" ? null : target });
         els.importPath.value = "";
         handleImportReport(report);
       } catch (err) {
         showToast(`导入失败：${err}`, "error");
       }
     });
-
     els.btnDemoClip.addEventListener("click", triggerDemoClip);
     els.btnEmptyDemo.addEventListener("click", triggerDemoClip);
 
+    // Quick subtitle
+    els.quickSubForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const text = els.quickSubText.value.trim();
+      if (!text) return;
+      const startSec = masterTimeSec;
+      const endSec = Math.max(startSec + 0.5, startSec + 2.5);
+      await callAndRefresh("add_quick_subtitle", {
+        startSec, endSec, text,
+        style: els.quickSubStyle.value,
+        position: els.quickSubPos.value,
+      });
+      els.quickSubText.value = "";
+      showToast("已添加字幕", "ok");
+    });
+
+    // Transitions & FX chips
+    document.querySelectorAll("[data-tr]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const clips = snap?.inspection?.video_clips || [];
+        if (clips.length < 2) {
+          showToast("需要至少 2 段视频才能添加转场", "error");
+          return;
+        }
+        await callAndRefresh("add_quick_transition", { afterClipIndex: 0, kind: btn.dataset.tr, durationSec: 0.4 });
+        showToast(`已添加转场 ${btn.dataset.tr}`, "ok");
+      });
+    });
+    document.querySelectorAll("[data-fx]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        await callAndRefresh("add_quick_effect", { kind: btn.dataset.fx, startSec: masterTimeSec, durationSec: 0.25 });
+        showToast(`已添加特效 ${btn.dataset.fx}`, "ok");
+      });
+    });
+
+    // Director macro form
+    els.macroForm.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const name = els.macroKind.value;
+      const a1 = els.macroArg1.value.trim() || null;
+      const a2 = els.macroArg2.value.trim() || null;
+      await callAndRefresh("apply_director_macro", {
+        name,
+        atSec: masterTimeSec,
+        startSec: masterTimeSec,
+        endSec: masterTimeSec + 3.0,
+        sender: name === "drama.wechat_reveal" ? a1 : null,
+        text: name === "drama.wechat_reveal" ? a2 : a1,
+        character: name === "drama.character_intro" ? a1 : null,
+        role: name === "drama.character_intro" ? a2 : null,
+      });
+      showToast(`已应用宏 ${name}`, "ok");
+    });
+
+    // Marker form
     els.markerForm.addEventListener("submit", async (ev) => {
       ev.preventDefault();
-      const timeSec = Number(els.markerTime.value) || 0;
       const label = els.markerLabel.value.trim();
-      const color = els.markerColor.value || null;
-      const note = els.markerNote.value.trim() || null;
       if (!label) return;
-      try {
-        const updated = await invoke("add_marker", { timeSec, label, color, note });
-        els.markerLabel.value = "";
-        els.markerNote.value = "";
-        renderSnapshot(updated, false);
-        showToast(`已添加标记：${label}`, "ok");
-      } catch (err) {
-        showToast(`添加标记失败：${err}`, "error");
+      await callAndRefresh("add_marker", {
+        timeSec: Number(els.markerTime.value) || masterTimeSec,
+        label,
+        color: els.markerColor.value || null,
+        note: els.markerNote.value.trim() || null,
+      });
+      els.markerLabel.value = "";
+      els.markerNote.value = "";
+      showToast("已留标记给 AI", "ok");
+    });
+
+    // Keyboard shortcuts
+    window.addEventListener("keydown", (ev) => {
+      const tag = document.activeElement?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (ev.code === "Space") {
+        ev.preventDefault();
+        isPlaying ? pauseAllPlayback() : startPlayback();
+      } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "z") {
+        ev.preventDefault();
+        callAndRefresh("undo_project");
+      } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "y") {
+        ev.preventDefault();
+        callAndRefresh("redo_project");
+      } else if (ev.key.toLowerCase() === "s") {
+        ev.preventDefault();
+        callAndRefresh("split_at_playhead");
+      } else if (ev.key.toLowerCase() === "m") {
+        ev.preventDefault();
+        els.btnQuickMarker.click();
+      } else if (ev.key === "ArrowLeft") {
+        ev.preventDefault();
+        pauseAllPlayback();
+        seekTo(masterTimeSec - 1 / fpsValue(), true);
+      } else if (ev.key === "ArrowRight") {
+        ev.preventDefault();
+        pauseAllPlayback();
+        seekTo(masterTimeSec + 1 / fpsValue(), true);
+      } else if ((ev.key === "Delete" || ev.key === "Backspace") && selectedId) {
+        ev.preventDefault();
+        const cmd = selectedKind === "marker" ? "remove_marker" : "remove_item";
+        const id = selectedId;
+        selectedId = null; selectedKind = null;
+        callAndRefresh(cmd, { id });
       }
     });
 
+    // Tauri events
     if (listen) {
-      await listen("preview-updated", (event) => {
-        renderSnapshot(event.payload, true);
-      });
+      await listen("preview-updated", (event) => applySnapshot(event.payload, false));
       await listen("drag-hover", (event) => {
         const { active, count } = event.payload || {};
         els.dropOverlay.classList.toggle("hidden", !active);
@@ -570,13 +1255,14 @@
           els.dropSubtitle.textContent = `松开导入 ${count} 个文件 — 支持 MP4 / MOV / WAV / MP3 / LUT(.cube) / SRT`;
         }
       });
-      await listen("import-result", (event) => {
-        handleImportReport(event.payload);
-      });
+      await listen("import-result", (event) => handleImportReport(event.payload));
     }
 
-    const initial = await invoke("get_session_snapshot");
-    renderSnapshot(initial, true);
+    if (invoke) {
+      const initial = await invoke("get_session_snapshot");
+      applySnapshot(initial, true);
+    }
+    requestAnimationFrame(rafLoop);
   }
 
   window.addEventListener("DOMContentLoaded", init);

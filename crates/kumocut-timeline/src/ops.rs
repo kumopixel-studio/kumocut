@@ -753,6 +753,148 @@ impl TimelineProject {
         Ok(())
     }
 
+    /// Updates a video clip's source `in_sec` and `out_sec` trim boundaries.
+    pub fn trim_video_clip(
+        &mut self,
+        id: &str,
+        new_in_sec: f64,
+        new_out_sec: f64,
+    ) -> Result<(), TimelineError> {
+        if !new_in_sec.is_finite()
+            || !new_out_sec.is_finite()
+            || new_in_sec < 0.0
+            || new_out_sec <= new_in_sec + 0.04
+        {
+            return Err(TimelineError::InvalidClipRange {
+                in_sec: new_in_sec,
+                out_sec: new_out_sec,
+            });
+        }
+        let clip = self
+            .video_track
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or_else(|| TimelineError::ItemNotFound(id.to_string()))?;
+        clip.in_sec = new_in_sec;
+        clip.out_sec = new_out_sec;
+        Ok(())
+    }
+
+    /// Updates a video clip's volume and mute state.
+    pub fn update_video_clip_audio(
+        &mut self,
+        id: &str,
+        volume: f32,
+        mute: bool,
+    ) -> Result<(), TimelineError> {
+        if !volume.is_finite() || volume < 0.0 {
+            return Err(TimelineError::InvalidParam(
+                "volume must be non-negative".to_string(),
+            ));
+        }
+        let clip = self
+            .video_track
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or_else(|| TimelineError::ItemNotFound(id.to_string()))?;
+        clip.volume = volume;
+        clip.mute = mute;
+        Ok(())
+    }
+
+    /// Moves a timed item (SFX, BGM, overlay, subtitle, vector overlay, effect, or marker)
+    /// to `new_time_sec` while preserving its duration.
+    pub fn move_item_time(&mut self, id: &str, new_time_sec: f64) -> Result<bool, TimelineError> {
+        if !new_time_sec.is_finite() || new_time_sec < 0.0 {
+            return Err(TimelineError::InvalidParam(
+                "new_time_sec must be a non-negative finite number".to_string(),
+            ));
+        }
+        let t = new_time_sec.max(0.0);
+
+        if let Some(s) = self.sfx_track.iter_mut().find(|x| x.id == id) {
+            s.at_sec = t;
+            return Ok(true);
+        }
+        if let Some(b) = self.bgm_track.iter_mut().find(|x| x.id == id) {
+            if let Some(end) = b.end_sec {
+                let dur = (end - b.start_sec).max(0.05);
+                b.start_sec = t;
+                b.end_sec = Some(t + dur);
+            } else {
+                b.start_sec = t;
+            }
+            return Ok(true);
+        }
+        if let Some(o) = self.overlay_track.iter_mut().find(|x| x.id == id) {
+            o.timeline_start_sec = t;
+            return Ok(true);
+        }
+        if let Some(sub) = self.subtitle_track.iter_mut().find(|x| x.id == id) {
+            let dur = (sub.end_sec - sub.start_sec).max(0.05);
+            sub.start_sec = t;
+            sub.end_sec = t + dur;
+            return Ok(true);
+        }
+        if let Some(vec_ov) = self.vector_overlays.iter_mut().find(|x| x.id == id) {
+            let dur = (vec_ov.end_sec - vec_ov.start_sec).max(0.05);
+            vec_ov.start_sec = t;
+            vec_ov.end_sec = t + dur;
+            return Ok(true);
+        }
+        if let Some(fx) = self.effects.iter_mut().find(|x| x.id == id) {
+            fx.start_sec = t;
+            return Ok(true);
+        }
+        if let Some(m) = self.markers.iter_mut().find(|x| x.id == id) {
+            m.time_sec = t;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Updates properties of an existing subtitle item by ID.
+    pub fn update_subtitle(
+        &mut self,
+        id: &str,
+        text: Option<String>,
+        start_sec: Option<f64>,
+        end_sec: Option<f64>,
+        style: Option<SubtitleStyle>,
+        position: Option<SubtitlePosition>,
+    ) -> Result<(), TimelineError> {
+        let sub = self
+            .subtitle_track
+            .iter_mut()
+            .find(|x| x.id == id)
+            .ok_or_else(|| TimelineError::ItemNotFound(id.to_string()))?;
+        let new_start = start_sec.unwrap_or(sub.start_sec);
+        let new_end = end_sec.unwrap_or(sub.end_sec);
+        if new_start < 0.0 || new_end <= new_start {
+            return Err(TimelineError::InvalidTimeRange {
+                start_sec: new_start,
+                end_sec: new_end,
+            });
+        }
+        if let Some(txt) = text {
+            if txt.trim().is_empty() {
+                return Err(TimelineError::InvalidParam(
+                    "subtitle text cannot be empty".to_string(),
+                ));
+            }
+            sub.text = txt;
+        }
+        sub.start_sec = new_start;
+        sub.end_sec = new_end;
+        if let Some(st) = style {
+            sub.style = st;
+        }
+        if let Some(pos) = position {
+            sub.position = pos;
+        }
+        Ok(())
+    }
+
     pub fn remove_by_id(&mut self, id: &str) -> Result<bool, TimelineError> {
         let mut removed = false;
 

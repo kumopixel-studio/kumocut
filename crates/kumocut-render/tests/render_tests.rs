@@ -1823,3 +1823,90 @@ fn gate2_regression_delayed_vector_opacity_bgm_clamp_odd_gpu_subframe_vtt_and_fu
     assert!(added.is_empty());
     assert!(sil_proj.video_track.is_empty());
 }
+
+#[test]
+fn ffmpeg_whisper_filter_escaping_and_storyboard_analysis() {
+    use kumocut_render::{
+        AnalyzeOptions, analyze_video, build_ffmpeg_whisper_filter, download_whisper_model_from_url,
+    };
+
+    let filter = build_ffmpeg_whisper_filter(
+        Path::new(r"C:\Users\Me\models\ggml-base.bin"),
+        Path::new(r"C:\Temp\out.srt"),
+        Some("zh"),
+        true,
+    );
+    assert!(filter.contains("model='C\\:/Users/Me/models/ggml-base.bin'"));
+    assert!(filter.contains("destination='C\\:/Temp/out.srt'"));
+    assert!(filter.contains("language=zh"));
+    assert!(filter.contains("use_gpu=1"));
+    assert!(filter.contains("format=srt"));
+
+    // Test atomic model download from local mock HTTP server
+    let dir = TempDir::new().unwrap();
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let url = format!("http://{addr}/ggml-tiny.bin");
+    let handle = std::thread::spawn(move || {
+        let req = server.recv().unwrap();
+        let _ = req.respond(tiny_http::Response::from_data(vec![1u8, 2, 3, 4, 5]));
+    });
+    let dest = dir.path().join("models").join("ggml-tiny.bin");
+    let dl = download_whisper_model_from_url(&url, &dest).unwrap();
+    handle.join().unwrap();
+    assert_eq!(dl, dest);
+    assert_eq!(fs::read(&dest).unwrap().len(), 5);
+
+    // Build a 2-color synthetic 3s video for storyboard analysis
+    let multi_mp4 = dir.path().join("multi.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=360x640:d=1.5:r=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=360x640:d=1.5:r=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=3",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(&multi_mp4)
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+
+    let out_dir = dir.path().join("analysis");
+    let dossier = analyze_video(
+        &multi_mp4,
+        &out_dir,
+        &AnalyzeOptions {
+            max_shots: 8,
+            run_asr: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(!dossier.shots.is_empty());
+    assert!(Path::new(&dossier.storyboard_image).exists());
+    assert!(Path::new(&dossier.dossier_path).exists());
+}

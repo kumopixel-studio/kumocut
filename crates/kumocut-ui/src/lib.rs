@@ -55,6 +55,21 @@ async fn seek_time(
 }
 
 #[tauri::command]
+async fn sync_playhead(
+    session: State<'_, Arc<SharedPreviewSession>>,
+    time_sec: f64,
+    is_playing: bool,
+) -> Result<SessionSnapshot, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || {
+        session.sync_playhead_lightweight(time_sec, is_playing)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn toggle_play(
     session: State<'_, Arc<SharedPreviewSession>>,
 ) -> Result<SessionSnapshot, String> {
@@ -127,6 +142,151 @@ async fn remove_item(
 }
 
 #[tauri::command]
+async fn split_at_playhead(
+    session: State<'_, Arc<SharedPreviewSession>>,
+) -> Result<SessionSnapshot, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || session.split_at_playhead())
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn trim_clip(
+    session: State<'_, Arc<SharedPreviewSession>>,
+    id: String,
+    in_sec: f64,
+    out_sec: f64,
+) -> Result<SessionSnapshot, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || session.trim_clip(&id, in_sec, out_sec))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn move_item_time(
+    session: State<'_, Arc<SharedPreviewSession>>,
+    id: String,
+    new_time_sec: f64,
+) -> Result<SessionSnapshot, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || session.move_item_time(&id, new_time_sec))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_clip_audio(
+    session: State<'_, Arc<SharedPreviewSession>>,
+    id: String,
+    volume: f32,
+    mute: bool,
+) -> Result<SessionSnapshot, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || session.update_clip_audio(&id, volume, mute))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn update_subtitle(
+    session: State<'_, Arc<SharedPreviewSession>>,
+    id: String,
+    text: Option<String>,
+    start_sec: Option<f64>,
+    end_sec: Option<f64>,
+    style: Option<String>,
+    position: Option<String>,
+) -> Result<SessionSnapshot, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || {
+        session.update_subtitle(&id, text, start_sec, end_sec, style, position)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_quick_subtitle(
+    session: State<'_, Arc<SharedPreviewSession>>,
+    start_sec: f64,
+    end_sec: f64,
+    text: String,
+    style: Option<String>,
+    position: Option<String>,
+) -> Result<SessionSnapshot, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || {
+        session.add_quick_subtitle(start_sec, end_sec, text, style, position)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_quick_transition(
+    session: State<'_, Arc<SharedPreviewSession>>,
+    after_clip_index: usize,
+    kind: String,
+    duration_sec: f64,
+) -> Result<SessionSnapshot, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || {
+        session.add_quick_transition(after_clip_index, kind, duration_sec)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn add_quick_effect(
+    session: State<'_, Arc<SharedPreviewSession>>,
+    kind: String,
+    start_sec: f64,
+    duration_sec: f64,
+) -> Result<SessionSnapshot, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || {
+        session.add_quick_effect(kind, start_sec, duration_sec)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn apply_director_macro(
+    session: State<'_, Arc<SharedPreviewSession>>,
+    name: String,
+    at_sec: Option<f64>,
+    start_sec: Option<f64>,
+    end_sec: Option<f64>,
+    text: Option<String>,
+    sender: Option<String>,
+    character: Option<String>,
+    role: Option<String>,
+) -> Result<SessionSnapshot, String> {
+    let session = Arc::clone(&session);
+    tauri::async_runtime::spawn_blocking(move || {
+        session.apply_director_macro(
+            name, at_sec, start_sec, end_sec, text, sender, character, role,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
 async fn undo_project(
     session: State<'_, Arc<SharedPreviewSession>>,
 ) -> Result<SessionSnapshot, String> {
@@ -172,9 +332,6 @@ async fn export_mp4(
         .map_err(|e| e.to_string())
 }
 
-/// Ensures a timeline project exists at `project_path`, creating a fresh default
-/// `short-drama-9x16` project under `<project>.lock` if it does not.
-/// Returns `Ok(true)` if a new project was created, or `Ok(false)` if it already existed.
 pub fn ensure_project_exists(project_path: &Path) -> Result<bool, UiError> {
     let created = with_project_lock(project_path, || {
         if project_path.exists() {
@@ -197,7 +354,6 @@ pub fn ensure_project_exists(project_path: &Path) -> Result<bool, UiError> {
     Ok(created)
 }
 
-/// Launches the Tauri v2 collaborative preview window for `project_path`.
 pub fn launch_preview_window(project_path: &Path) -> Result<(), UiError> {
     let created = ensure_project_exists(project_path)?;
     if created {
@@ -267,11 +423,21 @@ pub fn launch_preview_window(project_path: &Path) -> Result<(), UiError> {
             get_preview_frame_png_base64,
             seek_frame,
             seek_time,
+            sync_playhead,
             toggle_play,
             add_marker,
             remove_marker,
             import_media_paths,
             remove_item,
+            split_at_playhead,
+            trim_clip,
+            move_item_time,
+            update_clip_audio,
+            update_subtitle,
+            add_quick_subtitle,
+            add_quick_transition,
+            add_quick_effect,
+            apply_director_macro,
             undo_project,
             redo_project,
             add_demo_clip,

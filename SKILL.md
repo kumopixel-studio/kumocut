@@ -1,57 +1,47 @@
 ---
 name: kumocut
-description: Use kumocut (CLI or 33-tool MCP) to probe/auto-cut/transcribe media, edit multi-track JSON timelines with overlays/keyframes/transitions/ducking/macros/vectors, manage CC0 assets, collaborate via the Tauri preview window, render via FFmpeg/wgpu, and audit audio.
+description: Use kumocut (CLI or MCP) as an AI video director: analyze videos with storyboard + offline GPU Whisper ASR, edit declarative timelines with real CC0/BYOA SFX, visually verify contact sheets, audit audio headroom, and collaborate live with humans in the Tauri 60fps NLE window.
 ---
 
-# kumocut Agent Skill
+# kumocut AI Director Playbook
 
-`kumocut` is an AI-Native video editing engine designed for agent workflows and live human-in-the-loop collaboration. Always pass `--json` in CLI mode, or invoke the 33 tools over `kumocut mcp`.
+Never "blind edit" a video without first understanding its actual shots, dialogue, and baked-in subtitles.
 
-## Core Workflow
+## Mandatory 6-Step Director Workflow
 
-1. **Probe, auto-cut, and transcribe raw media**
-   - Probe: `kumocut --json probe <media>` (`media_probe`).
-   - Auto-cut silence or scene cuts:
-     - `kumocut --json auto-cut silence <media> --noise-db -35 --min-silence 0.35 --padding 0.08 --apply-to <project>` (`media_detect_silence` / `timeline_auto_cut`).
-     - `kumocut --json auto-cut scenes <media> --threshold 0.30 --apply-to <project>` (`media_detect_scenes` / `timeline_auto_cut`).
-   - Transcribe speech into subtitles:
-     - `kumocut --json asr transcribe <media> --backend <mock|openai-http|whisper-cli|import> --apply-to <project>` (`asr_transcribe`).
+1. **Understand the source video BEFORE cutting**
+   - CLI: `kumocut --json analyze <media> --out-dir <dir> --max-shots 24 --language zh --asr-model base`
+   - MCP: `video_analyze`
+   - If no local Whisper model is present yet, run `kumocut asr download-model --model base` (MCP: `asr_download_model`).
+   - Open the generated **`storyboard.jpg`** with your vision tool and read **`dossier.json`** (`shots`, `transcript`, `silent_spans`, `likely_has_baked_subtitles`, `director_notes`).
+   - **Rule**: Only write titles, popups, captions, or callouts grounded in the ACTUAL footage and transcript. Never invent unrelated character names or fake dialogue.
+   - **Rule**: If `likely_has_baked_subtitles` is `true`, place any added hook titles or captions at `top` or `center` so they never collide with existing burned-in subtitles.
 
-2. **Initialize & inspect declarative timeline state**
-   - Presets: `short-drama-9x16` (`1080x1920`), `landscape-16x9` (`1920x1080`), `square-1x1` (`1080x1080`).
-   - Init: `kumocut --json init <project.timeline.json> --name "<title>" --preset short-drama-9x16` (`project_init`).
-   - Inspect: `kumocut --json inspect <project>` (`timeline_inspect`) to get short IDs (`v1`, `ov1`, `tr1`, `duck1`, `vec1`, `m1`, `sfx1`, `bgm1`, `sub1`, `fx1`), overlap-adjusted clip spans, and validation diagnostics.
+2. **Load real CC0 SFX (avoid electronic synth tones for final cuts)**
+   - CLI: `kumocut --json asset fetch-cc0-starter ./local-packs/cc0-sfx`
+   - MCP: `asset_fetch_cc0_starter`
+   - For external libraries (e.g., user-downloaded Sonniss `#GameAudioGDC`), import locally with `asset split-variations` + `asset import --license proprietary-no-ai-train` (never commit them to Git).
+   - Always search `catalog.json` via `asset search` / `asset_search` and read `analysis.hit_point_sec`.
 
-3. **Build multi-track visuals, keyframes, transitions, and director macros**
-   - Clips & splitting: `timeline add-clip` (`timeline_add_clip`), `timeline split` (`timeline_split_clip`).
-   - Overlays (PiP, light-leak, film-scratch, chroma-key, video-overlay): `timeline add-overlay` (`timeline_add_overlay`).
-   - Keyframes (`x`, `y`, `scale`, `opacity`, `rotation-deg`, `volume-db` with `linear|ease-in|ease-out|ease-in-out`): `timeline add-keyframe` (`timeline_add_keyframe`).
-   - Transitions (18 `gl-transitions` styles: `crossfade`, `wipe-left`, `glitch-slice`, `flash-cut`, `burn-black`, `spin-swirl`, etc.): `timeline add-transition` (`timeline_add_transition`).
-   - Effects (10 styles: `flash-white`, `flash-red`, `shake`, `fade-in`, `fade-out`, `zoom-punch`, `vignette`, `chromatic-aberration`, `grayscale`, `blur`): `timeline add-fx` (`timeline_add_effect`).
-   - Director combo macros (atomic single-undo expansion): `timeline macro --name <drama.slap_combo|drama.flashback|drama.cliffhanger_freeze|drama.wechat_reveal|drama.character_intro>` (`timeline_apply_macro`).
-   - Vector UI components (`cosmic-text` + `tiny-skia`): `timeline add-vector --kind <wechat-popup|character-nameplate|fancy-caption>` (`timeline_add_vector`).
+3. **Assemble the timeline & check human markers**
+   - Initialize (`short-drama-9x16`, `landscape-16x9`, or `square-1x1`) and inspect (`inspect` / `timeline_inspect`) to see any human-authored `markers` left from the Tauri preview window.
+   - Add clips (`add-clip` / `timeline_add_clip`), split at punchy beats (`split`), trim cleanly (`in_sec`/`out_sec`), and add transitions (`add-transition` across 18 MIT-ported styles).
+   - Align every SFX by `hit_point_sec` so impact peaks land on exact action/cut frames.
+   - Add sidechain ducking (`add-ducking`) whenever BGM plays under speech.
+   - Use director macros (`drama.slap_combo`, `drama.flashback`, `drama.cliffhanger_freeze`, `drama.wechat_reveal`, `drama.character_intro`) **only when justified by the actual scene**.
 
-4. **Prepare license-safe audio, hit-point SFX, and sidechain ducking**
-   - Split multi-take SFX into `-14 LUFS` normalized single-hit WAVs: `kumocut --json asset split-variations <audio> --out-dir <dir>` (`asset_split_variations`).
-   - Install CC0/MIT/Apache-2.0/OFL-1.1 packs: `kumocut --json pack install <url-or-manifest> --dest <packs_dir> --catalog <catalog.json>` (`pack_install`).
-   - Search catalog with `--redistribute-only` / `--ai-train-only`: `asset search` (`asset_search`).
-   - Align SFX peak energy (`hit_point_sec`) to exact beat timestamps: `timeline add-sfx --at <sec> --hit-point <sec>` (`timeline_add_sfx`).
-   - Duck BGM automatically beneath dialogue or a sidechain track: `timeline add-ducking` (`timeline_add_ducking`).
+4. **Check live collaborative UI sync**
+   - Every timeline mutation notifies the running `kumocut-ui` window via `<project>.preview.json` (`ui_control_url`). Humans can scrub at 60fps with real audio, trim clips, drag SFX blocks, or leave director markers that appear immediately on your next `timeline_inspect`.
 
-5. **Collaborate live with human editors via the Tauri preview window**
-   - Every timeline mutation (`timeline_*`) updates `<project>.preview.json` and notifies any running `kumocut preview ui <project>` window to re-render immediately.
-   - Read human playhead and markers (`author: "human"`): `kumocut --json preview state <project>` (`preview_state_get`).
-   - Seek preview playhead: `kumocut --json preview seek <project> --frame <n>` (`preview_seek`).
-   - Leave AI review markers: `kumocut --json timeline add-marker <project> --at <sec> --label "<note>"` (`timeline_add_marker`).
+5. **Render, visually verify, and audit audio**
+   - Render: `kumocut --json render <project> --out <output.mp4>` (`render_video`).
+   - Visual self-check: `kumocut --json preview contact-sheet <output.mp4> --out <grid.jpg> --cols 4 --rows 3` (`preview_contact_sheet`). Inspect `grid.jpg` directly with vision to verify framing, text legibility, transitions, and no subtitle collisions.
+   - Audio self-check: `kumocut --json audit audio <output.mp4>` (`audit_audio`). Confirm **`clipping_warning: false`** and balanced `mean_volume_db` (around `-18` to `-12 dB`). Lower main clip volume (e.g. `0.8`) or SFX gain if peaking too hot.
 
-6. **Render, visually verify, audit audio, and iterate safely**
-   - Render (`auto`, `ffmpeg`, or `gpu` backend): `kumocut --json render <project> --out <output.mp4> --backend auto` (`render_video`).
-   - Low-token visual verification: `kumocut --json preview contact-sheet <output.mp4> --out <grid.jpg> --cols 4 --rows 3` (`preview_contact_sheet`).
-   - Audio loudness & silence verification: `kumocut --json audit audio <output.mp4>` (`audit_audio`).
-   - Atomic undo/redo & removal: `timeline undo` (`timeline_undo`), `timeline redo` (`timeline_redo`), `timeline remove --id <id>` (`timeline_remove`).
+6. **Iterate safely**
+   - Every edit records an undo snapshot in `<project>.history.json`. Revert mistakes via `timeline undo` / `timeline_undo`.
 
-## Compliance Reminder
+## Asset Compliance Rule
 
-- Official packs and Git-committed assets MUST be **CC0-1.0**, **MIT**, **Apache-2.0**, or **OFL-1.1** (`redistribute_allowed: true`).
-- `kumocut pack install` strictly rejects any pack with a non-redistributable license or `redistribute_allowed = false`.
-- Never redistribute local BYOA assets (`redistribute_allowed: false`) or feed `ai_train_allowed: false` assets into training pipelines.
+- Never commit or redistribute external non-CC0 assets (`redistribute_allowed: false`).
+- Never feed assets marked `ai_train_allowed: false` into AI training pipelines.
