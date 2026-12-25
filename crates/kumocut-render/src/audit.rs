@@ -1,6 +1,9 @@
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+
+use kumocut_timeline::{ClipMotion, TimelineProject, TransitionKind};
 
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
 
@@ -118,6 +121,12 @@ pub struct AudioEnergyReport {
     pub recommended_bgm_gain_db: f64,
     pub climax_sec: f64,
     pub peaks_sec: Vec<f64>,
+    #[serde(default)]
+    pub bpm: Option<f64>,
+    #[serde(default)]
+    pub onsets_sec: Vec<f64>,
+    #[serde(default)]
+    pub beat_grid_sec: Vec<f64>,
     pub curve: Vec<EnergyPoint>,
 }
 
@@ -251,6 +260,8 @@ pub fn analyze_audio_energy_with_spacing(
     }
     peaks_sec.sort_by(|a, b| a.total_cmp(b));
 
+    let (bpm, onsets_sec, beat_grid_sec) = detect_onsets_and_bpm(&samples, sr, duration_sec);
+
     Ok(AudioEnergyReport {
         path: path.to_string_lossy().to_string(),
         duration_sec: round3(duration_sec),
@@ -259,8 +270,559 @@ pub fn analyze_audio_energy_with_spacing(
         recommended_bgm_gain_db,
         climax_sec: round3(climax_sec),
         peaks_sec,
+        bpm,
+        onsets_sec,
+        beat_grid_sec,
         curve,
     })
+}
+
+/// High-pass pre-emphasized 20ms frame / 10ms hop transient detector + autocorrelation BPM grid.
+fn detect_onsets_and_bpm(
+    samples: &[f32],
+    sr: usize,
+    duration_sec: f64,
+) -> (Option<f64>, Vec<f64>, Vec<f64>) {
+    let win = (sr as f64 * 0.020).round() as usize; // 320 samples @ 16kHz
+    let hop = (sr as f64 * 0.010).round() as usize; // 160 samples @ 16kHz
+    if samples.len() < win + hop * 4 {
+        return (None, Vec::new(), Vec::new());
+    }
+
+    // 1st-order high-pass pre-emphasis emphasizes drum/percussion transients over bass/pads.
+    let mut hp = Vec::with_capacity(samples.len());
+    let mut prev = 0.0_f32;
+    for &s in samples {
+        hp.push(s - 0.95 * prev);
+        prev = s;
+    }
+
+    let n_frames = (samples.len() - win) / hop + 1;
+    let mut log_e = Vec::with_capacity(n_frames);
+    let mut raw_rms_db = Vec::with_capacity(n_frames);
+    for f in 0..n_frames {
+        let start = f * hop;
+        let mut sum_hp = 0.0_f64;
+        let mut sum_raw = 0.0_f64;
+        for (&y, &x) in hp[start..start + win]
+            .iter()
+            .zip(&samples[start..start + win])
+        {
+            let yf = y as f64;
+            let xf = x as f64;
+            sum_hp += yf * yf;
+            sum_raw += xf * xf;
+        }
+        let mean_hp = sum_hp / win as f64;
+        log_e.push((mean_hp + 1e-9).ln());
+        let rms = (sum_raw / win as f64).sqrt();
+        raw_rms_db.push(if rms > 1e-6 {
+            20.0 * rms.log10()
+        } else {
+            -90.0
+        });
+    }
+
+    let mut flux = vec![0.0_f64; n_frames];
+    for f in 1..n_frames {
+        flux[f] = (log_e[f] - log_e[f - 1]).max(0.0);
+    }
+
+    let mut onsets_sec = Vec::new();
+    let mut onset_strengths: Vec<(f64, f64)> = Vec::new();
+    let mut last_onset_frame: isize = -1000;
+    let min_gap_frames = 18_isize; // 0.18s minimum spacing
+    let mut scratch = Vec::with_capacity(31);
+
+    for f in 2..n_frames.saturating_sub(2) {
+        let cur = flux[f];
+        if cur <= 0.0 || raw_rms_db[f] <= -42.0 {
+            continue;
+        }
+        if cur < flux[f - 1] || cur < flux[f - 2] || cur < flux[f + 1] || cur < flux[f + 2] {
+            continue;
+        }
+        scratch.clear();
+        let lo = f.saturating_sub(15);
+        let hi = (f + 15).min(n_frames - 1);
+        scratch.extend_from_slice(&flux[lo..=hi]);
+        scratch.sort_by(|a, b| a.total_cmp(b));
+        let median = scratch[scratch.len() / 2];
+        if cur > median * 1.8 + 0.35 && (f as isize - last_onset_frame) >= min_gap_frames {
+            let t = round3(f as f64 * (hop as f64 / sr as f64));
+            onsets_sec.push(t);
+            onset_strengths.push((t, cur));
+            last_onset_frame = f as isize;
+        }
+    }
+
+    // Autocorrelation BPM estimation across 70..=170 BPM (lags 35..=86 @ 10ms hop).
+    let hop_sec = hop as f64 / sr as f64;
+    let lag_min = (60.0 / 170.0 / hop_sec).round() as usize;
+    let lag_max = (60.0 / 70.0 / hop_sec).round() as usize;
+    let mean_flux = flux.iter().sum::<f64>() / flux.len() as f64;
+    let centered: Vec<f64> = flux.iter().map(|&v| v - mean_flux).collect();
+    let var: f64 = centered.iter().map(|&v| v * v).sum();
+    if var <= 1e-9 || n_frames <= lag_max * 2 {
+        return (None, onsets_sec, Vec::new());
+    }
+
+    let mut scores: Vec<(usize, f64)> = Vec::with_capacity(lag_max - lag_min + 1);
+    for lag in lag_min..=lag_max {
+        let mut acc = 0.0_f64;
+        for f in 0..(n_frames - lag) {
+            acc += centered[f] * centered[f + lag];
+        }
+        let norm = acc / var;
+        scores.push((lag, norm));
+    }
+
+    let Some(&(raw_best_lag, best_conf)) = scores.iter().max_by(|a, b| a.1.total_cmp(&b.1)) else {
+        return (None, onsets_sec, Vec::new());
+    };
+    if best_conf <= 0.15 {
+        return (None, onsets_sec, Vec::new());
+    }
+
+    // Gentle octave preference toward 95..=145 BPM when within 5% of peak autocorrelation.
+    let mut best_lag = raw_best_lag;
+    let raw_bpm = 60.0 / (raw_best_lag as f64 * hop_sec);
+    if !(95.0..=145.0).contains(&raw_bpm) {
+        let threshold = best_conf * 0.95;
+        if let Some(&(pref_lag, _)) = scores
+            .iter()
+            .filter(|(lag, score)| {
+                let b = 60.0 / (*lag as f64 * hop_sec);
+                (95.0..=145.0).contains(&b) && *score >= threshold
+            })
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+        {
+            best_lag = pref_lag;
+        }
+    }
+
+    let beat_period = best_lag as f64 * hop_sec;
+    let bpm = ((60.0 / beat_period) * 10.0).round() / 10.0;
+
+    // Anchor beat grid phase to the onset that aligns with maximum weighted onset energy.
+    let mut best_phase = onsets_sec.first().copied().unwrap_or(0.0) % beat_period;
+    let mut best_align = f64::NEG_INFINITY;
+    for &(cand_t, _) in onset_strengths.iter().take(64) {
+        let phase = cand_t % beat_period;
+        let mut align = 0.0_f64;
+        for &(ot, strength) in &onset_strengths {
+            let rem = (ot - phase).rem_euclid(beat_period);
+            let dist = rem.min(beat_period - rem);
+            if dist <= 0.04 {
+                align += strength * (1.0 - dist / 0.04);
+            }
+        }
+        if align > best_align {
+            best_align = align;
+            best_phase = phase;
+        }
+    }
+
+    let mut beat_grid_sec = Vec::new();
+    let mut t = best_phase;
+    while t <= duration_sec {
+        if t >= 0.0 {
+            beat_grid_sec.push(round3(t));
+        }
+        t += beat_period;
+    }
+
+    (Some(bpm), onsets_sec, beat_grid_sec)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipColorStats {
+    pub path: String,
+    pub in_sec: f64,
+    pub out_sec: f64,
+    pub samples: usize,
+    pub y_avg: f64,
+    pub y_min: f64,
+    pub y_max: f64,
+    pub u_avg: f64,
+    pub v_avg: f64,
+    pub sat_avg: f64,
+    pub recommended_brightness_offset: f64,
+    pub recommended_contrast: f64,
+}
+
+/// Probes average luma/chroma statistics via FFmpeg `signalstats` across up to 5 frames in `[in_sec, out_sec]`.
+pub fn probe_clip_color_stats(
+    path: &Path,
+    in_sec: f64,
+    out_sec: f64,
+) -> Result<ClipColorStats, RenderError> {
+    ensure_ffmpeg()?;
+    if !path.exists() {
+        return Err(RenderError::Probe(format!(
+            "media file does not exist: {}",
+            path.display()
+        )));
+    }
+    let start = in_sec.max(0.0);
+    let dur = (out_sec - start).max(0.04);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_still = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp");
+
+    let args = if is_still {
+        vec![
+            "-v".to_string(),
+            "error".to_string(),
+            "-i".to_string(),
+            path.to_string_lossy().to_string(),
+            "-frames:v".to_string(),
+            "1".to_string(),
+            "-vf".to_string(),
+            "signalstats,metadata=print:file=-".to_string(),
+            "-an".to_string(),
+            "-f".to_string(),
+            "null".to_string(),
+            "-".to_string(),
+        ]
+    } else {
+        let sample_fps = if dur <= 0.35 {
+            1.0 / dur
+        } else {
+            (5.0 / dur).clamp(0.5, 10.0)
+        };
+        vec![
+            "-v".to_string(),
+            "error".to_string(),
+            "-ss".to_string(),
+            format!("{start:.4}"),
+            "-t".to_string(),
+            format!("{dur:.4}"),
+            "-i".to_string(),
+            path.to_string_lossy().to_string(),
+            "-vf".to_string(),
+            format!("fps={sample_fps:.4},signalstats,metadata=print:file=-"),
+            "-frames:v".to_string(),
+            "5".to_string(),
+            "-an".to_string(),
+            "-f".to_string(),
+            "null".to_string(),
+            "-".to_string(),
+        ]
+    };
+
+    let output = run_command("ffmpeg", &args)?;
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    let err_txt = String::from_utf8_lossy(&output.stderr);
+    if !err_txt.is_empty() {
+        combined.push('\n');
+        combined.push_str(&err_txt);
+    }
+
+    let mut y_avgs = Vec::new();
+    let mut y_mins = Vec::new();
+    let mut y_maxs = Vec::new();
+    let mut u_avgs = Vec::new();
+    let mut v_avgs = Vec::new();
+    let mut sat_avgs = Vec::new();
+
+    for line in combined.lines() {
+        let t = line.trim();
+        if let Some(v) = t
+            .strip_prefix("lavfi.signalstats.YAVG=")
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            y_avgs.push(v);
+        } else if let Some(v) = t
+            .strip_prefix("lavfi.signalstats.YMIN=")
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            y_mins.push(v);
+        } else if let Some(v) = t
+            .strip_prefix("lavfi.signalstats.YMAX=")
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            y_maxs.push(v);
+        } else if let Some(v) = t
+            .strip_prefix("lavfi.signalstats.UAVG=")
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            u_avgs.push(v);
+        } else if let Some(v) = t
+            .strip_prefix("lavfi.signalstats.VAVG=")
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            v_avgs.push(v);
+        } else if let Some(v) = t
+            .strip_prefix("lavfi.signalstats.SATAVG=")
+            .and_then(|s| s.parse::<f64>().ok())
+        {
+            sat_avgs.push(v);
+        }
+    }
+
+    if y_avgs.is_empty() {
+        return Err(RenderError::Probe(format!(
+            "signalstats produced no frames for {} [{start:.2}..{:.2}]",
+            path.display(),
+            start + dur
+        )));
+    }
+
+    let avg = |xs: &[f64], fallback: f64| -> f64 {
+        if xs.is_empty() {
+            fallback
+        } else {
+            xs.iter().sum::<f64>() / xs.len() as f64
+        }
+    };
+    let y_avg = round2(avg(&y_avgs, 128.0));
+    let y_min = round2(avg(&y_mins, 0.0));
+    let y_max = round2(avg(&y_maxs, 255.0));
+    let u_avg = round2(avg(&u_avgs, 128.0));
+    let v_avg = round2(avg(&v_avgs, 128.0));
+    let sat_avg = round2(avg(&sat_avgs, 0.0));
+
+    // Gentle recommendation toward balanced neutral luminance band Y=115.
+    let recommended_brightness_offset = round3(((115.0 - y_avg) / 255.0).clamp(-0.25, 0.25));
+    let range = (y_max - y_min).max(1.0);
+    let recommended_contrast = if range < 130.0 {
+        round2((165.0 / range).clamp(1.0, 1.25))
+    } else {
+        1.0
+    };
+
+    Ok(ClipColorStats {
+        path: path.to_string_lossy().to_string(),
+        in_sec: round3(start),
+        out_sec: round3(start + dur),
+        samples: y_avgs.len(),
+        y_avg,
+        y_min,
+        y_max,
+        u_avg,
+        v_avg,
+        sat_avg,
+        recommended_brightness_offset,
+        recommended_contrast,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CutJumpInfo {
+    pub after_clip_index: usize,
+    pub cut_time_sec: f64,
+    pub left_clip_id: String,
+    pub right_clip_id: String,
+    pub y_before: f64,
+    pub y_after: f64,
+    pub delta_y: f64,
+    pub delta_chroma: f64,
+    pub softened_by_transition: bool,
+    pub warning: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CutContinuityReport {
+    pub audio: Option<AudioAuditReport>,
+    pub cut_jumps: Vec<CutJumpInfo>,
+    pub pacing_warnings: Vec<String>,
+    pub subtitle_warnings: Vec<String>,
+    pub probe_warnings: Vec<String>,
+}
+
+/// Audits rendered audio health, cut-boundary luma/color jumps, shot pacing rhythm, and subtitle density.
+pub fn audit_cut_continuity(
+    project: &TimelineProject,
+    rendered_video: Option<&Path>,
+) -> Result<CutContinuityReport, RenderError> {
+    let audio = match rendered_video {
+        Some(p) => Some(audit_audio(p, -40.0, 0.8)?),
+        None => None,
+    };
+
+    let mut cut_jumps = Vec::new();
+    let mut probe_warnings = Vec::new();
+    let mut pacing_warnings = Vec::new();
+    let mut subtitle_warnings = Vec::new();
+
+    // Cache tail/head probes when clips share identical source/range.
+    let mut tail_cache: HashMap<(String, u64, u64), ClipColorStats> = HashMap::new();
+    let mut head_cache: HashMap<(String, u64, u64), ClipColorStats> = HashMap::new();
+
+    let spans = project.inspect().video_clips;
+    let clips = &project.video_track;
+    for i in 0..clips.len().saturating_sub(1) {
+        let left = &clips[i];
+        let right = &clips[i + 1];
+        let left_tail_in = (left.out_sec - 0.20).max(left.in_sec);
+        let right_head_out = (right.in_sec + 0.20).min(right.out_sec);
+        let lk = (
+            left.source.clone(),
+            (left_tail_in * 1000.0) as u64,
+            (left.out_sec * 1000.0) as u64,
+        );
+        let rk = (
+            right.source.clone(),
+            (right.in_sec * 1000.0) as u64,
+            (right_head_out * 1000.0) as u64,
+        );
+        let left_stats = if let Some(s) = tail_cache.get(&lk) {
+            Some(s.clone())
+        } else {
+            match probe_clip_color_stats(Path::new(&left.source), left_tail_in, left.out_sec) {
+                Ok(s) => {
+                    tail_cache.insert(lk, s.clone());
+                    Some(s)
+                }
+                Err(e) => {
+                    probe_warnings.push(format!("cut {i} left probe skipped: {e}"));
+                    None
+                }
+            }
+        };
+        let right_stats = if let Some(s) = head_cache.get(&rk) {
+            Some(s.clone())
+        } else {
+            match probe_clip_color_stats(Path::new(&right.source), right.in_sec, right_head_out) {
+                Ok(s) => {
+                    head_cache.insert(rk, s.clone());
+                    Some(s)
+                }
+                Err(e) => {
+                    probe_warnings.push(format!("cut {i} right probe skipped: {e}"));
+                    None
+                }
+            }
+        };
+
+        if let (Some(ls), Some(rs)) = (left_stats, right_stats) {
+            // Adjust raw Y by clip's configured brightness offset so graded matching reflects accurately.
+            let y_before = (ls.y_avg + (left.brightness as f64) * 255.0).clamp(0.0, 255.0);
+            let y_after = (rs.y_avg + (right.brightness as f64) * 255.0).clamp(0.0, 255.0);
+            let delta_y = round2((y_after - y_before).abs());
+            let delta_chroma =
+                round2(((rs.u_avg - ls.u_avg).powi(2) + (rs.v_avg - ls.v_avg).powi(2)).sqrt());
+            let softened_by_transition = project.transitions.iter().any(|t| {
+                t.after_clip_index == i
+                    && (matches!(t.kind, TransitionKind::BurnBlack | TransitionKind::FlashCut)
+                        || (t.kind == TransitionKind::Crossfade && t.duration_sec >= 0.30))
+            });
+            let cut_time_sec = spans
+                .get(i)
+                .map(|s| round3(s.timeline_end_sec))
+                .unwrap_or(0.0);
+            cut_jumps.push(CutJumpInfo {
+                after_clip_index: i,
+                cut_time_sec,
+                left_clip_id: left.id.clone(),
+                right_clip_id: right.id.clone(),
+                y_before: round2(y_before),
+                y_after: round2(y_after),
+                delta_y,
+                delta_chroma,
+                softened_by_transition,
+                warning: !softened_by_transition && delta_y > 42.0,
+            });
+        }
+    }
+
+    // Pacing checks: robotic equal lengths, ultra-short flashes, overly long static shots.
+    let durs: Vec<f64> = clips.iter().map(|c| c.duration_sec()).collect();
+    for (i, (&d, clip)) in durs.iter().zip(clips.iter()).enumerate() {
+        if d < 0.25 {
+            pacing_warnings.push(format!(
+                "clip {} ({}) is ultra-short ({:.2}s < 0.25s)",
+                i, clip.id, d
+            ));
+        }
+        if d > 9.0 && clip.motion == ClipMotion::None {
+            pacing_warnings.push(format!(
+                "clip {} ({}) is static for {:.2}s (> 9.0s with motion=none)",
+                i, clip.id, d
+            ));
+        }
+    }
+    let mut run_len = 1_usize;
+    for i in 1..durs.len() {
+        if (durs[i] - durs[i - 1]).abs() <= 0.05 {
+            run_len += 1;
+        } else {
+            if run_len >= 4 {
+                pacing_warnings.push(format!(
+                    "robotic pacing: {run_len} consecutive clips around index {} have near-identical duration (~{:.2}s)",
+                    i - 1,
+                    durs[i - 1]
+                ));
+            }
+            run_len = 1;
+        }
+    }
+    if run_len >= 4 && !durs.is_empty() {
+        pacing_warnings.push(format!(
+            "robotic pacing: {run_len} consecutive clips ending at index {} have near-identical duration (~{:.2}s)",
+            durs.len() - 1,
+            durs[durs.len() - 1]
+        ));
+    }
+
+    // Subtitle density & overlap checks.
+    let is_vertical = project.canvas.height > project.canvas.width;
+    let max_units = if is_vertical { 14.0 } else { 22.0 };
+    let mut subs: Vec<_> = project.subtitle_track.iter().collect();
+    subs.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    for (idx, sub) in subs.iter().enumerate() {
+        let dur = (sub.end_sec - sub.start_sec).max(0.01);
+        let stripped = sub.text.replace("**", "");
+        let mut total_units = 0.0_f64;
+        for line in stripped.split('\n') {
+            let line_units = weighted_text_units(line);
+            total_units += line_units;
+            if line_units > max_units {
+                subtitle_warnings.push(format!(
+                    "subtitle {} line exceeds {:.0} units ({:.1}): \"{}\"",
+                    sub.id, max_units, line_units, line
+                ));
+            }
+        }
+        let cps = total_units / dur;
+        if cps > 9.5 {
+            subtitle_warnings.push(format!(
+                "subtitle {} reading speed too fast ({:.1} units/s > 9.5): \"{}\"",
+                sub.id, cps, stripped
+            ));
+        }
+        if idx > 0 {
+            let prev = subs[idx - 1];
+            if sub.start_sec < prev.end_sec - 0.02 {
+                subtitle_warnings.push(format!(
+                    "subtitle {} ({:.2}s) overlaps previous {} (ends {:.2}s)",
+                    sub.id, sub.start_sec, prev.id, prev.end_sec
+                ));
+            }
+        }
+    }
+
+    Ok(CutContinuityReport {
+        audio,
+        cut_jumps,
+        pacing_warnings,
+        subtitle_warnings,
+        probe_warnings,
+    })
+}
+
+fn weighted_text_units(s: &str) -> f64 {
+    s.chars()
+        .map(|c| if c.is_ascii() { 0.55 } else { 1.0 })
+        .sum()
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
 }
 
 fn round3(v: f64) -> f64 {

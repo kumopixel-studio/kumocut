@@ -2425,6 +2425,21 @@ fn build_clip_motion_filter(motion: ClipMotion, w: u32, h: u32, fps: f64, clip_d
         ClipMotion::PanRight => format!(
             ",scale={up_w}:{up_h}:flags=bilinear,crop={w}:{h}:x='(iw-{w})*min(t/{clip_dur:.4}\\,1)':y='(ih-{h})/2',setsar=1"
         ),
+        ClipMotion::Handheld => {
+            let hh_w = (((w as f64) * 1.045).round() as u32).max(w + 4) & !1;
+            let hh_h = (((h as f64) * 1.045).round() as u32).max(h + 4) & !1;
+            format!(
+                ",scale={hh_w}:{hh_h}:flags=bilinear,crop={w}:{h}:x='(iw-{w})/2+(iw-{w})*0.36*sin(t*2.15+0.4*sin(t*5.3))':y='(ih-{h})/2+(ih-{h})*0.36*cos(t*1.73+0.5*sin(t*4.1))',setsar=1"
+            )
+        }
+        ClipMotion::ZoomPunchIn => {
+            let ss_w = w.saturating_mul(2);
+            let ss_h = h.saturating_mul(2);
+            let punch_frames = (0.28 * fps).max(3.0);
+            format!(
+                ",scale={ss_w}:{ss_h}:flags=bilinear,zoompan=z='1+0.10*(1-pow(1-min(on/{punch_frames:.1}\\,1)\\,3))':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s={w}x{h}:fps={fps:.4},setsar=1,setpts=PTS-STARTPTS"
+            )
+        }
     }
 }
 

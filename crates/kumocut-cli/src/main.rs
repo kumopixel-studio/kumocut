@@ -21,9 +21,10 @@ use kumocut_render::{
     IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
     TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     analyze_audio_energy_with_spacing, analyze_video, apply_transcript_to_project, audit_audio,
-    auto_cut_into_project, detect_scene_cuts, detect_silence_gaps, download_whisper_model,
-    ensure_ffmpeg, generate_contact_sheet, ingest_media, probe_media, render_project,
-    snap_range_to_cuts, synthesize_voiceover, transcribe_media, whisper_model_path,
+    audit_cut_continuity, auto_cut_into_project, detect_scene_cuts, detect_silence_gaps,
+    download_whisper_model, ensure_ffmpeg, generate_contact_sheet, ingest_media,
+    probe_clip_color_stats, probe_media, render_project, snap_range_to_cuts, synthesize_voiceover,
+    transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig,
@@ -204,6 +205,8 @@ enum CliClipMotion {
     SlowZoomOut,
     PanLeft,
     PanRight,
+    Handheld,
+    ZoomPunchIn,
 }
 
 impl From<CliClipMotion> for ClipMotion {
@@ -214,6 +217,8 @@ impl From<CliClipMotion> for ClipMotion {
             CliClipMotion::SlowZoomOut => Self::SlowZoomOut,
             CliClipMotion::PanLeft => Self::PanLeft,
             CliClipMotion::PanRight => Self::PanRight,
+            CliClipMotion::Handheld => Self::Handheld,
+            CliClipMotion::ZoomPunchIn => Self::ZoomPunchIn,
         }
     }
 }
@@ -1423,6 +1428,14 @@ enum MediaCommands {
         #[arg(long)]
         audio_mp3_preview: bool,
     },
+    /// Probe clip average luma/chroma statistics via FFmpeg signalstats for exposure matching.
+    ProbeColor {
+        media: PathBuf,
+        #[arg(long = "in", default_value_t = 0.0)]
+        in_sec: f64,
+        #[arg(long = "out", default_value_t = 1.0)]
+        out_sec: f64,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -1435,7 +1448,7 @@ enum AuditCommands {
         #[arg(long, default_value_t = 0.8)]
         min_silence: f64,
     },
-    /// Analyze music energy curve, climax timestamp, beat/drop peaks, and recommended BGM gain.
+    /// Analyze music energy curve, climax timestamp, beat/drop peaks, BPM, 20ms onsets, and beat grid.
     Beats {
         media: PathBuf,
         #[arg(long, default_value_t = 0.5)]
@@ -1444,6 +1457,12 @@ enum AuditCommands {
         top: usize,
         #[arg(long, default_value_t = 2.0)]
         min_spacing: f64,
+    },
+    /// Audit cut-boundary luminance jumps, pacing monotony, subtitle density, and optional rendered audio.
+    Cut {
+        project: PathBuf,
+        #[arg(long)]
+        video: Option<PathBuf>,
     },
 }
 
@@ -3153,13 +3172,35 @@ fn handle_audit(json_mode: bool, action: AuditCommands) -> Result<()> {
         } => {
             let report = analyze_audio_energy_with_spacing(&media, window, top, min_spacing)?;
             let msg = format!(
-                "{} | dur={:.2}s mean_rms={:.2}dB rec_gain={:+.2}dB climax={:.2}s peaks={:?}",
+                "{} | dur={:.2}s mean_rms={:.2}dB rec_gain={:+.2}dB climax={:.2}s bpm={:?} onsets={} grid={} peaks={:?}",
                 report.path,
                 report.duration_sec,
                 report.mean_rms_db,
                 report.recommended_bgm_gain_db,
                 report.climax_sec,
+                report.bpm,
+                report.onsets_sec.len(),
+                report.beat_grid_sec.len(),
                 report.peaks_sec
+            );
+            emit(json_mode, &report, &msg)
+        }
+        AuditCommands::Cut { project, video } => {
+            let proj = load_project(&project)?;
+            let report = audit_cut_continuity(&proj, video.as_deref())?;
+            let jump_warns = report.cut_jumps.iter().filter(|j| j.warning).count();
+            let msg = format!(
+                "{} | cuts={} jump_warnings={} pacing_warnings={} subtitle_warnings={} probe_warnings={} audio={:?}",
+                project.display(),
+                report.cut_jumps.len(),
+                jump_warns,
+                report.pacing_warnings.len(),
+                report.subtitle_warnings.len(),
+                report.probe_warnings.len(),
+                report
+                    .audio
+                    .as_ref()
+                    .map(|a| (a.clipping_warning, a.too_quiet_warning))
             );
             emit(json_mode, &report, &msg)
         }
@@ -3194,6 +3235,28 @@ fn handle_media(json_mode: bool, action: MediaCommands) -> Result<()> {
                 res.input, res.kind, res.output, res.proxy_output
             );
             emit(json_mode, &res, &msg)
+        }
+        MediaCommands::ProbeColor {
+            media,
+            in_sec,
+            out_sec,
+        } => {
+            let stats = probe_clip_color_stats(&media, in_sec, out_sec)?;
+            let msg = format!(
+                "{} [{:.2}..{:.2}] | Y={:.1} ({:.0}-{:.0}) U={:.1} V={:.1} sat={:.1} rec_brightness={:+.3} rec_contrast={:.2}",
+                stats.path,
+                stats.in_sec,
+                stats.out_sec,
+                stats.y_avg,
+                stats.y_min,
+                stats.y_max,
+                stats.u_avg,
+                stats.v_avg,
+                stats.sat_avg,
+                stats.recommended_brightness_offset,
+                stats.recommended_contrast
+            );
+            emit(json_mode, &stats, &msg)
         }
     }
 }

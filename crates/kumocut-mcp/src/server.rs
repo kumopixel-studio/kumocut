@@ -18,9 +18,10 @@ use kumocut_render::{
     IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
     TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     analyze_audio_energy_with_spacing, analyze_video, apply_transcript_to_project, audit_audio,
-    auto_cut_into_project, detect_scene_cuts, detect_silence_gaps, download_whisper_model,
-    ensure_ffmpeg, generate_contact_sheet, ingest_media, probe_media, render_project,
-    snap_range_to_cuts, synthesize_voiceover, transcribe_media, whisper_model_path,
+    audit_cut_continuity, auto_cut_into_project, detect_scene_cuts, detect_silence_gaps,
+    download_whisper_model, ensure_ffmpeg, generate_contact_sheet, ingest_media,
+    probe_clip_color_stats, probe_media, render_project, snap_range_to_cuts, synthesize_voiceover,
+    transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig,
@@ -337,6 +338,8 @@ fn parse_clip_motion(raw: &str) -> Result<ClipMotion> {
         "slow_zoom_out" | "slow-zoom-out" => Ok(ClipMotion::SlowZoomOut),
         "pan_left" | "pan-left" => Ok(ClipMotion::PanLeft),
         "pan_right" | "pan-right" => Ok(ClipMotion::PanRight),
+        "handheld" => Ok(ClipMotion::Handheld),
+        "zoom_punch_in" | "zoom-punch-in" => Ok(ClipMotion::ZoomPunchIn),
         other => Err(anyhow!("unknown clip motion: {other}")),
     }
 }
@@ -1604,6 +1607,20 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 min_spacing_sec,
             )?)?)
         }
+        "media_probe_color" => {
+            let media = Path::new(req_str(args, "media")?);
+            let in_sec = opt_f64(args, "in_sec").unwrap_or(0.0);
+            let out_sec = opt_f64(args, "out_sec").unwrap_or(1.0);
+            Ok(serde_json::to_value(probe_clip_color_stats(
+                media, in_sec, out_sec,
+            )?)?)
+        }
+        "audit_cut" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let proj = load_project(proj_path)?;
+            let video = opt_str(args, "video").map(Path::new);
+            Ok(serde_json::to_value(audit_cut_continuity(&proj, video)?)?)
+        }
         "video_analyze" => {
             let media = Path::new(req_str(args, "media")?);
             let out_dir = Path::new(req_str(args, "out_dir")?);
@@ -1701,7 +1718,7 @@ fn tool_definitions() -> Value {
                     "speed": { "type": "number" },
                     "speed_end": { "type": "number" },
                     "clear_speed_end": { "type": "boolean" },
-                    "motion": { "type": "string", "enum": ["none", "slow_zoom_in", "slow_zoom_out", "pan_left", "pan_right"] },
+                    "motion": { "type": "string", "enum": ["none", "slow_zoom_in", "slow_zoom_out", "pan_left", "pan_right", "handheld", "zoom_punch_in"] },
                     "brightness": { "type": "number" },
                     "contrast": { "type": "number" },
                     "saturation": { "type": "number" },
@@ -2406,7 +2423,7 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "audit_beats",
-            "description": "Analyze audio/BGM energy curve, climax timestamp, spaced beat/drop peaks, and recommended gain dB.",
+            "description": "Analyze audio/BGM energy curve, climax timestamp, BPM, 20ms onsets, beat grid, spaced peaks, and recommended gain dB.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -2416,6 +2433,31 @@ fn tool_definitions() -> Value {
                     "min_spacing_sec": { "type": "number" }
                 },
                 "required": ["media"]
+            }
+        }),
+        json!({
+            "name": "media_probe_color",
+            "description": "Probe average luma/chroma statistics via FFmpeg signalstats over a clip range to guide exposure matching.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "string" },
+                    "in_sec": { "type": "number" },
+                    "out_sec": { "type": "number" }
+                },
+                "required": ["media"]
+            }
+        }),
+        json!({
+            "name": "audit_cut",
+            "description": "Audit cut-boundary luminance/color jumps, pacing monotony, subtitle density/speed/overlaps, and optional rendered audio.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "video": { "type": "string" }
+                },
+                "required": ["project"]
             }
         }),
         json!({

@@ -147,6 +147,8 @@ pub enum ClipMotion {
     SlowZoomOut,
     PanLeft,
     PanRight,
+    Handheld,
+    ZoomPunchIn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -2956,3 +2956,156 @@ fn v07_render_blur_fill_voiceover_polish_sidechain_bgm_kf_and_broadcast_cards() 
     let audit = audit_audio(&out_mp4, -45.0, 0.5).unwrap();
     assert!(audit.mean_volume_db.unwrap() > -25.0);
 }
+
+#[test]
+fn v08_onsets_bpm_color_probe_cut_continuity_and_handheld_zoom_punch() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Synthesize a 6.0s 120 BPM drum-click WAV (0.5s beat spacing) and verify onset + BPM detection
+    let click_wav = dir.path().join("clicks_120bpm.wav");
+    {
+        let sr = 16_000_u32;
+        let dur_sec = 6.0_f64;
+        let total = (sr as f64 * dur_sec) as usize;
+        let mut samples = vec![0.0_f32; total];
+        for beat in 0..12 {
+            let start = (beat as f64 * 0.5 * sr as f64) as usize;
+            for k in 0..480 {
+                if start + k < total {
+                    let t = k as f64 / sr as f64;
+                    let env = (-t * 95.0).exp() as f32;
+                    samples[start + k] =
+                        (2.0 * std::f64::consts::PI * 950.0 * t).sin() as f32 * 0.85 * env;
+                }
+            }
+        }
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: sr,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&click_wav, spec).unwrap();
+        for s in samples {
+            w.write_sample((s.clamp(-1.0, 1.0) * i16::MAX as f32) as i16)
+                .unwrap();
+        }
+        w.finalize().unwrap();
+    }
+    let energy =
+        kumocut_render::analyze_audio_energy_with_spacing(&click_wav, 0.25, 16, 0.35).unwrap();
+    let bpm = energy.bpm.expect("120 BPM click track should report BPM");
+    assert!(
+        (bpm - 120.0).abs() <= 4.0,
+        "expected BPM near 120, got {bpm}"
+    );
+    assert!(
+        energy.onsets_sec.len() >= 8,
+        "expected >=8 onsets, got {:?}",
+        energy.onsets_sec
+    );
+    assert!(
+        energy.beat_grid_sec.len() >= 8,
+        "expected >=8 beat grid ticks, got {:?}",
+        energy.beat_grid_sec
+    );
+
+    // 2. Generate bright white MP4 + dark black MP4 -> verify probe_clip_color_stats & audit_cut_continuity
+    let white_mp4 = dir.path().join("white.mp4");
+    let black_mp4 = dir.path().join("black.mp4");
+    for (color, out) in [("white", &white_mp4), ("black", &black_mp4)] {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={color}:s=320x180:r=30:d=1.2"),
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=1.2",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                out.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    let w_stats = kumocut_render::probe_clip_color_stats(&white_mp4, 0.0, 1.0).unwrap();
+    let b_stats = kumocut_render::probe_clip_color_stats(&black_mp4, 0.0, 1.0).unwrap();
+    assert!(w_stats.y_avg > 200.0, "white Y={}", w_stats.y_avg);
+    assert!(b_stats.y_avg < 35.0, "black Y={}", b_stats.y_avg);
+
+    let mut proj = TimelineProject::new_with_preset("v08-audit", ProjectPreset::Landscape16x9);
+    for (idx, src) in [&white_mp4, &black_mp4, &white_mp4, &black_mp4]
+        .iter()
+        .enumerate()
+    {
+        let id = proj
+            .add_video_clip(
+                src.to_string_lossy().as_ref(),
+                0.0,
+                1.0,
+                0.0,
+                true,
+                FitMode::Cover,
+            )
+            .unwrap();
+        let motion = if idx % 2 == 0 {
+            kumocut_timeline::ClipMotion::Handheld
+        } else {
+            kumocut_timeline::ClipMotion::ZoomPunchIn
+        };
+        proj.update_video_clip_style(&id, Some(motion), None, None, None)
+            .unwrap();
+    }
+    proj.add_subtitle(
+        0.0,
+        1.0,
+        "这是一行非常非常非常非常非常非常非常非常长的测试字幕内容超过限制",
+        SubtitleStyle::Default,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+
+    let out_mp4 = dir.path().join("v08_out.mp4");
+    let res = render_project(
+        &proj,
+        &RenderOptions {
+            output_path: out_mp4.clone(),
+            backend: RenderBackend::Ffmpeg,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((res.duration_sec - 4.0).abs() < 0.1);
+
+    let cut_report = kumocut_render::audit_cut_continuity(&proj, Some(&out_mp4)).unwrap();
+    assert!(cut_report.audio.is_some());
+    assert_eq!(cut_report.cut_jumps.len(), 3);
+    assert!(
+        cut_report.cut_jumps[0].warning && cut_report.cut_jumps[0].delta_y > 100.0,
+        "expected severe luma jump warning: {:?}",
+        cut_report.cut_jumps[0]
+    );
+    assert!(
+        cut_report
+            .pacing_warnings
+            .iter()
+            .any(|w| w.contains("robotic pacing")),
+        "expected robotic pacing warning: {:?}",
+        cut_report.pacing_warnings
+    );
+    assert!(
+        !cut_report.subtitle_warnings.is_empty(),
+        "expected subtitle density warning"
+    );
+}
