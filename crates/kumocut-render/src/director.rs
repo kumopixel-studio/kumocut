@@ -1,0 +1,916 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use kumocut_timeline::{
+    AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, ClipMotion,
+    DuckingParams, EffectKind, FitMode, ProjectPreset, SidechainSource, SubtitleAnimation,
+    SubtitlePosition, SubtitleStyle, TimelineProject, VectorOverlayKind, WeChatTheme,
+};
+
+use crate::audit::{
+    CutContinuityReport, audit_cut_continuity, probe_clip_color_stats, snap_timeline_to_beats,
+};
+use crate::ffmpeg::RenderError;
+use crate::grade::auto_grade_project;
+use crate::ingest::{IngestOptions, ingest_media};
+use crate::probe::probe_media;
+use crate::reframe::auto_reframe_project;
+use crate::render::{RenderBackend, RenderOptions, render_project};
+use crate::voice::{VoiceSegment, VoiceSynthOptions, synthesize_voiceover};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectorGenre {
+    #[default]
+    Explainer,
+    Tvc,
+    ShortDrama,
+    Vlog,
+    Compare,
+    HypeMontage,
+    PodcastClip,
+    Documentary,
+    KnowledgeTalk,
+}
+
+impl DirectorGenre {
+    pub const ALL: [DirectorGenre; 9] = [
+        Self::Explainer,
+        Self::Tvc,
+        Self::ShortDrama,
+        Self::Vlog,
+        Self::Compare,
+        Self::HypeMontage,
+        Self::PodcastClip,
+        Self::Documentary,
+        Self::KnowledgeTalk,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Explainer => "explainer",
+            Self::Tvc => "tvc",
+            Self::ShortDrama => "short_drama",
+            Self::Vlog => "vlog",
+            Self::Compare => "compare",
+            Self::HypeMontage => "hype_montage",
+            Self::PodcastClip => "podcast_clip",
+            Self::Documentary => "documentary",
+            Self::KnowledgeTalk => "knowledge_talk",
+        }
+    }
+
+    pub fn label_zh(self) -> &'static str {
+        match self {
+            Self::Explainer => "深度解说",
+            Self::Tvc => "品牌广告",
+            Self::ShortDrama => "竖屏短剧",
+            Self::Vlog => "治愈 Vlog",
+            Self::Compare => "硬核对比",
+            Self::HypeMontage => "高燃卡点",
+            Self::PodcastClip => "播客切片",
+            Self::Documentary => "人文纪录",
+            Self::KnowledgeTalk => "知识口播",
+        }
+    }
+
+    pub fn recommended_preset(self) -> ProjectPreset {
+        match self {
+            Self::ShortDrama | Self::PodcastClip => ProjectPreset::ShortDrama9x16,
+            _ => ProjectPreset::Landscape16x9,
+        }
+    }
+
+    pub fn default_target_lufs(self) -> f64 {
+        match self {
+            Self::Tvc | Self::HypeMontage => -14.0,
+            _ => -16.0,
+        }
+    }
+
+    pub fn is_beat_driven(self) -> bool {
+        matches!(self, Self::Tvc | Self::HypeMontage)
+    }
+}
+
+impl FromStr for DirectorGenre {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "explainer" | "explain" => Ok(Self::Explainer),
+            "tvc" | "ad" | "commercial" => Ok(Self::Tvc),
+            "short_drama" | "drama" | "shortdrama" => Ok(Self::ShortDrama),
+            "vlog" | "travel" => Ok(Self::Vlog),
+            "compare" | "vs" | "review" => Ok(Self::Compare),
+            "hype_montage" | "hype" | "amv" | "montage" | "beat" => Ok(Self::HypeMontage),
+            "podcast_clip" | "podcast" | "clip" => Ok(Self::PodcastClip),
+            "documentary" | "doc" => Ok(Self::Documentary),
+            "knowledge_talk" | "knowledge" | "talk" | "edu" => Ok(Self::KnowledgeTalk),
+            other => Err(format!(
+                "unknown director genre '{other}' (expected one of: explainer, tvc, short_drama, vlog, compare, hype_montage, podcast_clip, documentary, knowledge_talk)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaLibraryEntry {
+    pub path: String,
+    pub duration_sec: f64,
+    pub width: u32,
+    pub height: u32,
+    pub has_audio: bool,
+    pub y_avg: Option<f64>,
+    pub sat_avg: Option<f64>,
+    pub suggested_role: String,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MediaLibraryReport {
+    pub count: usize,
+    pub total_duration_sec: f64,
+    pub entries: Vec<MediaLibraryEntry>,
+}
+
+/// Inspects a batch of video clips, probes color/duration/audio, and assigns editing roles
+/// (`hook`, `hero`, `broll`, `outro`) while flagging dark/bright/low-contrast outliers.
+pub fn analyze_media_library(paths: &[PathBuf]) -> Result<MediaLibraryReport, RenderError> {
+    let mut entries = Vec::with_capacity(paths.len());
+    let mut total_dur = 0.0_f64;
+
+    for (idx, p) in paths.iter().enumerate() {
+        let info = probe_media(p)?;
+        let sample_end = info.duration_sec.clamp(0.2, 4.0);
+        let sample_start = if info.duration_sec > 2.5 { 0.5 } else { 0.0 };
+        let color_opt = probe_clip_color_stats(p, sample_start, sample_end).ok();
+        let (y_avg, sat_avg) = match &color_opt {
+            Some(c) => (
+                Some((c.y_avg * 100.0).round() / 100.0),
+                Some((c.sat_avg * 100.0).round() / 100.0),
+            ),
+            None => (None, None),
+        };
+
+        let mut notes = Vec::new();
+        if let Some(y) = y_avg {
+            if y < 32.0 {
+                notes.push("low-key / very dark frame — pair gently or boost contrast".to_string());
+            } else if y > 185.0 {
+                notes.push("very bright frame — keep caption stroke strong".to_string());
+            }
+        }
+        let w = info.width.unwrap_or(0);
+        let h = info.height.unwrap_or(0);
+        if w > 0 && h > 0 && h > w {
+            notes.push("native portrait 9:16".to_string());
+        } else if w > h {
+            notes.push("landscape 16:9 (auto-reframe safe for vertical)".to_string());
+        }
+
+        let role = if idx == 0 {
+            "hook"
+        } else if idx + 1 == paths.len() && paths.len() >= 3 {
+            "outro"
+        } else if y_avg.is_some_and(|y| (65.0..=145.0).contains(&y)) {
+            "hero"
+        } else {
+            "broll"
+        };
+
+        total_dur += info.duration_sec;
+        entries.push(MediaLibraryEntry {
+            path: p.to_string_lossy().to_string(),
+            duration_sec: (info.duration_sec * 100.0).round() / 100.0,
+            width: w,
+            height: h,
+            has_audio: info.has_audio,
+            y_avg,
+            sat_avg,
+            suggested_role: role.to_string(),
+            notes,
+        });
+    }
+
+    Ok(MediaLibraryReport {
+        count: entries.len(),
+        total_duration_sec: (total_dur * 100.0).round() / 100.0,
+        entries,
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DirectorAutoEditOptions {
+    pub project_name: String,
+    pub genre: DirectorGenre,
+    pub media_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub voice_text: Option<String>,
+    #[serde(default)]
+    pub voice_name: Option<String>,
+    #[serde(default)]
+    pub voice_rate: Option<String>,
+    #[serde(default)]
+    pub bgm_path: Option<PathBuf>,
+    #[serde(default)]
+    pub bgm_source_in_sec: f64,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub subtitle_author: Option<String>,
+    #[serde(default)]
+    pub chapters: Vec<String>,
+    #[serde(default)]
+    pub quote_highlight: Option<String>,
+    #[serde(default)]
+    pub target_duration_sec: Option<f64>,
+    pub work_dir: PathBuf,
+    #[serde(default = "default_true")]
+    pub allow_offline_tts: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirectorAutoEditReport {
+    pub project_name: String,
+    pub genre: String,
+    pub total_duration_sec: f64,
+    pub clip_count: usize,
+    pub subtitle_count: usize,
+    pub vo_backend: Option<String>,
+    pub vo_duration_sec: Option<f64>,
+    pub snapped_beats: usize,
+    pub reframed_clips: usize,
+    pub graded_clips: usize,
+    pub warnings_after_polish: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirectorPolishReport {
+    pub before_warnings: usize,
+    pub after_warnings: usize,
+    pub snapped_beats: usize,
+    pub reframed_clips: usize,
+    pub graded_clips: usize,
+    pub seams_softened: usize,
+    pub voice_polish_applied: usize,
+    pub ducking_added: bool,
+    pub audit_after: CutContinuityReport,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirectorReviewPackReport {
+    pub proxy_path: String,
+    pub report_json_path: String,
+    pub total_duration_sec: f64,
+    pub clip_count: usize,
+    pub subtitle_count: usize,
+    pub vector_overlay_count: usize,
+    pub warning_count: usize,
+    pub audio_clipping: Option<bool>,
+    pub audio_too_quiet: Option<bool>,
+}
+
+fn count_audit_warnings(rep: &CutContinuityReport) -> usize {
+    rep.cut_jumps.iter().filter(|j| j.warning).count()
+        + rep.pacing_warnings.len()
+        + rep.subtitle_warnings.len()
+        + rep.probe_warnings.len()
+}
+
+fn split_chinese_clauses(text: &str, max_chars: usize) -> Vec<String> {
+    let mut clauses = Vec::new();
+    let mut buf = String::new();
+    for ch in text.chars() {
+        buf.push(ch);
+        let len = buf.chars().count();
+        let hard_stop = matches!(
+            ch,
+            '。' | '！' | '？' | '；' | '!' | '?' | ';' | '：' | ':' | '\n'
+        );
+        let soft_stop = matches!(ch, '，' | ',' | '、') && len >= 4;
+        if hard_stop || soft_stop {
+            let trimmed = buf
+                .trim()
+                .trim_end_matches(['。', '，', ',', '；', ';', '：', ':', '、', '\n'])
+                .trim();
+            if !trimmed.is_empty() {
+                clauses.push(trimmed.to_string());
+            }
+            buf.clear();
+        }
+    }
+    let tail = buf
+        .trim()
+        .trim_end_matches(['。', '，', ',', '；', ';', '：', ':', '、', '\n'])
+        .trim();
+    if !tail.is_empty() {
+        clauses.push(tail.to_string());
+    }
+    // Only keep clauses readable: let subtitle_ass balanced wrapper handle 13..22 chars;
+    // split cleanly near midpoint only when a clause is genuinely very long.
+    let mut out = Vec::new();
+    let hard_cap = (max_chars + 6).max(18);
+    for c in clauses {
+        let chars: Vec<char> = c.chars().collect();
+        if chars.len() <= hard_cap {
+            out.push(c);
+        } else {
+            let mid = chars.len() / 2;
+            out.push(chars[..mid].iter().collect());
+            out.push(chars[mid..].iter().collect());
+        }
+    }
+    if out.is_empty() && !text.trim().is_empty() {
+        out.push(text.trim().to_string());
+    }
+    out
+}
+
+/// Automatically plans, voices, sequences, packages, reframes, grades, and audits a complete
+/// multi-track `TimelineProject` tailored to `opts.genre`.
+pub fn director_auto_edit(
+    opts: &DirectorAutoEditOptions,
+) -> Result<(TimelineProject, DirectorAutoEditReport), RenderError> {
+    if opts.media_paths.is_empty() {
+        return Err(RenderError::Timeline(
+            "director_auto_edit requires at least one media path".to_string(),
+        ));
+    }
+    fs::create_dir_all(&opts.work_dir)?;
+
+    let preset = opts.genre.recommended_preset();
+    let mut project = TimelineProject::new_with_preset(&opts.project_name, preset);
+
+    // 1. Optional neural voiceover synthesis with VTT segment cues
+    let mut vo_backend = None;
+    let mut vo_dur_opt = None;
+    let mut vo_segments: Vec<VoiceSegment> = Vec::new();
+    let vo_start = match opts.genre {
+        DirectorGenre::Documentary | DirectorGenre::Vlog => 1.20,
+        _ => 0.35,
+    };
+
+    if let Some(raw_text) = opts
+        .voice_text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let wav_path = opts.work_dir.join("director_vo.wav");
+        let vtt_path = opts.work_dir.join("director_vo.vtt");
+        let default_voice = match opts.genre {
+            DirectorGenre::PodcastClip | DirectorGenre::Vlog | DirectorGenre::Documentary => {
+                "zh-CN-XiaoxiaoNeural"
+            }
+            DirectorGenre::Compare | DirectorGenre::KnowledgeTalk => "zh-CN-YunxiNeural",
+            _ => "zh-CN-YunjianNeural",
+        };
+        let mut synth_opts = VoiceSynthOptions::new(raw_text, &wav_path);
+        synth_opts.voice = opts
+            .voice_name
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| default_voice.to_string());
+        synth_opts.rate = opts
+            .voice_rate
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if opts.genre == DirectorGenre::PodcastClip {
+                    "+4%".to_string()
+                } else {
+                    "+0%".to_string()
+                }
+            });
+        synth_opts.out_vtt = Some(vtt_path);
+        synth_opts.allow_offline_fallback = opts.allow_offline_tts;
+        let vres = synthesize_voiceover(&synth_opts)?;
+        vo_backend = Some(vres.backend.clone());
+        vo_dur_opt = Some(vres.duration_sec);
+        vo_segments = vres.segments.clone();
+
+        project
+            .add_audio_bed(AudioBedParams {
+                source: vres.wav_path,
+                kind: AudioBedKind::Voiceover,
+                source_in_sec: 0.0,
+                start_sec: vo_start,
+                end_sec: None,
+                volume_db: 0.0,
+                loop_audio: false,
+                fade_in_sec: 0.05,
+                fade_out_sec: 0.14,
+                voice_polish: true,
+            })
+            .map_err(|e| RenderError::Timeline(e.to_string()))?;
+    }
+
+    // 2. Determine target timeline duration
+    let target_dur = if let Some(td) = opts.target_duration_sec.filter(|&d| d > 1.0) {
+        td
+    } else if let Some(vd) = vo_dur_opt {
+        vo_start + vd + 2.4
+    } else {
+        match opts.genre {
+            DirectorGenre::HypeMontage | DirectorGenre::Tvc => 28.0,
+            _ => 34.0,
+        }
+    };
+
+    // 3. Probe media files and assemble genre-paced video track
+    let mut probed = Vec::with_capacity(opts.media_paths.len());
+    for p in &opts.media_paths {
+        probed.push((p.clone(), probe_media(p)?));
+    }
+
+    let base_shot_len: f64 = match opts.genre {
+        DirectorGenre::HypeMontage => 2.1,
+        DirectorGenre::Tvc => 2.4,
+        DirectorGenre::ShortDrama => 3.5,
+        DirectorGenre::PodcastClip => 4.0,
+        DirectorGenre::Documentary | DirectorGenre::Vlog => 4.6,
+        _ => 3.9,
+    };
+
+    let mut cur_t = 0.0_f64;
+    let mut idx = 0_usize;
+    let mut last_src_cursor = vec![0.0_f64; probed.len()];
+    while cur_t < target_dur - 0.15 {
+        let (ref p, ref info) = probed[idx % probed.len()];
+        let is_still = info.duration_sec <= 0.25;
+        let slot_rem = target_dur - cur_t;
+        let mut shot_len = base_shot_len.min(slot_rem);
+        let (in_s, out_s) = if is_still {
+            (0.0, shot_len.max(1.0))
+        } else {
+            let max_d = info.duration_sec.max(0.5);
+            let safe_start = last_src_cursor[idx % probed.len()];
+            let start = if safe_start + 1.2 < max_d {
+                safe_start
+            } else {
+                0.0
+            };
+            shot_len = shot_len.min((max_d - start).max(0.5));
+            last_src_cursor[idx % probed.len()] = start + shot_len;
+            (start, (start + shot_len).min(max_d))
+        };
+
+        let motion = match opts.genre {
+            DirectorGenre::HypeMontage => ClipMotion::None,
+            DirectorGenre::ShortDrama if idx.is_multiple_of(2) => ClipMotion::Handheld,
+            _ if idx.is_multiple_of(2) => ClipMotion::SlowZoomIn,
+            _ => ClipMotion::SlowZoomOut,
+        };
+        let keep_orig_audio = opts.genre == DirectorGenre::ShortDrama && vo_dur_opt.is_none();
+        let fit = if preset == ProjectPreset::Landscape16x9
+            && info.height.unwrap_or(0) > info.width.unwrap_or(0)
+        {
+            FitMode::BlurFill
+        } else {
+            FitMode::Cover
+        };
+
+        let cid = project
+            .add_video_clip(
+                p.to_string_lossy().as_ref(),
+                (in_s * 100.0).round() / 100.0,
+                (out_s * 100.0).round() / 100.0,
+                if keep_orig_audio { 1.0 } else { 0.0 },
+                !keep_orig_audio,
+                fit,
+            )
+            .map_err(|e| RenderError::Timeline(e.to_string()))?;
+        if let Some(clip) = project.video_track.iter_mut().find(|c| c.id == cid) {
+            clip.motion = motion;
+            if opts.genre == DirectorGenre::HypeMontage && idx >= 2 && out_s - in_s >= 1.5 {
+                clip.speed = 1.45;
+                clip.speed_end = Some(0.65);
+            }
+        }
+        cur_t += out_s - in_s;
+        idx += 1;
+        if idx >= 40 {
+            break;
+        }
+    }
+
+    let total_dur = project.total_duration_sec();
+
+    // 4. Add genre-native graphics, AudioVisualizer, subtle film effects & closing fade-out
+    let accent = match opts.genre {
+        DirectorGenre::PodcastClip => "#F59E0B",
+        DirectorGenre::Compare | DirectorGenre::KnowledgeTalk => "#38BDF8",
+        DirectorGenre::Documentary => "#E2E8F0",
+        _ => "#F59E0B",
+    };
+
+    if !opts.chapters.is_empty() && total_dur >= 6.0 {
+        let ch_count = opts.chapters.len();
+        let ch_dur = ((total_dur - 1.6).max(3.0)) / ch_count as f64;
+        let ch_y = if preset == ProjectPreset::ShortDrama9x16 {
+            0.08
+        } else {
+            0.06
+        };
+        for ci in 0..ch_count {
+            let s = (0.20 + ci as f64 * ch_dur).min(total_dur - 0.5);
+            let e = (0.20 + (ci + 1) as f64 * ch_dur).min(total_dur - 0.4);
+            if e > s + 0.4 {
+                let _ = project.add_vector_overlay(
+                    s,
+                    e,
+                    0.5,
+                    ch_y,
+                    VectorOverlayKind::ChapterBar {
+                        chapters: opts.chapters.clone(),
+                        active_index: ci,
+                        accent_color: accent.to_string(),
+                        theme: WeChatTheme::Dark,
+                    },
+                );
+            }
+        }
+    }
+
+    if opts.genre == DirectorGenre::PodcastClip {
+        // Sleek spectrum bar cleanly above single-line captions with generous headroom
+        project.audio_visualizer = Some(AudioVisualizerConfig {
+            style: AudioVisualizerStyle::SpectrumBars,
+            x_ratio: 0.16,
+            y_ratio: 0.56,
+            width_ratio: 0.68,
+            height_ratio: 0.07,
+            color: accent.to_string(),
+            opacity: 0.78,
+        });
+        let quote_txt = opts
+            .quote_highlight
+            .clone()
+            .or_else(|| opts.title.clone())
+            .unwrap_or_else(|| "真正改变效率的，是把判断力留给人类".to_string());
+        let author_txt = opts
+            .subtitle_author
+            .clone()
+            .unwrap_or_else(|| "KumoCut 精选播客".to_string());
+        let q_end = (total_dur - 1.8).clamp(3.5, 6.8);
+        let _ = project.add_vector_overlay(
+            0.40,
+            q_end,
+            0.5,
+            0.23,
+            VectorOverlayKind::QuoteCard {
+                quote: quote_txt.clone(),
+                author: author_txt.clone(),
+                badge: Some("金句切片".to_string()),
+                accent_color: accent.to_string(),
+                theme: WeChatTheme::Dark,
+            },
+        );
+        if total_dur >= 18.0 {
+            let p_start = (total_dur - 8.2).max(q_end + 2.0);
+            let p_end = (total_dur - 1.4).max(p_start + 1.5);
+            let _ = project.add_vector_overlay(
+                p_start,
+                p_end,
+                0.5,
+                0.23,
+                VectorOverlayKind::QuoteCard {
+                    quote: quote_txt,
+                    author: author_txt,
+                    badge: Some("核心观点".to_string()),
+                    accent_color: accent.to_string(),
+                    theme: WeChatTheme::Dark,
+                },
+            );
+        }
+    } else if opts.genre == DirectorGenre::Documentary {
+        if let Some(q) = opts.quote_highlight.as_deref() {
+            let _ = project.add_vector_overlay(
+                (total_dur * 0.15).max(0.8),
+                (total_dur * 0.45).min(total_dur - 2.0),
+                0.5,
+                0.48,
+                VectorOverlayKind::QuoteCard {
+                    quote: q.to_string(),
+                    author: opts.subtitle_author.clone().unwrap_or_default(),
+                    badge: Some("纪实手记".to_string()),
+                    accent_color: accent.to_string(),
+                    theme: WeChatTheme::Dark,
+                },
+            );
+        }
+        if total_dur > 4.0 {
+            let _ = project.add_effect(
+                EffectKind::FilmHalation {
+                    duration_sec: (total_dur - 1.6).max(1.0),
+                    intensity: 0.22,
+                },
+                0.2,
+            );
+        }
+    } else if let Some(title) = opts.title.as_deref().filter(|s| !s.trim().is_empty()) {
+        let _ = project.add_vector_overlay(
+            0.40,
+            (4.2_f64).min(total_dur - 0.8).max(1.5),
+            0.22,
+            0.70,
+            VectorOverlayKind::LowerThird {
+                title: title.to_string(),
+                subtitle: opts.subtitle_author.clone().unwrap_or_default(),
+                accent_color: accent.to_string(),
+                align: kumocut_timeline::NameplateAlign::Left,
+            },
+        );
+    }
+
+    // 5. Subtitles generated from exact VTT voiceover segments (split into crisp readable lines)
+    if !vo_segments.is_empty() {
+        let max_c = if preset == ProjectPreset::ShortDrama9x16 {
+            13
+        } else {
+            21
+        };
+        let sub_anim = match opts.genre {
+            DirectorGenre::Documentary | DirectorGenre::Vlog => SubtitleAnimation::None,
+            _ => SubtitleAnimation::KaraokePop,
+        };
+        for seg in &vo_segments {
+            let parts = split_chinese_clauses(&seg.text, max_c);
+            let seg_dur = (seg.end_sec - seg.start_sec).max(0.4);
+            let total_chars: usize = parts.iter().map(|s| s.chars().count().max(1)).sum();
+            let mut cursor = vo_start + seg.start_sec;
+            for part in parts {
+                let frac = part.chars().count().max(1) as f64 / total_chars.max(1) as f64;
+                let piece_dur = (seg_dur * frac).max(0.55);
+                let end_t = (cursor + piece_dur - 0.04).min(total_dur - 0.15);
+                if end_t > cursor + 0.25 {
+                    let _ = project.add_subtitle(
+                        (cursor * 100.0).round() / 100.0,
+                        (end_t * 100.0).round() / 100.0,
+                        part,
+                        SubtitleStyle::Default,
+                        SubtitlePosition::Bottom,
+                    );
+                    if let Some(last) = project.subtitle_track.last_mut() {
+                        last.animation = sub_anim;
+                    }
+                }
+                cursor += piece_dur;
+            }
+        }
+    }
+
+    // 6. Background Music + automatic MainDialogue sidechain ducking
+    if let Some(bgm_p) = &opts.bgm_path {
+        let bgm_db = if vo_dur_opt.is_some() { -18.5 } else { -12.0 };
+        let bgm_id = project
+            .add_bgm(
+                bgm_p.to_string_lossy().as_ref(),
+                0.0,
+                Some(total_dur),
+                bgm_db,
+                true,
+                0.9,
+                (1.8_f64).min(total_dur * 0.25),
+                None,
+            )
+            .map_err(|e| RenderError::Timeline(e.to_string()))?;
+        if opts.bgm_source_in_sec > 0.0 {
+            let _ = project.set_bgm_source_in(&bgm_id, opts.bgm_source_in_sec.max(0.0));
+        }
+        if vo_dur_opt.is_some() {
+            let _ = project.add_ducking(DuckingParams {
+                target_bgm_id: Some(bgm_id),
+                sidechain_source: SidechainSource::MainDialogue,
+                threshold_db: -28.0,
+                ratio: 4.5,
+                attack_ms: 14.0,
+                release_ms: 260.0,
+                duck_depth_db: -11.0,
+            });
+        }
+    }
+
+    // Clean fade-out right at true ending
+    if total_dur >= 2.0 {
+        let fo_d = (1.1_f64).min(total_dur * 0.22);
+        let _ = project.add_effect(
+            EffectKind::FadeOut { duration_sec: fo_d },
+            (total_dur - fo_d).max(0.0),
+        );
+    }
+
+    // 7. Run automated Director polish pass
+    let polish = director_polish(
+        &mut project,
+        opts.genre.is_beat_driven() && opts.bgm_path.is_some(),
+        preset == ProjectPreset::ShortDrama9x16,
+        true,
+    )?;
+
+    let report = DirectorAutoEditReport {
+        project_name: opts.project_name.clone(),
+        genre: opts.genre.as_str().to_string(),
+        total_duration_sec: (project.total_duration_sec() * 100.0).round() / 100.0,
+        clip_count: project.video_track.len(),
+        subtitle_count: project.subtitle_track.len(),
+        vo_backend,
+        vo_duration_sec: vo_dur_opt,
+        snapped_beats: polish.snapped_beats,
+        reframed_clips: polish.reframed_clips,
+        graded_clips: polish.graded_clips,
+        warnings_after_polish: polish.after_warnings,
+    };
+
+    Ok((project, report))
+}
+
+/// Runs the full AI Director polish pipeline on an existing timeline:
+/// before-audit -> voice_polish & ducking check -> optional beat snap -> optional smart reframe
+/// -> optional auto-grade + seam softener -> after-audit diff.
+pub fn director_polish(
+    project: &mut TimelineProject,
+    snap_beats: bool,
+    auto_reframe: bool,
+    auto_grade: bool,
+) -> Result<DirectorPolishReport, RenderError> {
+    let before = audit_cut_continuity(project, None)?;
+    let before_warnings = count_audit_warnings(&before);
+
+    // Ensure voiceover beds have voice_polish enabled and BGM ducks underneath.
+    let mut voice_polish_applied = 0_usize;
+    let mut has_vo = false;
+    for bed in &mut project.audio_beds {
+        if bed.kind == AudioBedKind::Voiceover {
+            has_vo = true;
+            if !bed.voice_polish {
+                bed.voice_polish = true;
+                voice_polish_applied += 1;
+            }
+        }
+    }
+    let mut ducking_added = false;
+    if has_vo && !project.bgm_track.is_empty() && project.ducking.is_empty() {
+        let target = project.bgm_track[0].id.clone();
+        if project
+            .add_ducking(DuckingParams {
+                target_bgm_id: Some(target),
+                sidechain_source: SidechainSource::MainDialogue,
+                threshold_db: -28.0,
+                ratio: 4.5,
+                attack_ms: 14.0,
+                release_ms: 260.0,
+                duck_depth_db: -11.0,
+            })
+            .is_ok()
+        {
+            ducking_added = true;
+        }
+    }
+
+    let mut snapped_beats = 0_usize;
+    if snap_beats
+        && let Some(bgm) = project.bgm_track.first().cloned()
+        && let Ok(snap_rep) = snap_timeline_to_beats(
+            project,
+            Path::new(&bgm.source),
+            bgm.source_in_sec,
+            0.25,
+            true,
+        )
+    {
+        snapped_beats = snap_rep.snapped_count;
+    }
+
+    let mut reframed_clips = 0_usize;
+    if auto_reframe && let Ok(rep) = auto_reframe_project(project, 3.0, true) {
+        reframed_clips = rep.clips_processed;
+    }
+
+    let mut graded_clips = 0_usize;
+    let mut seams_softened = 0_usize;
+    if auto_grade && let Ok(rep) = auto_grade_project(project, None, true) {
+        graded_clips = rep.clips_graded;
+        seams_softened = rep.seams_softened;
+        // Soften any remaining high-contrast cut jumps detected by audit_cut_continuity.
+        if let Ok(check) = audit_cut_continuity(project, None) {
+            for jump in &check.cut_jumps {
+                if jump.warning {
+                    let already = project
+                        .transitions
+                        .iter()
+                        .any(|t| t.after_clip_index == jump.after_clip_index);
+                    let min_dur = project
+                        .video_track
+                        .get(jump.after_clip_index)
+                        .zip(project.video_track.get(jump.after_clip_index + 1))
+                        .map(|(a, b)| a.duration_sec().min(b.duration_sec()))
+                        .unwrap_or(0.0);
+                    if !already
+                        && min_dur >= 1.2
+                        && project
+                            .add_transition(
+                                jump.after_clip_index,
+                                kumocut_timeline::TransitionKind::Crossfade,
+                                0.45,
+                            )
+                            .is_ok()
+                    {
+                        seams_softened += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let audit_after = audit_cut_continuity(project, None)?;
+    let after_warnings = count_audit_warnings(&audit_after);
+
+    Ok(DirectorPolishReport {
+        before_warnings,
+        after_warnings,
+        snapped_beats,
+        reframed_clips,
+        graded_clips,
+        seams_softened,
+        voice_polish_applied,
+        ducking_added,
+        audit_after,
+    })
+}
+
+/// Renders a lightweight watch proxy (`640px` vertical / `960px` landscape, `crf 28`, `24fps`),
+/// runs `audit_cut_continuity` against it, and writes `review_pack.json` in `out_dir`.
+pub fn director_review_pack(
+    project: &TimelineProject,
+    out_dir: &Path,
+) -> Result<DirectorReviewPackReport, RenderError> {
+    fs::create_dir_all(out_dir)?;
+    let full_mp4 = out_dir.join("review_full.mp4");
+    render_project(
+        project,
+        &RenderOptions {
+            output_path: full_mp4.clone(),
+            backend: RenderBackend::Ffmpeg,
+            preset: "veryfast".to_string(),
+            crf: 26,
+            target_lufs: Some(-16.0),
+            ..Default::default()
+        },
+    )?;
+
+    let max_w = if project.canvas.height > project.canvas.width {
+        640
+    } else {
+        960
+    };
+    let proxy_dir = out_dir.join("proxies");
+    let ing = ingest_media(
+        &full_mp4,
+        &proxy_dir,
+        &IngestOptions {
+            max_width: max_w,
+            fps: Some(24.0),
+            crf: 28,
+            proxy_width: None,
+            audio_mp3_preview: false,
+        },
+    )?;
+    let proxy_path = ing.proxy_output.unwrap_or(ing.output);
+    let audit = audit_cut_continuity(project, Some(&full_mp4))?;
+    let warning_count = count_audit_warnings(&audit);
+
+    let report = DirectorReviewPackReport {
+        proxy_path,
+        report_json_path: out_dir
+            .join("review_pack.json")
+            .to_string_lossy()
+            .to_string(),
+        total_duration_sec: (project.total_duration_sec() * 100.0).round() / 100.0,
+        clip_count: project.video_track.len(),
+        subtitle_count: project.subtitle_track.len(),
+        vector_overlay_count: project.vector_overlays.len(),
+        warning_count,
+        audio_clipping: audit.audio.as_ref().map(|a| a.clipping_warning),
+        audio_too_quiet: audit.audio.as_ref().map(|a| a.too_quiet_warning),
+    };
+
+    let json_payload = serde_json::json!({
+        "summary": report,
+        "audit": audit,
+    });
+    fs::write(
+        out_dir.join("review_pack.json"),
+        serde_json::to_string_pretty(&json_payload).unwrap_or_default(),
+    )?;
+
+    Ok(report)
+}

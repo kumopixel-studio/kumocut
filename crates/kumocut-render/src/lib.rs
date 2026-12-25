@@ -1,6 +1,7 @@
 pub mod asr;
 pub mod audit;
 pub mod autocut;
+pub mod director;
 pub mod ffmpeg;
 pub mod grade;
 pub mod ingest;
@@ -26,6 +27,11 @@ pub use audit::{
 pub use autocut::{
     AutoCutMode, SceneCutReport, SilenceCutReport, TimeRange, auto_cut_into_project,
     detect_scene_cuts, detect_silence_gaps, snap_range_to_cuts, snap_time_to_cuts,
+};
+pub use director::{
+    DirectorAutoEditOptions, DirectorAutoEditReport, DirectorGenre, DirectorPolishReport,
+    DirectorReviewPackReport, MediaLibraryEntry, MediaLibraryReport, analyze_media_library,
+    director_auto_edit, director_polish, director_review_pack,
 };
 pub use ffmpeg::{
     RenderError, ensure_ffmpeg, ensure_ffprobe, escape_ffmpeg_filter_path, find_default_font,

@@ -14,15 +14,17 @@ use kumocut_assets::{
     synthesize_cinema_sfx,
 };
 use kumocut_render::{
-    AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions, FfmpegWhisperBackend,
-    IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
-    TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
-    analyze_audio_energy_with_spacing, analyze_video, apply_transcript_to_project, audit_audio,
-    audit_cut_continuity, auto_cut_into_project, auto_grade_project, auto_reframe_project,
-    detect_scene_cuts, detect_silence_gaps, download_whisper_model, ensure_ffmpeg,
-    generate_contact_sheet, ingest_media, probe_clip_color_stats, probe_media,
-    probe_subject_trajectory, render_project, snap_range_to_cuts, snap_timeline_to_beats,
-    synthesize_voiceover, transcribe_media, whisper_model_path,
+    AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions,
+    DirectorAutoEditOptions, DirectorGenre, FfmpegWhisperBackend, IngestOptions, MockAsrBackend,
+    OpenAiWhisperHttpBackend, RenderBackend, RenderOptions, TranscriptImportBackend,
+    VoiceSynthOptions, WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_media_library,
+    analyze_video, apply_transcript_to_project, audit_audio, audit_cut_continuity,
+    auto_cut_into_project, auto_grade_project, auto_reframe_project, detect_scene_cuts,
+    detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
+    download_whisper_model, ensure_ffmpeg, generate_contact_sheet, ingest_media,
+    probe_clip_color_stats, probe_media, probe_subject_trajectory, render_project,
+    snap_range_to_cuts, snap_timeline_to_beats, synthesize_voiceover, transcribe_media,
+    whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1882,6 +1884,92 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let path = download_whisper_model(model, dest_dir.as_deref())?;
             Ok(json!({ "model": model, "path": path.to_string_lossy() }))
         }
+        "director_analyze" => {
+            let paths_val = args
+                .get("media")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("missing required array 'media'"))?;
+            let paths: Vec<PathBuf> = paths_val
+                .iter()
+                .filter_map(|v| v.as_str().map(PathBuf::from))
+                .collect();
+            Ok(serde_json::to_value(analyze_media_library(&paths)?)?)
+        }
+        "director_auto_edit" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let genre: DirectorGenre = opt_str(args, "genre")
+                .unwrap_or("explainer")
+                .parse()
+                .map_err(|e: String| anyhow!(e))?;
+            let paths_val = args
+                .get("media")
+                .and_then(|v| v.as_array())
+                .ok_or_else(|| anyhow!("missing required array 'media'"))?;
+            let media_paths: Vec<PathBuf> = paths_val
+                .iter()
+                .filter_map(|v| v.as_str().map(PathBuf::from))
+                .collect();
+            let chapters: Vec<String> = args
+                .get("chapters")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let work_dir = opt_str(args, "work_dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    proj_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| PathBuf::from("."))
+                });
+            let opts = DirectorAutoEditOptions {
+                project_name: opt_str(args, "name")
+                    .unwrap_or("director-project")
+                    .to_string(),
+                genre,
+                media_paths,
+                voice_text: opt_str(args, "voice_text").map(ToString::to_string),
+                voice_name: opt_str(args, "voice_name").map(ToString::to_string),
+                voice_rate: opt_str(args, "voice_rate").map(ToString::to_string),
+                bgm_path: opt_str(args, "bgm_path").map(PathBuf::from),
+                bgm_source_in_sec: opt_f64(args, "bgm_source_in_sec").unwrap_or(0.0),
+                title: opt_str(args, "title").map(ToString::to_string),
+                subtitle_author: opt_str(args, "subtitle_author").map(ToString::to_string),
+                chapters,
+                quote_highlight: opt_str(args, "quote_highlight").map(ToString::to_string),
+                target_duration_sec: opt_f64(args, "target_duration_sec"),
+                work_dir,
+                allow_offline_tts: opt_bool(args, "allow_offline_tts", true),
+            };
+            let (proj, report) = director_auto_edit(&opts)?;
+            with_project_lock(proj_path, || {
+                save_project(proj_path, &proj)?;
+                let _ = touch_preview_state(proj_path, "mcp")?;
+                Ok(())
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "director_polish" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let snap_beats = opt_bool(args, "snap_beats", true);
+            let auto_reframe = opt_bool(args, "auto_reframe", false);
+            let auto_grade = opt_bool(args, "auto_grade", true);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(director_polish(p, snap_beats, auto_reframe, auto_grade)?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "director_review_pack" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let out_dir = Path::new(req_str(args, "out_dir")?);
+            let p = load_project(proj_path)?;
+            Ok(serde_json::to_value(director_review_pack(&p, out_dir)?)?)
+        }
         "asset_fetch_cc0_starter" => {
             let out_dir = Path::new(req_str(args, "dir")?);
             let catalog = opt_str(args, "catalog").map(PathBuf::from);
@@ -2860,6 +2948,69 @@ fn tool_definitions() -> Value {
                     "model": { "type": "string", "enum": ["tiny", "base", "small", "medium"] },
                     "dest_dir": { "type": "string" }
                 }
+            }
+        }),
+        json!({
+            "name": "director_analyze",
+            "description": "Analyze media files (duration, dimensions, color stats, suggested role) for AI Director planning.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["media"]
+            }
+        }),
+        json!({
+            "name": "director_auto_edit",
+            "description": "Automatically build, voice, package, reframe, grade, and audit a complete multi-track project for one of 9 genres.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "name": { "type": "string" },
+                    "genre": { "type": "string", "enum": ["explainer", "tvc", "short_drama", "vlog", "compare", "hype_montage", "podcast_clip", "documentary", "knowledge_talk"] },
+                    "media": { "type": "array", "items": { "type": "string" } },
+                    "voice_text": { "type": "string" },
+                    "voice_name": { "type": "string" },
+                    "voice_rate": { "type": "string" },
+                    "bgm_path": { "type": "string" },
+                    "bgm_source_in_sec": { "type": "number" },
+                    "title": { "type": "string" },
+                    "subtitle_author": { "type": "string" },
+                    "chapters": { "type": "array", "items": { "type": "string" } },
+                    "quote_highlight": { "type": "string" },
+                    "target_duration_sec": { "type": "number" },
+                    "work_dir": { "type": "string" },
+                    "allow_offline_tts": { "type": "boolean" }
+                },
+                "required": ["project", "genre", "media"]
+            }
+        }),
+        json!({
+            "name": "director_polish",
+            "description": "Polish an existing timeline (voice_polish, ducking, optional beat-snap, smart reframe, auto-grade) and return before/after audit diff.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "snap_beats": { "type": "boolean" },
+                    "auto_reframe": { "type": "boolean" },
+                    "auto_grade": { "type": "boolean" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "director_review_pack",
+            "description": "Render a lightweight watch proxy, audit cuts & loudness, and write review_pack.json.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "out_dir": { "type": "string" }
+                },
+                "required": ["project", "out_dir"]
             }
         }),
         json!({

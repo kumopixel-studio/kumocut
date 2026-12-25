@@ -3641,3 +3641,94 @@ fn v13_split_screen_barchart_visualizer_and_vfx() {
         "unexpected luma after v1.3 render: {stats:?}"
     );
 }
+
+#[test]
+fn v14_director_auto_edit_and_polish_zero_warnings() {
+    let dir = TempDir::new().unwrap();
+    let clip_a = dir.path().join("clip_a.mp4");
+    let clip_b = dir.path().join("clip_b.mp4");
+    let bgm_wav = dir.path().join("bgm.wav");
+
+    for (c, p) in [("0x26323F", &clip_a), ("0x304050", &clip_b)] {
+        let s = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={c}:s=480x270:r=24:d=3.0"),
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=3.0",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(s.success());
+    }
+    let bs = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:sample_rate=48000:duration=8.0",
+            bgm_wav.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(bs.success());
+
+    let lib = kumocut_render::analyze_media_library(&[clip_a.clone(), clip_b.clone()]).unwrap();
+    assert_eq!(lib.count, 2);
+
+    let opts = kumocut_render::DirectorAutoEditOptions {
+        project_name: "v14-podcast-test".to_string(),
+        genre: kumocut_render::DirectorGenre::PodcastClip,
+        media_paths: vec![clip_a, clip_b],
+        voice_text: None,
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: Some(bgm_wav),
+        bgm_source_in_sec: 0.0,
+        title: Some("把判断力留给人类".to_string()),
+        subtitle_author: Some("Test Podcast".to_string()),
+        chapters: vec!["开场".to_string(), "金句".to_string()],
+        quote_highlight: Some("真正重要的是决定留哪一帧".to_string()),
+        target_duration_sec: Some(5.0),
+        work_dir: dir.path().to_path_buf(),
+        allow_offline_tts: false,
+    };
+
+    let (mut proj, rep) = kumocut_render::director_auto_edit(&opts).unwrap();
+    assert!(proj.audio_visualizer.is_some());
+    assert!(!proj.vector_overlays.is_empty());
+    assert_eq!(
+        rep.warnings_after_polish, 0,
+        "expected 0 warnings after director polish: {rep:?}"
+    );
+    let pol = kumocut_render::director_polish(&mut proj, false, true, true).unwrap();
+    assert_eq!(pol.after_warnings, 0);
+
+    proj.canvas.width = 270;
+    proj.canvas.height = 480;
+    let out_mp4 = dir.path().join("v14_out.mp4");
+    let r = render_project(
+        &proj,
+        &RenderOptions {
+            output_path: out_mp4,
+            backend: RenderBackend::Ffmpeg,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(r.duration_sec > 3.5);
+}

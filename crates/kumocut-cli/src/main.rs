@@ -17,15 +17,17 @@ use kumocut_assets::{
 };
 use kumocut_mcp::run_stdio_server;
 use kumocut_render::{
-    AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions, FfmpegWhisperBackend,
-    IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
-    TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
-    analyze_audio_energy_with_spacing, analyze_video, apply_transcript_to_project, audit_audio,
-    audit_cut_continuity, auto_cut_into_project, auto_grade_project, auto_reframe_project,
-    detect_scene_cuts, detect_silence_gaps, download_whisper_model, ensure_ffmpeg,
-    generate_contact_sheet, ingest_media, probe_clip_color_stats, probe_media,
-    probe_subject_trajectory, render_project, snap_range_to_cuts, snap_timeline_to_beats,
-    synthesize_voiceover, transcribe_media, whisper_model_path,
+    AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions,
+    DirectorAutoEditOptions, DirectorGenre, FfmpegWhisperBackend, IngestOptions, MockAsrBackend,
+    OpenAiWhisperHttpBackend, RenderBackend, RenderOptions, TranscriptImportBackend,
+    VoiceSynthOptions, WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_media_library,
+    analyze_video, apply_transcript_to_project, audit_audio, audit_cut_continuity,
+    auto_cut_into_project, auto_grade_project, auto_reframe_project, detect_scene_cuts,
+    detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
+    download_whisper_model, ensure_ffmpeg, generate_contact_sheet, ingest_media,
+    probe_clip_color_stats, probe_media, probe_subject_trajectory, render_project,
+    snap_range_to_cuts, snap_timeline_to_beats, synthesize_voiceover, transcribe_media,
+    whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -643,6 +645,11 @@ enum Commands {
     Voice {
         #[command(subcommand)]
         action: Box<VoiceCommands>,
+    },
+    /// High-level AI Director workflows (library analysis, 1-click auto-edit, polish, review pack).
+    Director {
+        #[command(subcommand)]
+        action: Box<DirectorCommands>,
     },
     /// Render a timeline project into an MP4 video via FFmpeg or GPU shader pipeline.
     Render(Box<RenderArgs>),
@@ -1756,6 +1763,20 @@ fn send_ui_notify(ui_control_url: &str) {
 }
 
 fn main() -> Result<()> {
+    // Windows debug binaries default to a 1 MB main-thread stack; clap's nested
+    // command enum tree can exceed that during unoptimized `Cli::parse()`.
+    let handle = std::thread::Builder::new()
+        .name("kumocut-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(real_main)
+        .context("failed to spawn main CLI thread")?;
+    match handle.join() {
+        Ok(res) => res,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+fn real_main() -> Result<()> {
     let cli = Cli::parse();
     let json_mode = cli.json;
 
@@ -1777,6 +1798,7 @@ fn main() -> Result<()> {
         Commands::Audit { action } => handle_audit(json_mode, *action),
         Commands::Media { action } => handle_media(json_mode, *action),
         Commands::Voice { action } => handle_voice(json_mode, *action),
+        Commands::Director { action } => handle_director(json_mode, *action),
         Commands::Render(args) => handle_render(json_mode, *args),
         Commands::Mcp => run_stdio_server(),
     }
@@ -3716,6 +3738,205 @@ fn handle_media(json_mode: bool, action: MediaCommands) -> Result<()> {
                 traj.keyframes_y.len()
             );
             emit(json_mode, &traj, &msg)
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+struct DirectorAutoEditArgs {
+    project: PathBuf,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long)]
+    genre: String,
+    #[arg(long, required = true)]
+    media: Vec<PathBuf>,
+    #[arg(long)]
+    voice_text: Option<String>,
+    #[arg(long)]
+    voice_file: Option<PathBuf>,
+    #[arg(long)]
+    voice: Option<String>,
+    #[arg(long)]
+    rate: Option<String>,
+    #[arg(long)]
+    bgm: Option<PathBuf>,
+    #[arg(long, default_value_t = 0.0)]
+    bgm_source_in: f64,
+    #[arg(long)]
+    title: Option<String>,
+    #[arg(long)]
+    subtitle_author: Option<String>,
+    /// Comma-separated chapter titles.
+    #[arg(long)]
+    chapters: Option<String>,
+    #[arg(long)]
+    quote_highlight: Option<String>,
+    #[arg(long)]
+    target_duration: Option<f64>,
+    #[arg(long)]
+    work_dir: Option<PathBuf>,
+    #[arg(long)]
+    no_offline_tts: bool,
+}
+
+#[derive(Debug, Subcommand)]
+enum DirectorCommands {
+    /// Analyze a list of media files (duration, dimensions, color band, suggested role).
+    Analyze {
+        #[arg(required = true)]
+        media: Vec<PathBuf>,
+    },
+    /// Build a complete multi-track project for one of 9 genres in a single command.
+    AutoEdit(Box<DirectorAutoEditArgs>),
+    /// Polish an existing project (voice_polish, ducking, optional beat-snap/reframe/auto-grade + before/after audit).
+    Polish {
+        project: PathBuf,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        snap_beats: bool,
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        auto_reframe: bool,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        auto_grade: bool,
+    },
+    /// Render a watch proxy, audit cuts & loudness, and emit review_pack.json.
+    ReviewPack {
+        project: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
+}
+
+#[inline(never)]
+fn handle_director(json_mode: bool, action: DirectorCommands) -> Result<()> {
+    match action {
+        DirectorCommands::Analyze { media } => {
+            let report = analyze_media_library(&media)?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Analyzed {} file(s), total {:.2}s",
+                    report.count, report.total_duration_sec
+                ),
+            )
+        }
+        DirectorCommands::AutoEdit(args) => {
+            let DirectorAutoEditArgs {
+                project,
+                name,
+                genre,
+                media,
+                voice_text,
+                voice_file,
+                voice,
+                rate,
+                bgm,
+                bgm_source_in,
+                title,
+                subtitle_author,
+                chapters,
+                quote_highlight,
+                target_duration,
+                work_dir,
+                no_offline_tts,
+            } = *args;
+            let parsed_genre: DirectorGenre = genre.parse().map_err(|e: String| anyhow!(e))?;
+            let resolved_voice = match (voice_text, voice_file) {
+                (Some(t), _) => Some(t),
+                (None, Some(f)) => Some(fs::read_to_string(&f)?),
+                (None, None) => None,
+            };
+            let proj_name = name.unwrap_or_else(|| {
+                project
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("director-project")
+                    .to_string()
+            });
+            let resolved_work_dir = work_dir.unwrap_or_else(|| {
+                project
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(Path::to_path_buf)
+                    .unwrap_or_else(|| PathBuf::from("."))
+            });
+            let parsed_chapters = chapters
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|c| !c.is_empty())
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let opts = DirectorAutoEditOptions {
+                project_name: proj_name,
+                genre: parsed_genre,
+                media_paths: media,
+                voice_text: resolved_voice,
+                voice_name: voice,
+                voice_rate: rate,
+                bgm_path: bgm,
+                bgm_source_in_sec: bgm_source_in,
+                title,
+                subtitle_author,
+                chapters: parsed_chapters,
+                quote_highlight,
+                target_duration_sec: target_duration,
+                work_dir: resolved_work_dir,
+                allow_offline_tts: !no_offline_tts,
+            };
+            let (proj, report) = director_auto_edit(&opts)?;
+            save_project(&project, &proj)?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Director auto-edit '{}' ({}): {:.2}s, {} clips, {} subs, {} warnings",
+                    report.project_name,
+                    report.genre,
+                    report.total_duration_sec,
+                    report.clip_count,
+                    report.subtitle_count,
+                    report.warnings_after_polish
+                ),
+            )
+        }
+        DirectorCommands::Polish {
+            project,
+            snap_beats,
+            auto_reframe,
+            auto_grade,
+        } => {
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(director_polish(p, snap_beats, auto_reframe, auto_grade)?)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Director polish: warnings {} -> {} (beats={}, reframed={}, graded={}, seams={})",
+                    report.before_warnings,
+                    report.after_warnings,
+                    report.snapped_beats,
+                    report.reframed_clips,
+                    report.graded_clips,
+                    report.seams_softened
+                ),
+            )
+        }
+        DirectorCommands::ReviewPack { project, out_dir } => {
+            let p = load_project(&project)?;
+            let report = director_review_pack(&p, &out_dir)?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Review pack ready: {} ({:.2}s, {} warnings)",
+                    report.proxy_path, report.total_duration_sec, report.warning_count
+                ),
+            )
         }
     }
 }

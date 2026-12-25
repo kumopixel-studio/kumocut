@@ -309,12 +309,15 @@ pub fn auto_reframe_project(
         if clip.fit_mode != FitMode::Cover {
             continue;
         }
-        let traj = probe_subject_trajectory(
+        let Ok(traj) = probe_subject_trajectory(
             Path::new(&clip.source),
             clip.in_sec,
             clip.out_sec,
             sample_fps,
-        )?;
+        ) else {
+            // Gracefully skip still images or unreadable clips without aborting the whole batch.
+            continue;
+        };
         let mean_x = if traj.samples.is_empty() {
             0.0
         } else {
