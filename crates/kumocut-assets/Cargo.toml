@@ -14,6 +14,15 @@ toml.workspace = true
 hound.workspace = true
 walkdir.workspace = true
 thiserror.workspace = true
+tempfile.workspace = true
+ebur128 = "0.1"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+flate2 = "1"
+tar = "0.4"
+sha2 = "0.11"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json", "multipart", "gzip"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.1.0-pre.0"
 
 [dev-dependencies]
-tempfile.workspace = true
+tiny_http = "0.12"

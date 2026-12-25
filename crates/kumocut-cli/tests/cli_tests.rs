@@ -1,0 +1,1039 @@
+use std::fs;
+use std::io::{Cursor, Write};
+use std::path::Path;
+use std::process::{Command, Output};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::thread;
+
+use hound::{SampleFormat, WavSpec, WavWriter};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+use tiny_http::{Header, Response, Server, StatusCode};
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
+
+use kumocut_assets::synthesize_starter_sfx;
+use kumocut_render::probe_media;
+use kumocut_timeline::{load_preview_state, save_preview_state};
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_kumocut")
+}
+
+fn run_cli(args: &[&str]) -> Output {
+    Command::new(bin())
+        .args(args)
+        .output()
+        .expect("failed to execute kumocut binary")
+}
+
+fn run_cli_json(args: &[&str]) -> Value {
+    let mut full = Vec::with_capacity(args.len() + 1);
+    full.push("--json");
+    full.extend_from_slice(args);
+    let out = run_cli(&full);
+    assert!(
+        out.status.success(),
+        "kumocut {:?} failed (code {:?}):\nstdout: {}\nstderr: {}",
+        full,
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    serde_json::from_str(&stdout).unwrap_or_else(|e| {
+        panic!("invalid JSON from kumocut {full:?}: {e}\nstdout:\n{stdout}");
+    })
+}
+
+fn synth_mp4_with_tone(out_mp4: &Path, color: &str, size: &str, duration: f64, freq: u32) {
+    let dur_s = format!("{duration:.2}");
+    let v_src = format!("color=c={color}:s={size}:r=30:d={dur_s}");
+    let a_src = format!("sine=frequency={freq}:sample_rate=48000:duration={dur_s}");
+    let out = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            &v_src,
+            "-f",
+            "lavfi",
+            "-i",
+            &a_src,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            &out_mp4.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffmpeg must run");
+    assert!(
+        out.status.success(),
+        "ffmpeg synth_mp4_with_tone failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn synth_two_scene_video_with_silence(out_mp4: &Path) {
+    let out = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=320x240:r=30:d=1.3",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x240:r=30:d=1.3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.8",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo:d=1.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:sample_rate=48000:duration=0.8",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v];[2:a]aformat=channel_layouts=stereo:sample_rates=48000[a0];[4:a]aformat=channel_layouts=stereo:sample_rates=48000[a2];[a0][3:a][a2]concat=n=3:v=0:a=1[a]",
+            "-map",
+            "[v]",
+            "-map",
+            "[a]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            &out_mp4.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffmpeg must run");
+    assert!(
+        out.status.success(),
+        "ffmpeg synth_two_scene_video_with_silence failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn write_pcm16_wav(path: &Path, sample_rate: u32, samples: &[i16]) {
+    let spec = WavSpec {
+        channels: 1,
+        sample_rate,
+        bits_per_sample: 16,
+        sample_format: SampleFormat::Int,
+    };
+    let mut w = WavWriter::create(path, spec).unwrap();
+    for &s in samples {
+        w.write_sample(s).unwrap();
+    }
+    w.finalize().unwrap();
+}
+
+fn build_zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        for &(name, data) in entries {
+            zip.start_file(name, SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    let digest = h.finalize();
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[test]
+fn cli_short_drama_full_workflow_and_render() {
+    let dir = TempDir::new().unwrap();
+    let proj_path = dir.path().join("drama.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+
+    let clip1 = dir.path().join("clip1.mp4");
+    let clip2 = dir.path().join("clip2.mp4");
+    let green_ov = dir.path().join("green.mp4");
+    let leak_ov = dir.path().join("leak.mp4");
+    let scratch_ov = dir.path().join("scratch.mp4");
+    let pip_ov = dir.path().join("pip.mp4");
+    let out_mp4 = dir.path().join("final_short_drama.mp4");
+
+    synth_mp4_with_tone(&clip1, "0x203050", "360x640", 2.0, 440);
+    synth_mp4_with_tone(&clip2, "0x502030", "360x640", 2.0, 520);
+    synth_mp4_with_tone(&green_ov, "0x00FF00", "320x240", 1.2, 0);
+    synth_mp4_with_tone(&leak_ov, "0xFFAA33", "320x240", 1.2, 0);
+    synth_mp4_with_tone(&scratch_ov, "0xDDDDDD", "320x240", 1.2, 0);
+    synth_mp4_with_tone(&pip_ov, "0x22CCEE", "320x240", 1.2, 0);
+
+    let sfx_dir = dir.path().join("sfx");
+    let starter = synthesize_starter_sfx(&sfx_dir).unwrap();
+    let slap_sfx = starter[1].to_string_lossy().to_string();
+    let boom_bgm = starter[2].to_string_lossy().to_string();
+
+    // init
+    let init_res = run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "ep01",
+        "--preset",
+        "short-drama-9x16",
+    ]);
+    assert_eq!(init_res["name"], "ep01");
+    assert_eq!(init_res["width"], 1080);
+    assert_eq!(init_res["height"], 1920);
+
+    // Override canvas size to 360x640 for fast CI render while keeping 9:16 aspect
+    let mut raw: Value = serde_json::from_str(&fs::read_to_string(&proj_path).unwrap()).unwrap();
+    raw["canvas"]["width"] = serde_json::json!(360);
+    raw["canvas"]["height"] = serde_json::json!(640);
+    fs::write(&proj_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    // add-clip x2
+    let c1 = run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &clip1.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "2.0",
+    ]);
+    assert_eq!(c1["added_id"], "v1");
+
+    let c2 = run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &clip2.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "2.0",
+    ]);
+    assert_eq!(c2["added_id"], "v2");
+
+    // add-transition
+    let tr = run_cli_json(&[
+        "timeline",
+        "add-transition",
+        &proj,
+        "--after-index",
+        "0",
+        "--kind",
+        "glitch-slice",
+        "--duration",
+        "0.4",
+    ]);
+    assert_eq!(tr["added_id"], "tr1");
+
+    // add-overlay (pip, light-leak, film-scratch, chroma-key)
+    let ov1 = run_cli_json(&[
+        "timeline",
+        "add-overlay",
+        &proj,
+        "--source",
+        &pip_ov.to_string_lossy(),
+        "--kind",
+        "pip",
+        "--in",
+        "0.0",
+        "--out",
+        "1.0",
+        "--at",
+        "0.2",
+        "--x",
+        "0.6",
+        "--y",
+        "0.1",
+        "--width",
+        "0.3",
+        "--height",
+        "0.25",
+        "--opacity",
+        "0.9",
+        "--mute",
+    ]);
+    assert_eq!(ov1["added_id"], "ov1");
+
+    let ov2 = run_cli_json(&[
+        "timeline",
+        "add-overlay",
+        &proj,
+        "--source",
+        &leak_ov.to_string_lossy(),
+        "--kind",
+        "light-leak",
+        "--in",
+        "0.0",
+        "--out",
+        "1.0",
+        "--at",
+        "0.5",
+        "--opacity",
+        "0.45",
+        "--blend",
+        "screen",
+        "--mute",
+    ]);
+    assert_eq!(ov2["added_id"], "ov2");
+
+    let ov3 = run_cli_json(&[
+        "timeline",
+        "add-overlay",
+        &proj,
+        "--source",
+        &scratch_ov.to_string_lossy(),
+        "--kind",
+        "film-scratch",
+        "--in",
+        "0.0",
+        "--out",
+        "1.0",
+        "--at",
+        "1.0",
+        "--opacity",
+        "0.35",
+        "--blend",
+        "multiply",
+        "--mute",
+    ]);
+    assert_eq!(ov3["added_id"], "ov3");
+
+    let ov4 = run_cli_json(&[
+        "timeline",
+        "add-overlay",
+        &proj,
+        "--source",
+        &green_ov.to_string_lossy(),
+        "--kind",
+        "chroma-key",
+        "--in",
+        "0.0",
+        "--out",
+        "1.0",
+        "--at",
+        "1.4",
+        "--chroma-color",
+        "#00FF00",
+        "--chroma-similarity",
+        "0.30",
+        "--chroma-blend",
+        "0.10",
+        "--mute",
+    ]);
+    assert_eq!(ov4["added_id"], "ov4");
+
+    // add-keyframe on overlay & clip
+    run_cli_json(&[
+        "timeline",
+        "add-keyframe",
+        &proj,
+        "--id",
+        "ov1",
+        "--time",
+        "0.0",
+        "--property",
+        "opacity",
+        "--value",
+        "0.3",
+        "--easing",
+        "ease-in",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-keyframe",
+        &proj,
+        "--id",
+        "ov1",
+        "--time",
+        "0.8",
+        "--property",
+        "opacity",
+        "--value",
+        "0.95",
+        "--easing",
+        "ease-out",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-keyframe",
+        &proj,
+        "--id",
+        "v1",
+        "--time",
+        "0.0",
+        "--property",
+        "scale",
+        "--value",
+        "1.0",
+    ]);
+
+    // add-bgm + add-ducking
+    let bgm = run_cli_json(&[
+        "timeline",
+        "add-bgm",
+        &proj,
+        "--source",
+        &boom_bgm,
+        "--start",
+        "0.0",
+        "--end",
+        "3.6",
+        "--volume-db",
+        "-14",
+    ]);
+    assert_eq!(bgm["added_id"], "bgm1");
+
+    let duck = run_cli_json(&[
+        "timeline",
+        "add-ducking",
+        &proj,
+        "--target-bgm-id",
+        "bgm1",
+        "--sidechain",
+        "main",
+        "--threshold-db",
+        "-28",
+        "--ratio",
+        "6",
+        "--attack-ms",
+        "20",
+        "--release-ms",
+        "250",
+        "--depth-db",
+        "-12",
+    ]);
+    assert_eq!(duck["added_id"], "duck1");
+
+    // macro drama.slap_combo + atomic undo/redo verification
+    let slap = run_cli_json(&[
+        "timeline",
+        "macro",
+        &proj,
+        "--name",
+        "drama.slap_combo",
+        "--at",
+        "1.2",
+        "--sfx",
+        &slap_sfx,
+        "--hit-point",
+        "0.05",
+        "--text",
+        "How **dare** you!",
+    ]);
+    assert_eq!(slap["macro_name"], "drama.slap_combo");
+    assert_eq!(slap["created_ids"].as_array().unwrap().len(), 5);
+    assert_eq!(slap["timeline"]["effect_count"], 3);
+
+    // Single undo reverts entire slap_combo atomically
+    let undone = run_cli_json(&["timeline", "undo", &proj]);
+    assert_eq!(undone["effect_count"], 0);
+    // Redo restores all 5 items
+    let redone = run_cli_json(&["timeline", "redo", &proj]);
+    assert_eq!(redone["effect_count"], 3);
+
+    // macro drama.flashback
+    let flashback = run_cli_json(&[
+        "timeline",
+        "macro",
+        &proj,
+        "--name",
+        "drama.flashback",
+        "--start",
+        "2.2",
+        "--end",
+        "3.4",
+    ]);
+    assert_eq!(flashback["macro_name"], "drama.flashback");
+    assert_eq!(flashback["created_ids"].as_array().unwrap().len(), 3);
+
+    // Extended add-fx variants
+    run_cli_json(&[
+        "timeline",
+        "add-fx",
+        &proj,
+        "--kind",
+        "flash-red",
+        "--start",
+        "0.4",
+        "--duration",
+        "0.15",
+        "--opacity",
+        "0.7",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-fx",
+        &proj,
+        "--kind",
+        "chromatic-aberration",
+        "--start",
+        "0.8",
+        "--duration",
+        "0.25",
+        "--intensity",
+        "6",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-fx",
+        &proj,
+        "--kind",
+        "blur",
+        "--start",
+        "2.0",
+        "--duration",
+        "0.2",
+        "--radius",
+        "4",
+    ]);
+
+    // add-vector (all 3 kinds)
+    run_cli_json(&[
+        "timeline",
+        "add-vector",
+        &proj,
+        "--kind",
+        "wechat-popup",
+        "--start",
+        "0.1",
+        "--end",
+        "1.2",
+        "--sender",
+        "Boss",
+        "--message",
+        "Meet me now.",
+        "--theme",
+        "dark",
+        "--unread",
+        "3",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-vector",
+        &proj,
+        "--kind",
+        "character-nameplate",
+        "--start",
+        "0.5",
+        "--end",
+        "1.8",
+        "--character",
+        "Lin Mo",
+        "--role",
+        "CEO",
+        "--align",
+        "left",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-vector",
+        &proj,
+        "--kind",
+        "fancy-caption",
+        "--start",
+        "1.8",
+        "--end",
+        "3.2",
+        "--text",
+        "SHOCKING **TRUTH**",
+        "--preset",
+        "gold-impact",
+        "--font-size",
+        "48",
+        "--position",
+        "bottom",
+    ]);
+
+    let insp = run_cli_json(&["inspect", &proj]);
+    assert_eq!(insp["video_clip_count"], 2);
+    assert_eq!(insp["overlay_count"], 4);
+    assert_eq!(insp["transition_count"], 1);
+    assert_eq!(insp["ducking_count"], 1);
+    assert_eq!(insp["vector_overlay_count"], 3);
+
+    // render + ffprobe verification
+    let rendered = run_cli_json(&[
+        "render",
+        &proj,
+        "--out",
+        &out_mp4.to_string_lossy(),
+        "--crf",
+        "28",
+        "--preset",
+        "ultrafast",
+        "--backend",
+        "auto",
+    ]);
+    assert!(out_mp4.is_file());
+    assert_eq!(rendered["overlays_rendered"], 4);
+    assert_eq!(rendered["transitions_rendered"], 1);
+    assert_eq!(rendered["vector_overlays_rendered"], 3);
+
+    let probed = probe_media(&out_mp4).unwrap();
+    assert_eq!(probed.width, Some(360));
+    assert_eq!(probed.height, Some(640));
+    assert!(probed.has_audio);
+    assert!(
+        (probed.duration_sec - 3.6).abs() < 0.35,
+        "expected ~3.6s duration with 0.4s transition overlap, got {}",
+        probed.duration_sec
+    );
+
+    // Also verify `--backend gpu` works end-to-end via CLI
+    let out_gpu_mp4 = dir.path().join("final_gpu.mp4");
+    let rendered_gpu = run_cli_json(&[
+        "render",
+        &proj,
+        "--out",
+        &out_gpu_mp4.to_string_lossy(),
+        "--crf",
+        "28",
+        "--preset",
+        "ultrafast",
+        "--backend",
+        "gpu",
+    ]);
+    assert!(out_gpu_mp4.is_file());
+    assert_eq!(rendered_gpu["backend_used"], "gpu");
+    let probed_gpu = probe_media(&out_gpu_mp4).unwrap();
+    assert_eq!(probed_gpu.width, Some(360));
+    assert_eq!(probed_gpu.height, Some(640));
+    assert!(probed_gpu.has_audio);
+}
+
+#[test]
+fn cli_asr_and_autocut_silence_and_scenes() {
+    let dir = TempDir::new().unwrap();
+    let media = dir.path().join("two_scenes.mp4");
+    synth_two_scene_video_with_silence(&media);
+
+    let proj_path = dir.path().join("autocut.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    let asr_out = dir.path().join("transcript.json");
+
+    run_cli_json(&["init", &proj, "--name", "autocut"]);
+
+    let asr = run_cli_json(&[
+        "asr",
+        "transcribe",
+        &media.to_string_lossy(),
+        "--backend",
+        "mock",
+        "--out",
+        &asr_out.to_string_lossy(),
+        "--apply-to",
+        &proj,
+        "--style",
+        "punch",
+        "--position",
+        "bottom",
+    ]);
+    assert_eq!(asr["backend"], "mock");
+    assert!(asr_out.is_file());
+    assert!(!asr["applied_subtitle_ids"].as_array().unwrap().is_empty());
+
+    let srt_path = dir.path().join("subs.srt");
+    fs::write(
+        &srt_path,
+        "1\n00:00:00,100 --> 00:00:00,900\nImported line one\n",
+    )
+    .unwrap();
+    let imported = run_cli_json(&[
+        "asr",
+        "transcribe",
+        &media.to_string_lossy(),
+        "--backend",
+        "import",
+        "--transcript",
+        &srt_path.to_string_lossy(),
+    ]);
+    assert_eq!(imported["backend"], "import");
+    assert_eq!(imported["segments"][0]["text"], "Imported line one");
+
+    let sil = run_cli_json(&[
+        "auto-cut",
+        "silence",
+        &media.to_string_lossy(),
+        "--noise-db",
+        "-35",
+        "--min-silence",
+        "0.35",
+        "--padding",
+        "0.05",
+    ]);
+    assert!(sil["speech_segments"].as_array().unwrap().len() >= 2);
+
+    let scenes = run_cli_json(&[
+        "auto-cut",
+        "scenes",
+        &media.to_string_lossy(),
+        "--threshold",
+        "0.25",
+        "--apply-to",
+        &proj,
+    ]);
+    assert!(!scenes["cuts_sec"].as_array().unwrap().is_empty());
+    assert!(scenes["added_ids"].as_array().unwrap().len() >= 2);
+    assert!(scenes["timeline"]["video_clip_count"].as_u64().unwrap() >= 2);
+}
+
+#[test]
+fn cli_asset_split_variations_lufs_and_hit_point() {
+    let dir = TempDir::new().unwrap();
+    let sr = 48_000_u32;
+    let mut samples = Vec::new();
+    let gap = vec![0_i16; (sr as f64 * 0.4) as usize];
+    for freq in [220.0_f64, 440.0, 660.0] {
+        samples.extend_from_slice(&gap);
+        let hit_len = (sr as f64 * 0.5) as usize;
+        for i in 0..hit_len {
+            let t = i as f64 / sr as f64;
+            let env = (1.0 - (i as f64 / hit_len as f64)).max(0.1);
+            samples.push(
+                ((2.0 * std::f64::consts::PI * freq * t).sin() * 0.35 * env * 32767.0) as i16,
+            );
+        }
+    }
+    samples.extend_from_slice(&gap);
+    let multi_wav = dir.path().join("multi.wav");
+    write_pcm16_wav(&multi_wav, sr, &samples);
+
+    let out_dir = dir.path().join("splits");
+    let res = run_cli_json(&[
+        "asset",
+        "split-variations",
+        &multi_wav.to_string_lossy(),
+        "--out-dir",
+        &out_dir.to_string_lossy(),
+        "--prefix",
+        "slap",
+        "--target-lufs",
+        "-14.0",
+        "--silence-db",
+        "-38.0",
+        "--min-silence",
+        "0.25",
+        "--min-hit-dur",
+        "0.05",
+    ]);
+
+    let vars = res["variations"].as_array().unwrap();
+    assert_eq!(vars.len(), 3, "expected 3 variations: {res}");
+    for v in vars {
+        let lufs = v["lufs_integrated"].as_f64().unwrap();
+        assert!(
+            (-15.5..=-12.5).contains(&lufs),
+            "expected -14 +/- 1.5 LUFS, got {lufs}"
+        );
+        let hit = v["hit_point_sec"].as_f64().unwrap();
+        assert!(hit > 0.0, "expected valid hit_point_sec > 0, got {hit}");
+    }
+
+    // Verify non-WAV (.flac) input decodes via ffmpeg before splitting
+    let multi_flac = dir.path().join("multi.flac");
+    let conv = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-i",
+            &multi_wav.to_string_lossy(),
+            &multi_flac.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffmpeg must run");
+    assert!(conv.status.success());
+
+    let flac_out_dir = dir.path().join("splits_flac");
+    let flac_res = run_cli_json(&[
+        "asset",
+        "split-variations",
+        &multi_flac.to_string_lossy(),
+        "--out-dir",
+        &flac_out_dir.to_string_lossy(),
+        "--prefix",
+        "flac_hit",
+    ]);
+    assert_eq!(flac_res["variations"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn cli_pack_install_http_cc0_accepts_and_non_redistributable_rejects() {
+    let dir = TempDir::new().unwrap();
+
+    // Build CC0 zip pack in memory
+    let wav_path = dir.path().join("tmp.wav");
+    write_pcm16_wav(&wav_path, 48_000, &vec![2500_i16; 2400]);
+    let wav_buf = fs::read(&wav_path).unwrap();
+    let cc0_pack_toml = r#"
+id = "cli-cc0-pack"
+name = "CLI CC0 Pack"
+version = "0.1.0"
+license = "cc0"
+author = "KumoPixel"
+"#;
+    let cc0_zip = build_zip_bytes(&[
+        ("pack.toml", cc0_pack_toml.as_bytes()),
+        ("sfx_ping.wav", &wav_buf),
+    ]);
+    let cc0_sha = sha256_hex(&cc0_zip);
+    let cc0_manifest = format!(
+        r#"
+id = "cli-cc0-pack"
+name = "CLI CC0 Pack"
+version = "0.1.0"
+license = "cc0"
+author = "KumoPixel"
+archive_url = "/packs/cli-cc0-pack.zip"
+sha256 = "{cc0_sha}"
+"#
+    );
+
+    let bad_manifest = r#"
+id = "blocked-commercial-pack"
+name = "Blocked Commercial Pack"
+version = "0.1.0"
+license = "proprietary-no-ai-train"
+redistribute_allowed = false
+archive_url = "/packs/cli-cc0-pack.zip"
+"#;
+
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let handle = thread::spawn(move || {
+        for _ in 0..3 {
+            let req = match server.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(Some(r)) => r,
+                _ => break,
+            };
+            match req.url() {
+                "/packs/cc0.toml" => {
+                    let resp = Response::from_string(cc0_manifest.clone())
+                        .with_status_code(StatusCode(200));
+                    let _ = req.respond(resp);
+                }
+                "/packs/cli-cc0-pack.zip" => {
+                    let resp =
+                        Response::from_data(cc0_zip.clone()).with_status_code(StatusCode(200));
+                    let _ = req.respond(resp);
+                }
+                "/packs/bad.toml" => {
+                    let resp =
+                        Response::from_string(bad_manifest).with_status_code(StatusCode(200));
+                    let _ = req.respond(resp);
+                }
+                _ => {
+                    let _ = req.respond(
+                        Response::from_string("not found").with_status_code(StatusCode(404)),
+                    );
+                }
+            }
+        }
+    });
+
+    let dest = dir.path().join("packs_dest");
+    let catalog = dir.path().join("catalog.json");
+
+    // CC0 install succeeds
+    let cc0_url = format!("{base_url}/packs/cc0.toml");
+    let installed = run_cli_json(&[
+        "pack",
+        "install",
+        &cc0_url,
+        "--dest",
+        &dest.to_string_lossy(),
+        "--catalog",
+        &catalog.to_string_lossy(),
+        "--tier",
+        "core",
+    ]);
+    assert_eq!(installed["pack_id"], "cli-cc0-pack");
+    assert_eq!(installed["imported_count"], 1);
+    assert!(dest.join("cli-cc0-pack").join("pack.toml").is_file());
+    assert!(catalog.is_file());
+
+    // Non-redistributable pack is rejected with non-zero exit & zero files written
+    let bad_url = format!("{base_url}/packs/bad.toml");
+    let bad_out = run_cli(&[
+        "--json",
+        "pack",
+        "install",
+        &bad_url,
+        "--dest",
+        &dest.to_string_lossy(),
+    ]);
+    assert!(
+        !bad_out.status.success(),
+        "expected non-redistributable pack to fail"
+    );
+    assert!(!dest.join("blocked-commercial-pack").exists());
+
+    handle.join().unwrap();
+}
+
+#[test]
+fn cli_preview_state_seek_marker_and_ui_notify_roundtrip() {
+    let dir = TempDir::new().unwrap();
+    let proj_path = dir.path().join("collab.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+
+    run_cli_json(&["init", &proj, "--name", "collab"]);
+
+    // Spin up lightweight tiny_http server pretending to be the Tauri UI control bridge
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let control_url = format!("http://{addr}");
+
+    let mut pv = kumocut_timeline::load_or_init_preview_state(&proj_path, 30.0).unwrap();
+    pv.ui_control_url = Some(control_url);
+    save_preview_state(&proj_path, &pv).unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+    let handle = thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok(Some(req)) = server.recv_timeout(std::time::Duration::from_secs(5)) {
+                if req.url() == "/notify" {
+                    hits_clone.fetch_add(1, Ordering::SeqCst);
+                }
+                let hdr = Header::from_bytes("Content-Type", "application/json").unwrap();
+                let _ = req.respond(Response::from_string(r#"{"ok":true}"#).with_header(hdr));
+            }
+        }
+    });
+
+    // 1. Add marker via CLI -> bumps revision & notifies UI
+    let marker = run_cli_json(&[
+        "timeline",
+        "add-marker",
+        &proj,
+        "--at",
+        "1.5",
+        "--label",
+        "Slap impact beat",
+        "--author",
+        "ai",
+        "--color",
+        "#FF4444",
+        "--note",
+        "Peak frame",
+    ]);
+    assert_eq!(marker["added_id"], "m1");
+
+    // 2. Seek via CLI -> updates playhead, sets actor = "cli", & notifies UI
+    let seek = run_cli_json(&["preview", "seek", &proj, "--frame", "45"]);
+    assert_eq!(seek["playhead_frame"], 45);
+    assert!((seek["playhead_sec"].as_f64().unwrap() - 1.5).abs() < 1e-6);
+    assert_eq!(seek["last_updated_by"], "cli");
+    assert_eq!(seek["revision"], 2);
+
+    handle.join().unwrap();
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    // 3. Read preview state via CLI
+    let state = run_cli_json(&["preview", "state", &proj]);
+    assert_eq!(state["revision"], 2);
+    assert_eq!(state["playhead_frame"], 45);
+    let markers = state["markers"].as_array().unwrap();
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0]["label"], "Slap impact beat");
+    assert_eq!(markers[0]["author"], "ai");
+
+    let persisted = load_preview_state(&proj_path).unwrap().unwrap();
+    assert_eq!(persisted.revision, 2);
+}
+
+#[test]
+fn cli_concurrent_add_marker_and_seek_preserves_all_markers() {
+    let dir = TempDir::new().unwrap();
+    let proj_path = dir.path().join("concurrent.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+
+    run_cli_json(&["init", &proj, "--name", "concurrent"]);
+
+    const WORKER_COUNT: usize = 6;
+    let barrier = Arc::new(std::sync::Barrier::new(WORKER_COUNT + 2));
+
+    let mut handles = Vec::with_capacity(WORKER_COUNT + 2);
+    for i in 0..WORKER_COUNT {
+        let proj_clone = proj.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let at = format!("{:.2}", 0.5 + (i as f64) * 0.25);
+            let label = format!("marker-{i}");
+            let res = run_cli_json(&[
+                "timeline",
+                "add-marker",
+                &proj_clone,
+                "--at",
+                &at,
+                "--label",
+                &label,
+            ]);
+            assert!(res["added_id"].as_str().unwrap().starts_with('m'));
+        }));
+    }
+
+    for j in 0..2 {
+        let proj_clone = proj.clone();
+        let b = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            b.wait();
+            let frame = format!("{}", 15 * (j + 1));
+            let res = run_cli_json(&["preview", "seek", &proj_clone, "--frame", &frame]);
+            assert_eq!(res["last_updated_by"], "cli");
+        }));
+    }
+
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let insp = run_cli_json(&["inspect", &proj]);
+    assert_eq!(
+        insp["marker_count"], WORKER_COUNT,
+        "expected all {WORKER_COUNT} concurrent markers without lost updates: {insp}"
+    );
+    let markers = insp["markers"].as_array().unwrap();
+    for i in 0..WORKER_COUNT {
+        let expected = format!("marker-{i}");
+        assert!(
+            markers.iter().any(|m| m["label"] == expected),
+            "missing concurrent marker {expected} in {markers:?}"
+        );
+    }
+
+    let pv = load_preview_state(&proj_path).unwrap().unwrap();
+    assert_eq!(pv.revision, (WORKER_COUNT + 2) as u64);
+}

@@ -1,17 +1,31 @@
-use std::io::{self, BufRead, Write};
-use std::path::Path;
+use std::io::{self, BufRead, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use serde_json::{Value, json};
+use tempfile::TempDir;
 
-use kumocut_assets::{AssetCatalog, AssetQuery, AssetTier, AssetType, analyze_wav};
+use kumocut_assets::{
+    AssetCatalog, AssetQuery, AssetTier, AssetType, SplitVariationsOptions, analyze_wav,
+    install_pack_from_source, split_audio_variations,
+};
 use kumocut_render::{
-    ContactSheetOptions, RenderOptions, audit_audio, generate_contact_sheet, probe_media,
-    render_project,
+    AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions, MockAsrBackend,
+    OpenAiWhisperHttpBackend, RenderBackend, RenderOptions, TranscriptImportBackend,
+    WhisperCliBackend, apply_transcript_to_project, audit_audio, auto_cut_into_project,
+    detect_scene_cuts, detect_silence_gaps, ensure_ffmpeg, generate_contact_sheet, probe_media,
+    render_project, transcribe_media,
 };
 use kumocut_timeline::{
-    EffectKind, FitMode, LutConfig, ProjectPreset, SubtitlePosition, SubtitleStyle,
-    TimelineProject, load_project, push_undo_snapshot, redo, save_project, undo,
+    BlendMode, ChromaKeyConfig, DuckingParams, EasingKind, EffectKind, FancyCaptionPreset, FitMode,
+    Keyframe, KeyframeProperty, LutConfig, MacroParams, NameplateAlign, OverlayKind, OverlayParams,
+    ProjectPreset, SidechainSource, SubtitlePosition, SubtitleStyle, TimelineError,
+    TimelineProject, TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro,
+    load_or_init_preview_state, load_project, mutate_preview_state_locked, push_undo_snapshot,
+    redo, save_project, touch_preview_state, undo, with_project_lock,
 };
 
 pub fn run_stdio_server() -> Result<()> {
@@ -133,6 +147,67 @@ fn write_json_line<W: Write>(writer: &mut W, value: &Value) -> Result<()> {
     Ok(())
 }
 
+pub fn notify_preview_updated(
+    project_path: &Path,
+    actor: &str,
+) -> Result<kumocut_timeline::PreviewState> {
+    let state = touch_preview_state(project_path, actor)?;
+    if let Some(ref url) = state.ui_control_url {
+        send_ui_notify(url);
+    }
+    Ok(state)
+}
+
+fn send_ui_notify(ui_control_url: &str) {
+    let trimmed = ui_control_url.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let without_scheme = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed);
+    let (host_port, path_part) = match without_scheme.find('/') {
+        Some(idx) => (&without_scheme[..idx], &without_scheme[idx..]),
+        None => (without_scheme, ""),
+    };
+    if host_port.is_empty() {
+        return;
+    }
+    let notify_path = if path_part.ends_with("/notify") {
+        path_part.to_string()
+    } else {
+        let base = path_part.trim_end_matches('/');
+        if base.is_empty() {
+            "/notify".to_string()
+        } else {
+            format!("{base}/notify")
+        }
+    };
+
+    let timeout = Duration::from_millis(150);
+    let Ok(addrs) = host_port.to_socket_addrs() else {
+        return;
+    };
+    for addr in addrs {
+        if let Ok(mut stream) = TcpStream::connect_timeout(&addr, timeout) {
+            let _ = stream.set_write_timeout(Some(timeout));
+            let _ = stream.set_read_timeout(Some(timeout));
+            let body = "{}";
+            let req = format!(
+                "POST {notify_path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            if stream.write_all(req.as_bytes()).is_ok() {
+                let _ = stream.flush();
+                let mut buf = [0_u8; 64];
+                let _ = stream.read(&mut buf);
+            }
+            break;
+        }
+    }
+}
+
 fn req_str<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
@@ -145,12 +220,23 @@ fn req_f64(args: &Value, key: &str) -> Result<f64> {
         .ok_or_else(|| anyhow!("missing required number argument '{key}'"))
 }
 
+fn req_usize(args: &Value, key: &str) -> Result<usize> {
+    args.get(key)
+        .and_then(Value::as_u64)
+        .map(|v| v as usize)
+        .ok_or_else(|| anyhow!("missing required integer argument '{key}'"))
+}
+
 fn opt_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(Value::as_str)
 }
 
 fn opt_f64(args: &Value, key: &str) -> Option<f64> {
     args.get(key).and_then(Value::as_f64)
+}
+
+fn opt_u64(args: &Value, key: &str) -> Option<u64> {
+    args.get(key).and_then(Value::as_u64)
 }
 
 fn opt_bool(args: &Value, key: &str, default: bool) -> bool {
@@ -219,18 +305,203 @@ fn parse_asset_tier(raw: &str) -> Result<AssetTier> {
     }
 }
 
+fn parse_overlay_kind(raw: Option<&str>) -> Result<OverlayKind> {
+    match raw.unwrap_or("pip") {
+        "pip" => Ok(OverlayKind::Pip),
+        "light_leak" | "light-leak" => Ok(OverlayKind::LightLeak),
+        "film_scratch" | "film-scratch" => Ok(OverlayKind::FilmScratch),
+        "chroma_key" | "chroma-key" => Ok(OverlayKind::ChromaKey),
+        "video_overlay" | "video-overlay" => Ok(OverlayKind::VideoOverlay),
+        other => Err(anyhow!("unknown overlay kind: {other}")),
+    }
+}
+
+fn parse_blend_mode(raw: Option<&str>) -> Result<BlendMode> {
+    match raw.unwrap_or("normal") {
+        "normal" => Ok(BlendMode::Normal),
+        "screen" => Ok(BlendMode::Screen),
+        "add" => Ok(BlendMode::Add),
+        "multiply" => Ok(BlendMode::Multiply),
+        "overlay" => Ok(BlendMode::Overlay),
+        other => Err(anyhow!("unknown blend_mode: {other}")),
+    }
+}
+
+fn parse_keyframe_property(raw: &str) -> Result<KeyframeProperty> {
+    match raw {
+        "x" => Ok(KeyframeProperty::X),
+        "y" => Ok(KeyframeProperty::Y),
+        "scale" => Ok(KeyframeProperty::Scale),
+        "opacity" => Ok(KeyframeProperty::Opacity),
+        "rotation_deg" | "rotation-deg" => Ok(KeyframeProperty::RotationDeg),
+        "volume_db" | "volume-db" => Ok(KeyframeProperty::VolumeDb),
+        other => Err(anyhow!("unknown keyframe property: {other}")),
+    }
+}
+
+fn parse_easing(raw: Option<&str>) -> Result<EasingKind> {
+    match raw.unwrap_or("linear") {
+        "linear" => Ok(EasingKind::Linear),
+        "ease_in" | "ease-in" => Ok(EasingKind::EaseIn),
+        "ease_out" | "ease-out" => Ok(EasingKind::EaseOut),
+        "ease_in_out" | "ease-in-out" => Ok(EasingKind::EaseInOut),
+        other => Err(anyhow!("unknown easing: {other}")),
+    }
+}
+
+fn parse_transition_kind(raw: &str) -> Result<TransitionKind> {
+    match raw {
+        "crossfade" => Ok(TransitionKind::Crossfade),
+        "wipe_left" | "wipe-left" => Ok(TransitionKind::WipeLeft),
+        "wipe_right" | "wipe-right" => Ok(TransitionKind::WipeRight),
+        "wipe_up" | "wipe-up" => Ok(TransitionKind::WipeUp),
+        "wipe_down" | "wipe-down" => Ok(TransitionKind::WipeDown),
+        "slide_left" | "slide-left" => Ok(TransitionKind::SlideLeft),
+        "slide_right" | "slide-right" => Ok(TransitionKind::SlideRight),
+        "zoom_in" | "zoom-in" => Ok(TransitionKind::ZoomIn),
+        "radial_wipe" | "radial-wipe" => Ok(TransitionKind::RadialWipe),
+        "circle_open" | "circle-open" => Ok(TransitionKind::CircleOpen),
+        "circle_close" | "circle-close" => Ok(TransitionKind::CircleClose),
+        "pixelize" => Ok(TransitionKind::Pixelize),
+        "directional_blur" | "directional-blur" => Ok(TransitionKind::DirectionalBlur),
+        "glitch_slice" | "glitch-slice" => Ok(TransitionKind::GlitchSlice),
+        "flash_cut" | "flash-cut" => Ok(TransitionKind::FlashCut),
+        "burn_black" | "burn-black" => Ok(TransitionKind::BurnBlack),
+        "dreamy_dissolve" | "dreamy-dissolve" => Ok(TransitionKind::DreamyDissolve),
+        "spin_swirl" | "spin-swirl" => Ok(TransitionKind::SpinSwirl),
+        other => Err(anyhow!("unknown transition kind: {other}")),
+    }
+}
+
+fn parse_wechat_theme(raw: Option<&str>) -> Result<WeChatTheme> {
+    match raw.unwrap_or("light") {
+        "light" => Ok(WeChatTheme::Light),
+        "dark" => Ok(WeChatTheme::Dark),
+        other => Err(anyhow!("unknown wechat theme: {other}")),
+    }
+}
+
+fn parse_nameplate_align(raw: Option<&str>) -> Result<NameplateAlign> {
+    match raw.unwrap_or("left") {
+        "left" => Ok(NameplateAlign::Left),
+        "right" => Ok(NameplateAlign::Right),
+        other => Err(anyhow!("unknown nameplate align: {other}")),
+    }
+}
+
+fn parse_fancy_caption_preset(raw: Option<&str>) -> Result<FancyCaptionPreset> {
+    match raw.unwrap_or("gold_impact") {
+        "gold_impact" | "gold-impact" => Ok(FancyCaptionPreset::GoldImpact),
+        "neon_shock" | "neon-shock" => Ok(FancyCaptionPreset::NeonShock),
+        "sweet_pink" | "sweet-pink" => Ok(FancyCaptionPreset::SweetPink),
+        "danger_red" | "danger-red" => Ok(FancyCaptionPreset::DangerRed),
+        other => Err(anyhow!("unknown fancy caption preset: {other}")),
+    }
+}
+
+fn parse_auto_cut_mode(raw: &str) -> Result<AutoCutMode> {
+    match raw {
+        "silence" => Ok(AutoCutMode::Silence),
+        "scenes" => Ok(AutoCutMode::Scenes),
+        other => Err(anyhow!("unknown auto-cut mode: {other}")),
+    }
+}
+
+fn parse_render_backend(raw: Option<&str>) -> Result<RenderBackend> {
+    match raw.unwrap_or("auto") {
+        "auto" => Ok(RenderBackend::Auto),
+        "ffmpeg" => Ok(RenderBackend::Ffmpeg),
+        "gpu" => Ok(RenderBackend::Gpu),
+        other => Err(anyhow!("unknown render backend: {other}")),
+    }
+}
+
+fn parse_sidechain_source(args: &Value) -> Result<SidechainSource> {
+    if let Some(track_id) = opt_str(args, "sidechain_track_id").filter(|s| !s.trim().is_empty()) {
+        return Ok(SidechainSource::TrackId {
+            id: track_id.to_string(),
+        });
+    }
+    let Some(val) = args.get("sidechain_source") else {
+        return Ok(SidechainSource::MainDialogue);
+    };
+    if val.is_null() {
+        return Ok(SidechainSource::MainDialogue);
+    }
+    if let Some(s) = val.as_str() {
+        return match s {
+            "" | "main_dialogue" | "main-dialogue" | "dialogue" => {
+                Ok(SidechainSource::MainDialogue)
+            }
+            _ if s.starts_with("track_id:") => Ok(SidechainSource::TrackId {
+                id: s.trim_start_matches("track_id:").to_string(),
+            }),
+            _ if s.starts_with("track:") => Ok(SidechainSource::TrackId {
+                id: s.trim_start_matches("track:").to_string(),
+            }),
+            other => Ok(SidechainSource::TrackId {
+                id: other.to_string(),
+            }),
+        };
+    }
+    serde_json::from_value(val.clone()).context("invalid sidechain_source object")
+}
+
 fn mutate_project<F, R>(project_path: &Path, f: F) -> Result<(R, Value)>
 where
     F: FnOnce(&mut TimelineProject) -> Result<R>,
 {
-    let mut project = load_project(project_path)
-        .with_context(|| format!("failed to load project {}", project_path.display()))?;
-    let before = project.clone();
-    let result = f(&mut project)?;
-    push_undo_snapshot(project_path, &before)?;
-    save_project(project_path, &project)?;
-    let inspection = serde_json::to_value(project.inspect())?;
-    Ok((result, inspection))
+    let mut closure_err: Option<anyhow::Error> = None;
+    let locked_res = with_project_lock(project_path, || {
+        let mut project = load_project(project_path)?;
+        let before = project.clone();
+        let result = match f(&mut project) {
+            Ok(r) => r,
+            Err(e) => {
+                closure_err = Some(e);
+                return Err(TimelineError::InvalidParam(
+                    "inner mutation error".to_string(),
+                ));
+            }
+        };
+        push_undo_snapshot(project_path, &before)?;
+        save_project(project_path, &project)?;
+        let preview = touch_preview_state(project_path, "mcp")?;
+        Ok((result, project.inspect(), preview.ui_control_url))
+    });
+    if let Some(err) = closure_err {
+        return Err(err);
+    }
+    let (result, inspection, ui_control_url) = locked_res
+        .with_context(|| format!("failed to mutate project {}", project_path.display()))?;
+    if let Some(ref url) = ui_control_url {
+        send_ui_notify(url);
+    }
+    Ok((result, serde_json::to_value(inspection)?))
+}
+
+fn convert_audio_to_wav(input: &Path, out_wav: &Path) -> Result<()> {
+    ensure_ffmpeg().map_err(|e| anyhow!("{e}"))?;
+    let output = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-i",
+            &input.to_string_lossy(),
+            "-c:a",
+            "pcm_s16le",
+            &out_wav.to_string_lossy(),
+        ])
+        .output()
+        .context("failed to execute ffmpeg for audio conversion")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(anyhow!(
+            "ffmpeg conversion to WAV failed for {}: {}",
+            input.display(),
+            stderr.trim()
+        ));
+    }
+    Ok(())
 }
 
 fn call_tool(name: &str, args: &Value) -> Result<Value> {
@@ -337,12 +608,35 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                     duration_sec,
                     opacity: opt_f64(args, "opacity").unwrap_or(0.85) as f32,
                 },
+                "flash_red" | "flash-red" => EffectKind::FlashRed {
+                    duration_sec,
+                    opacity: opt_f64(args, "opacity").unwrap_or(0.85) as f32,
+                },
                 "shake" => EffectKind::Shake {
                     duration_sec,
                     intensity: opt_f64(args, "intensity").unwrap_or(12.0) as f32,
                 },
                 "fade_in" | "fade-in" => EffectKind::FadeIn { duration_sec },
                 "fade_out" | "fade-out" => EffectKind::FadeOut { duration_sec },
+                "zoom_punch" | "zoom-punch" => EffectKind::ZoomPunch {
+                    duration_sec,
+                    scale: opt_f64(args, "scale").unwrap_or(1.18) as f32,
+                },
+                "vignette" => EffectKind::Vignette {
+                    duration_sec,
+                    intensity: opt_f64(args, "intensity").unwrap_or(0.5) as f32,
+                },
+                "chromatic_aberration" | "chromatic-aberration" => {
+                    EffectKind::ChromaticAberration {
+                        duration_sec,
+                        intensity: opt_f64(args, "intensity").unwrap_or(8.0) as f32,
+                    }
+                }
+                "grayscale" => EffectKind::Grayscale { duration_sec },
+                "blur" => EffectKind::Blur {
+                    duration_sec,
+                    radius: opt_f64(args, "radius").unwrap_or(6.0) as f32,
+                },
                 other => return Err(anyhow!("unknown effect kind: {other}")),
             };
             let (id, inspection) =
@@ -368,13 +662,454 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
         }
         "timeline_undo" => {
             let project_path = Path::new(req_str(args, "project")?);
-            let project = undo(project_path)?;
-            Ok(serde_json::to_value(project.inspect())?)
+            let (inspection, ui_control_url) = with_project_lock(project_path, || {
+                let project = undo(project_path)?;
+                let preview = touch_preview_state(project_path, "mcp")?;
+                Ok((project.inspect(), preview.ui_control_url))
+            })?;
+            if let Some(ref url) = ui_control_url {
+                send_ui_notify(url);
+            }
+            Ok(serde_json::to_value(inspection)?)
         }
         "timeline_redo" => {
             let project_path = Path::new(req_str(args, "project")?);
-            let project = redo(project_path)?;
-            Ok(serde_json::to_value(project.inspect())?)
+            let (inspection, ui_control_url) = with_project_lock(project_path, || {
+                let project = redo(project_path)?;
+                let preview = touch_preview_state(project_path, "mcp")?;
+                Ok((project.inspect(), preview.ui_control_url))
+            })?;
+            if let Some(ref url) = ui_control_url {
+                send_ui_notify(url);
+            }
+            Ok(serde_json::to_value(inspection)?)
+        }
+        "timeline_add_overlay" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let source = req_str(args, "source")?.to_string();
+            let kind = parse_overlay_kind(opt_str(args, "kind"))?;
+            let in_sec = req_f64(args, "in_sec")?;
+            let out_sec = req_f64(args, "out_sec")?;
+            let timeline_start_sec = opt_f64(args, "timeline_start_sec")
+                .or_else(|| opt_f64(args, "at_sec"))
+                .unwrap_or(0.0);
+            let x = opt_f64(args, "x").unwrap_or(0.0);
+            let y = opt_f64(args, "y").unwrap_or(0.0);
+            let width = opt_f64(args, "width").unwrap_or(1.0);
+            let height = opt_f64(args, "height").unwrap_or(1.0);
+            let opacity = opt_f64(args, "opacity").unwrap_or(1.0) as f32;
+            let blend_mode = parse_blend_mode(opt_str(args, "blend_mode"))?;
+            let volume = opt_f64(args, "volume").unwrap_or(1.0) as f32;
+            let mute = opt_bool(args, "mute", true);
+
+            let chroma_key = if let Some(ck_val) = args.get("chroma_key").filter(|v| !v.is_null()) {
+                Some(serde_json::from_value::<ChromaKeyConfig>(ck_val.clone())?)
+            } else if let Some(color) = opt_str(args, "chroma_color") {
+                Some(ChromaKeyConfig {
+                    color: color.to_string(),
+                    similarity: opt_f64(args, "chroma_similarity").unwrap_or(0.25) as f32,
+                    blend: opt_f64(args, "chroma_blend").unwrap_or(0.10) as f32,
+                })
+            } else if kind == OverlayKind::ChromaKey {
+                Some(ChromaKeyConfig {
+                    color: "#00FF00".to_string(),
+                    similarity: opt_f64(args, "chroma_similarity").unwrap_or(0.25) as f32,
+                    blend: opt_f64(args, "chroma_blend").unwrap_or(0.10) as f32,
+                })
+            } else {
+                None
+            };
+
+            let params = OverlayParams {
+                source,
+                kind,
+                in_sec,
+                out_sec,
+                timeline_start_sec,
+                x,
+                y,
+                width,
+                height,
+                opacity,
+                blend_mode,
+                chroma_key,
+                volume,
+                mute,
+            };
+            let (id, inspection) = mutate_project(project_path, |p| Ok(p.add_overlay(params)?))?;
+            Ok(json!({ "added_id": id, "timeline": inspection }))
+        }
+        "timeline_add_keyframe" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let target_id = opt_str(args, "id")
+                .or_else(|| opt_str(args, "target_id"))
+                .ok_or_else(|| anyhow!("missing required string argument 'id'"))?;
+            let time_sec = req_f64(args, "time_sec")?;
+            let property = parse_keyframe_property(req_str(args, "property")?)?;
+            let value = req_f64(args, "value")?;
+            let easing = parse_easing(opt_str(args, "easing"))?;
+            let kf = Keyframe {
+                time_sec,
+                property,
+                value,
+                easing,
+            };
+            let (_, inspection) = mutate_project(project_path, |p| {
+                p.add_keyframe(target_id, kf)?;
+                Ok(())
+            })?;
+            Ok(json!({ "id": target_id, "timeline": inspection }))
+        }
+        "timeline_add_transition" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let after_clip_index = req_usize(args, "after_clip_index")?;
+            let kind = parse_transition_kind(req_str(args, "kind")?)?;
+            let duration_sec = req_f64(args, "duration_sec")?;
+            let (id, inspection) = mutate_project(project_path, |p| {
+                Ok(p.add_transition(after_clip_index, kind, duration_sec)?)
+            })?;
+            Ok(json!({ "added_id": id, "timeline": inspection }))
+        }
+        "timeline_add_ducking" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let target_bgm_id = opt_str(args, "target_bgm_id").map(ToString::to_string);
+            let sidechain_source = parse_sidechain_source(args)?;
+            let threshold_db = opt_f64(args, "threshold_db").unwrap_or(-28.0) as f32;
+            let ratio = opt_f64(args, "ratio").unwrap_or(6.0) as f32;
+            let attack_ms = opt_f64(args, "attack_ms").unwrap_or(20.0);
+            let release_ms = opt_f64(args, "release_ms").unwrap_or(250.0);
+            let duck_depth_db = opt_f64(args, "duck_depth_db").unwrap_or(-12.0) as f32;
+            let params = DuckingParams {
+                target_bgm_id,
+                sidechain_source,
+                threshold_db,
+                ratio,
+                attack_ms,
+                release_ms,
+                duck_depth_db,
+            };
+            let (id, inspection) = mutate_project(project_path, |p| Ok(p.add_ducking(params)?))?;
+            Ok(json!({ "added_id": id, "timeline": inspection }))
+        }
+        "timeline_apply_macro" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let macro_name = opt_str(args, "macro_name")
+                .or_else(|| opt_str(args, "name"))
+                .ok_or_else(|| anyhow!("missing required string argument 'macro_name'"))?;
+            let params: MacroParams = if let Some(nested) = args.get("params") {
+                serde_json::from_value(nested.clone()).context("invalid macro params")?
+            } else {
+                serde_json::from_value(args.clone()).context("invalid macro params")?
+            };
+            let (res, inspection) =
+                mutate_project(project_path, |p| Ok(apply_macro(p, macro_name, &params)?))?;
+            Ok(json!({
+                "macro_name": res.macro_name,
+                "created_ids": res.created_ids,
+                "timeline": inspection
+            }))
+        }
+        "timeline_add_vector" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let kind_str = req_str(args, "kind")?;
+            let start_sec = req_f64(args, "start_sec")?;
+            let end_sec = req_f64(args, "end_sec")?;
+            let x = opt_f64(args, "x").unwrap_or(0.5);
+            let y = opt_f64(args, "y").unwrap_or(0.5);
+
+            let kind = match kind_str {
+                "wechat_popup" | "wechat-popup" | "WeChatPopup" => {
+                    let sender = req_str(args, "sender")?.to_string();
+                    let message = opt_str(args, "message")
+                        .or_else(|| opt_str(args, "text"))
+                        .ok_or_else(|| anyhow!("missing required string argument 'message'"))?
+                        .to_string();
+                    VectorOverlayKind::WeChatPopup {
+                        sender,
+                        message,
+                        time_label: opt_str(args, "time_label").map(ToString::to_string),
+                        avatar_initials: opt_str(args, "avatar_initials").map(ToString::to_string),
+                        theme: parse_wechat_theme(opt_str(args, "theme"))?,
+                        unread_count: args
+                            .get("unread_count")
+                            .and_then(Value::as_u64)
+                            .map(|v| v as u32),
+                    }
+                }
+                "character_nameplate" | "character-nameplate" | "CharacterNameplate" => {
+                    let character_name = req_str(args, "character_name")?.to_string();
+                    let role_title = opt_str(args, "role_title").unwrap_or("").to_string();
+                    let accent_color = opt_str(args, "accent_color")
+                        .unwrap_or("#F59E0B")
+                        .to_string();
+                    let align = parse_nameplate_align(opt_str(args, "align"))?;
+                    VectorOverlayKind::CharacterNameplate {
+                        character_name,
+                        role_title,
+                        accent_color,
+                        align,
+                    }
+                }
+                "fancy_caption" | "fancy-caption" | "FancyCaption" => {
+                    let text = req_str(args, "text")?.to_string();
+                    let preset = parse_fancy_caption_preset(opt_str(args, "preset"))?;
+                    let font_size = opt_f64(args, "font_size").unwrap_or(64.0) as f32;
+                    let position = parse_subtitle_position(opt_str(args, "position"))?;
+                    VectorOverlayKind::FancyCaption {
+                        text,
+                        preset,
+                        font_size,
+                        position,
+                    }
+                }
+                other => return Err(anyhow!("unknown vector overlay kind: {other}")),
+            };
+
+            let (id, inspection) = mutate_project(project_path, |p| {
+                Ok(p.add_vector_overlay(start_sec, end_sec, x, y, kind)?)
+            })?;
+            Ok(json!({ "added_id": id, "timeline": inspection }))
+        }
+        "timeline_add_marker" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let time_sec = req_f64(args, "time_sec")?;
+            let label = req_str(args, "label")?;
+            let color = opt_str(args, "color").map(ToString::to_string);
+            let author = opt_str(args, "author").unwrap_or("ai");
+            let note = opt_str(args, "note").map(ToString::to_string);
+            let (id, inspection) = mutate_project(project_path, |p| {
+                Ok(p.add_marker(time_sec, label, color, author, note)?)
+            })?;
+            Ok(json!({ "added_id": id, "timeline": inspection }))
+        }
+        "asr_transcribe" => {
+            let media = Path::new(req_str(args, "media")?);
+            let backend_name = req_str(args, "backend")?;
+            let opts = AsrOptions {
+                language: opt_str(args, "language").map(ToString::to_string),
+                model: opt_str(args, "model").map(ToString::to_string),
+                prompt: opt_str(args, "prompt").map(ToString::to_string),
+                endpoint_url: opt_str(args, "endpoint_url").map(ToString::to_string),
+                api_key: opt_str(args, "api_key").map(ToString::to_string),
+                cli_bin: opt_str(args, "cli_bin").map(ToString::to_string),
+                transcript_path: opt_str(args, "transcript_path").map(PathBuf::from),
+            };
+
+            let backend: Box<dyn AsrBackend> = match backend_name {
+                "mock" => Box::new(MockAsrBackend::new()),
+                "openai-http" | "openai_http" => Box::new(OpenAiWhisperHttpBackend::new()),
+                "whisper-cli" | "whisper_cli" => Box::new(WhisperCliBackend::new()),
+                "import" => Box::new(TranscriptImportBackend::new()),
+                other => return Err(anyhow!("unknown ASR backend: {other}")),
+            };
+
+            let transcript = transcribe_media(media, backend.as_ref(), &opts)?;
+            let mut out = serde_json::to_value(&transcript)?;
+
+            if let Some(proj_str) = opt_str(args, "apply_to_project") {
+                let project_path = Path::new(proj_str);
+                let style = parse_subtitle_style(opt_str(args, "style"))?;
+                let position = parse_subtitle_position(opt_str(args, "position"))?;
+                let (applied_ids, inspection) = mutate_project(project_path, |p| {
+                    Ok(apply_transcript_to_project(
+                        p,
+                        &transcript,
+                        style,
+                        position,
+                    )?)
+                })?;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert(
+                        "applied_subtitle_ids".to_string(),
+                        serde_json::to_value(applied_ids)?,
+                    );
+                    obj.insert("timeline".to_string(), inspection);
+                }
+            }
+
+            Ok(out)
+        }
+        "media_detect_silence" => {
+            let media = Path::new(req_str(args, "media")?);
+            let noise_db = opt_f64(args, "noise_db").unwrap_or(-35.0);
+            let min_silence_sec = opt_f64(args, "min_silence_sec").unwrap_or(0.35);
+            let keep_padding_sec = opt_f64(args, "keep_padding_sec").unwrap_or(0.08);
+            Ok(serde_json::to_value(detect_silence_gaps(
+                media,
+                noise_db,
+                min_silence_sec,
+                keep_padding_sec,
+            )?)?)
+        }
+        "media_detect_scenes" => {
+            let media = Path::new(req_str(args, "media")?);
+            let threshold = opt_f64(args, "threshold").unwrap_or(0.30);
+            Ok(serde_json::to_value(detect_scene_cuts(media, threshold)?)?)
+        }
+        "timeline_auto_cut" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let media = Path::new(req_str(args, "media")?);
+            let mode = parse_auto_cut_mode(req_str(args, "mode")?)?;
+            let noise_db = opt_f64(args, "noise_db").unwrap_or(-35.0);
+            let min_silence_sec = opt_f64(args, "min_silence_sec").unwrap_or(0.35);
+            let keep_padding_sec = opt_f64(args, "keep_padding_sec").unwrap_or(0.08);
+            let scene_threshold = opt_f64(args, "scene_threshold")
+                .or_else(|| opt_f64(args, "threshold"))
+                .unwrap_or(0.30);
+            let volume = opt_f64(args, "volume").unwrap_or(1.0) as f32;
+            let mute = opt_bool(args, "mute", false);
+            let fit_mode = parse_fit_mode(opt_str(args, "fit_mode"))?;
+
+            let (added_ids, inspection) = mutate_project(project_path, |p| {
+                Ok(auto_cut_into_project(
+                    p,
+                    media,
+                    mode,
+                    noise_db,
+                    min_silence_sec,
+                    keep_padding_sec,
+                    scene_threshold,
+                    volume,
+                    mute,
+                    fit_mode,
+                )?)
+            })?;
+            Ok(json!({
+                "mode": mode,
+                "added_ids": added_ids,
+                "timeline": inspection
+            }))
+        }
+        "asset_split_variations" => {
+            let input_str = opt_str(args, "path")
+                .or_else(|| opt_str(args, "wav"))
+                .or_else(|| opt_str(args, "source"))
+                .ok_or_else(|| anyhow!("missing required string argument 'path'"))?;
+            let input_path = Path::new(input_str);
+            let out_dir = PathBuf::from(req_str(args, "out_dir")?);
+            let default_prefix = input_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("variation");
+            let prefix = opt_str(args, "prefix")
+                .unwrap_or(default_prefix)
+                .to_string();
+            let opts = SplitVariationsOptions {
+                out_dir,
+                prefix,
+                target_lufs: opt_f64(args, "target_lufs").unwrap_or(-14.0),
+                silence_db: opt_f64(args, "silence_db").unwrap_or(-38.0),
+                min_silence_sec: opt_f64(args, "min_silence_sec").unwrap_or(0.25),
+                min_hit_dur_sec: opt_f64(args, "min_hit_dur_sec").unwrap_or(0.05),
+                pre_pad_sec: opt_f64(args, "pre_pad_sec").unwrap_or(0.015),
+                post_pad_sec: opt_f64(args, "post_pad_sec").unwrap_or(0.04),
+            };
+
+            let is_wav = input_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+
+            let mut _temp_dir: Option<TempDir> = None;
+            let wav_path = if is_wav {
+                input_path.to_path_buf()
+            } else {
+                let td = TempDir::new()?;
+                let converted = td.path().join("converted_input.wav");
+                convert_audio_to_wav(input_path, &converted)?;
+                _temp_dir = Some(td);
+                converted
+            };
+
+            let mut result = split_audio_variations(&wav_path, &opts)?;
+            result.source_path = input_path.to_path_buf();
+            Ok(serde_json::to_value(result)?)
+        }
+        "pack_install" => {
+            let source = req_str(args, "source")?;
+            let dest_dir = opt_str(args, "dest_dir")
+                .or_else(|| opt_str(args, "dest"))
+                .ok_or_else(|| anyhow!("missing required string argument 'dest_dir'"))?;
+            let catalog_path = opt_str(args, "catalog").map(PathBuf::from);
+            let tier = opt_str(args, "tier")
+                .map(parse_asset_tier)
+                .transpose()?
+                .unwrap_or(AssetTier::Archive);
+            let res = install_pack_from_source(
+                source,
+                Path::new(dest_dir),
+                catalog_path.as_deref(),
+                tier,
+            )?;
+            Ok(serde_json::to_value(res)?)
+        }
+        "preview_state_get" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let (project, state) = with_project_lock(project_path, || {
+                let project = load_project(project_path)?;
+                let state = load_or_init_preview_state(project_path, project.canvas.fps)?;
+                Ok((project, state))
+            })?;
+            let mut val = serde_json::to_value(&state)?;
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "markers".to_string(),
+                    serde_json::to_value(&project.markers)?,
+                );
+                obj.insert(
+                    "total_duration_sec".to_string(),
+                    json!(project.total_duration_sec()),
+                );
+            }
+            Ok(val)
+        }
+        "preview_seek" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let project = load_project(project_path)?;
+            let frame_arg = opt_u64(args, "frame").or_else(|| opt_u64(args, "playhead_frame"));
+            let time_arg = opt_f64(args, "time_sec").or_else(|| opt_f64(args, "playhead_sec"));
+            if frame_arg.is_none() && time_arg.is_none() {
+                return Err(anyhow!(
+                    "preview_seek requires 'frame' or 'time_sec' argument"
+                ));
+            }
+            if let Some(t) = time_arg
+                && (!t.is_finite() || t < 0.0)
+            {
+                return Err(anyhow!("time_sec must be finite and non-negative"));
+            }
+            let is_playing_arg = args.get("is_playing").and_then(Value::as_bool);
+
+            let state = mutate_preview_state_locked(project_path, "mcp", |state| {
+                let fps = if state.fps > 0.0 {
+                    state.fps
+                } else if project.canvas.fps > 0.0 {
+                    project.canvas.fps
+                } else {
+                    30.0
+                };
+                state.fps = fps;
+
+                if let Some(frame) = frame_arg {
+                    state.playhead_frame = frame;
+                    state.playhead_sec = (frame as f64) / fps;
+                } else if let Some(t) = time_arg {
+                    state.playhead_sec = t.max(0.0);
+                    state.playhead_frame = (state.playhead_sec * fps).round().max(0.0) as u64;
+                }
+
+                if let Some(playing) = is_playing_arg {
+                    state.is_playing = playing;
+                }
+                state.render_dirty = true;
+                Ok(())
+            })?;
+
+            if let Some(ref url) = state.ui_control_url {
+                send_ui_notify(url);
+            }
+            Ok(serde_json::to_value(state)?)
         }
         "media_probe" => {
             let path = Path::new(req_str(args, "path")?);
@@ -440,6 +1175,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             if let Some(font) = opt_str(args, "font_name") {
                 opts.font_name = Some(font.to_string());
             }
+            opts.backend = parse_render_backend(opt_str(args, "backend"))?;
             Ok(serde_json::to_value(render_project(&project, &opts)?)?)
         }
         other => Err(anyhow!("unknown tool: {other}")),
@@ -447,8 +1183,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
 }
 
 fn tool_definitions() -> Value {
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "project_init",
             "description": "Create a new declarative kumocut JSON timeline project.",
             "inputSchema": {
@@ -460,17 +1196,17 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["project"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "timeline_inspect",
-            "description": "Inspect timeline structure, short IDs, computed clip spans, SFX effective start times, and validation issues.",
+            "description": "Inspect timeline structure, short IDs, computed clip spans, SFX effective start times, overlays, transitions, ducking, vectors, markers, and validation issues.",
             "inputSchema": {
                 "type": "object",
                 "properties": { "project": { "type": "string" } },
                 "required": ["project"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "timeline_add_clip",
             "description": "Append a video clip segment to the sequential video track.",
             "inputSchema": {
@@ -486,8 +1222,8 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["project", "source", "in_sec", "out_sec"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "timeline_split_clip",
             "description": "Split an existing video clip into two consecutive clips at offset_sec relative to the clip start.",
             "inputSchema": {
@@ -499,8 +1235,8 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["project", "id", "offset_sec"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "timeline_add_sfx",
             "description": "Place a sound effect aligned so hit_point_sec lands accurately on at_sec.",
             "inputSchema": {
@@ -517,8 +1253,8 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["project", "source", "at_sec"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "timeline_add_bgm",
             "description": "Add background music with optional looping and fade in/out.",
             "inputSchema": {
@@ -536,8 +1272,8 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["project", "source"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "timeline_add_subtitle",
             "description": "Add a timed subtitle item. Wrap words in **double asterisks** to highlight them.",
             "inputSchema": {
@@ -552,24 +1288,40 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["project", "start_sec", "end_sec", "text"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "timeline_add_effect",
-            "description": "Add a timeline visual effect (flash_white, shake, fade_in, fade_out).",
+            "description": "Add a timeline visual effect (flash_white, flash_red, shake, fade_in, fade_out, zoom_punch, vignette, chromatic_aberration, grayscale, blur).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" },
-                    "kind": { "type": "string", "enum": ["flash_white", "shake", "fade_in", "fade_out"] },
+                    "kind": {
+                        "type": "string",
+                        "enum": [
+                            "flash_white",
+                            "flash_red",
+                            "shake",
+                            "fade_in",
+                            "fade_out",
+                            "zoom_punch",
+                            "vignette",
+                            "chromatic_aberration",
+                            "grayscale",
+                            "blur"
+                        ]
+                    },
                     "start_sec": { "type": "number" },
                     "duration_sec": { "type": "number" },
                     "opacity": { "type": "number" },
-                    "intensity": { "type": "number" }
+                    "intensity": { "type": "number" },
+                    "scale": { "type": "number" },
+                    "radius": { "type": "number" }
                 },
                 "required": ["project", "kind", "start_sec", "duration_sec"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "timeline_set_lut",
             "description": "Set or clear a 3D .cube color grading LUT on the project.",
             "inputSchema": {
@@ -581,10 +1333,10 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["project"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "timeline_remove",
-            "description": "Remove any clip, SFX, BGM, subtitle, or effect by its short ID.",
+            "description": "Remove any clip, overlay, transition, ducking rule, vector overlay, marker, SFX, BGM, subtitle, or effect by its short ID.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -593,8 +1345,8 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["project", "id"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "timeline_undo",
             "description": "Undo the most recent timeline mutation.",
             "inputSchema": {
@@ -602,8 +1354,8 @@ fn tool_definitions() -> Value {
                 "properties": { "project": { "type": "string" } },
                 "required": ["project"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "timeline_redo",
             "description": "Redo a previously undone timeline mutation.",
             "inputSchema": {
@@ -611,8 +1363,313 @@ fn tool_definitions() -> Value {
                 "properties": { "project": { "type": "string" } },
                 "required": ["project"]
             }
-        },
-        {
+        }),
+        json!({
+            "name": "timeline_add_overlay",
+            "description": "Add a multi-track PiP, light leak, film scratch, chroma-key, or blend-mode overlay clip.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "source": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["pip", "light_leak", "film_scratch", "chroma_key", "video_overlay"] },
+                    "in_sec": { "type": "number" },
+                    "out_sec": { "type": "number" },
+                    "timeline_start_sec": { "type": "number" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "width": { "type": "number" },
+                    "height": { "type": "number" },
+                    "opacity": { "type": "number" },
+                    "blend_mode": { "type": "string", "enum": ["normal", "screen", "add", "multiply", "overlay"] },
+                    "chroma_color": { "type": "string" },
+                    "chroma_similarity": { "type": "number" },
+                    "chroma_blend": { "type": "number" },
+                    "volume": { "type": "number" },
+                    "mute": { "type": "boolean" }
+                },
+                "required": ["project", "source", "in_sec", "out_sec"]
+            }
+        }),
+        json!({
+            "name": "timeline_add_keyframe",
+            "description": "Attach a property keyframe (x, y, scale, opacity, rotation_deg, volume_db) to a video clip, overlay clip, or vector overlay.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "id": { "type": "string", "description": "Target clip, overlay, or vector overlay ID" },
+                    "time_sec": { "type": "number" },
+                    "property": { "type": "string", "enum": ["x", "y", "scale", "opacity", "rotation_deg", "volume_db"] },
+                    "value": { "type": "number" },
+                    "easing": { "type": "string", "enum": ["linear", "ease_in", "ease_out", "ease_in_out"] }
+                },
+                "required": ["project", "id", "time_sec", "property", "value"]
+            }
+        }),
+        json!({
+            "name": "timeline_add_transition",
+            "description": "Add a transition between video_track[after_clip_index] and video_track[after_clip_index + 1].",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "after_clip_index": { "type": "integer" },
+                    "kind": {
+                        "type": "string",
+                        "enum": [
+                            "crossfade",
+                            "wipe_left",
+                            "wipe_right",
+                            "wipe_up",
+                            "wipe_down",
+                            "slide_left",
+                            "slide_right",
+                            "zoom_in",
+                            "radial_wipe",
+                            "circle_open",
+                            "circle_close",
+                            "pixelize",
+                            "directional_blur",
+                            "glitch_slice",
+                            "flash_cut",
+                            "burn_black",
+                            "dreamy_dissolve",
+                            "spin_swirl"
+                        ]
+                    },
+                    "duration_sec": { "type": "number" }
+                },
+                "required": ["project", "after_clip_index", "kind", "duration_sec"]
+            }
+        }),
+        json!({
+            "name": "timeline_add_ducking",
+            "description": "Add an automatic sidechain ducking rule so dialogue ducks BGM volume.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "target_bgm_id": { "type": "string" },
+                    "sidechain_source": { "type": "string", "description": "'main_dialogue' or a track ID" },
+                    "threshold_db": { "type": "number" },
+                    "ratio": { "type": "number" },
+                    "attack_ms": { "type": "number" },
+                    "release_ms": { "type": "number" },
+                    "duck_depth_db": { "type": "number" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_apply_macro",
+            "description": "Apply a short-drama director combo macro atomically with a single undo snapshot.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "macro_name": {
+                        "type": "string",
+                        "enum": [
+                            "drama.slap_combo",
+                            "drama.flashback",
+                            "drama.cliffhanger_freeze",
+                            "drama.wechat_reveal",
+                            "drama.character_intro"
+                        ]
+                    },
+                    "at_sec": { "type": "number" },
+                    "start_sec": { "type": "number" },
+                    "end_sec": { "type": "number" },
+                    "duration_sec": { "type": "number" },
+                    "sfx_source": { "type": "string" },
+                    "hit_point_sec": { "type": "number" },
+                    "text": { "type": "string" },
+                    "sender": { "type": "string" },
+                    "time_label": { "type": "string" },
+                    "avatar_initials": { "type": "string" },
+                    "unread_count": { "type": "integer" },
+                    "theme": { "type": "string", "enum": ["light", "dark"] },
+                    "character_name": { "type": "string" },
+                    "role_title": { "type": "string" },
+                    "accent_color": { "type": "string" },
+                    "align": { "type": "string", "enum": ["left", "right"] },
+                    "lut_path": { "type": "string" }
+                },
+                "required": ["project", "macro_name"]
+            }
+        }),
+        json!({
+            "name": "timeline_add_vector",
+            "description": "Add a cosmic-text vector overlay component (WeChatPopup, CharacterNameplate, or FancyCaption).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "kind": { "type": "string", "enum": ["wechat_popup", "character_nameplate", "fancy_caption"] },
+                    "start_sec": { "type": "number" },
+                    "end_sec": { "type": "number" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "sender": { "type": "string" },
+                    "message": { "type": "string" },
+                    "time_label": { "type": "string" },
+                    "avatar_initials": { "type": "string" },
+                    "theme": { "type": "string", "enum": ["light", "dark"] },
+                    "unread_count": { "type": "integer" },
+                    "character_name": { "type": "string" },
+                    "role_title": { "type": "string" },
+                    "accent_color": { "type": "string" },
+                    "align": { "type": "string", "enum": ["left", "right"] },
+                    "text": { "type": "string" },
+                    "preset": { "type": "string", "enum": ["gold_impact", "neon_shock", "sweet_pink", "danger_red"] },
+                    "font_size": { "type": "number" },
+                    "position": { "type": "string", "enum": ["bottom", "center", "top"] }
+                },
+                "required": ["project", "kind", "start_sec", "end_sec"]
+            }
+        }),
+        json!({
+            "name": "timeline_add_marker",
+            "description": "Add a collaborative timeline marker visible to both AI agents and the Tauri preview UI.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "time_sec": { "type": "number" },
+                    "label": { "type": "string" },
+                    "color": { "type": "string" },
+                    "author": { "type": "string", "enum": ["ai", "human"] },
+                    "note": { "type": "string" }
+                },
+                "required": ["project", "time_sec", "label"]
+            }
+        }),
+        json!({
+            "name": "asr_transcribe",
+            "description": "Run pluggable ASR speech recognition (mock, openai-http, whisper-cli, or import) and optionally insert segments as timeline subtitles.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "string" },
+                    "backend": { "type": "string", "enum": ["mock", "openai-http", "whisper-cli", "import"] },
+                    "language": { "type": "string" },
+                    "model": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "endpoint_url": { "type": "string" },
+                    "api_key": { "type": "string" },
+                    "cli_bin": { "type": "string" },
+                    "transcript_path": { "type": "string" },
+                    "apply_to_project": { "type": "string", "description": "Optional .timeline.json path to insert transcribed subtitles into" },
+                    "style": { "type": "string", "enum": ["default", "punch", "title_card"] },
+                    "position": { "type": "string", "enum": ["bottom", "center", "top"] }
+                },
+                "required": ["media", "backend"]
+            }
+        }),
+        json!({
+            "name": "media_detect_silence",
+            "description": "Detect silent gaps and extract padded speech segments from media via FFmpeg silencedetect.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "string" },
+                    "noise_db": { "type": "number" },
+                    "min_silence_sec": { "type": "number" },
+                    "keep_padding_sec": { "type": "number" }
+                },
+                "required": ["media"]
+            }
+        }),
+        json!({
+            "name": "media_detect_scenes",
+            "description": "Detect visual scene cuts from video media via FFmpeg scene detection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "string" },
+                    "threshold": { "type": "number" }
+                },
+                "required": ["media"]
+            }
+        }),
+        json!({
+            "name": "timeline_auto_cut",
+            "description": "Automatically cut media by silence gaps or scene changes and append resulting clips to the timeline with undo support.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "media": { "type": "string" },
+                    "mode": { "type": "string", "enum": ["silence", "scenes"] },
+                    "noise_db": { "type": "number" },
+                    "min_silence_sec": { "type": "number" },
+                    "keep_padding_sec": { "type": "number" },
+                    "scene_threshold": { "type": "number" },
+                    "volume": { "type": "number" },
+                    "mute": { "type": "boolean" },
+                    "fit_mode": { "type": "string", "enum": ["cover", "contain"] }
+                },
+                "required": ["project", "media", "mode"]
+            }
+        }),
+        json!({
+            "name": "asset_split_variations",
+            "description": "Split a multi-take audio file into individual single-hit WAV variations normalized to -14 LUFS with hit_point_sec metadata.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "out_dir": { "type": "string" },
+                    "prefix": { "type": "string" },
+                    "target_lufs": { "type": "number" },
+                    "silence_db": { "type": "number" },
+                    "min_silence_sec": { "type": "number" },
+                    "min_hit_dur_sec": { "type": "number" },
+                    "pre_pad_sec": { "type": "number" },
+                    "post_pad_sec": { "type": "number" }
+                },
+                "required": ["path", "out_dir"]
+            }
+        }),
+        json!({
+            "name": "pack_install",
+            "description": "Install an open-source (CC0/MIT/Apache-2.0/OFL-1.1) asset pack from a URL or local manifest/archive/directory and optionally register it in a catalog.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source": { "type": "string" },
+                    "dest_dir": { "type": "string" },
+                    "catalog": { "type": "string" },
+                    "tier": { "type": "string", "enum": ["core", "archive"] }
+                },
+                "required": ["source", "dest_dir"]
+            }
+        }),
+        json!({
+            "name": "preview_state_get",
+            "description": "Read the shared collaborative PreviewState sidecar plus current timeline markers.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "project": { "type": "string" } },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "preview_seek",
+            "description": "Seek the collaborative preview playhead by frame or time_sec and notify any running UI preview window.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "frame": { "type": "integer" },
+                    "time_sec": { "type": "number" },
+                    "is_playing": { "type": "boolean" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
             "name": "media_probe",
             "description": "Inspect video/audio duration, dimensions, fps, codecs, and audio presence via ffprobe.",
             "inputSchema": {
@@ -620,8 +1677,8 @@ fn tool_definitions() -> Value {
                 "properties": { "path": { "type": "string" } },
                 "required": ["path"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "asset_search",
             "description": "Search an asset catalog with optional license compliance filters.",
             "inputSchema": {
@@ -638,8 +1695,8 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["catalog"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "asset_analyze",
             "description": "Analyze a WAV file to measure peak/RMS dBFS, silence trim boundaries, and hit_point_sec.",
             "inputSchema": {
@@ -647,8 +1704,8 @@ fn tool_definitions() -> Value {
                 "properties": { "path": { "type": "string" } },
                 "required": ["path"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "preview_contact_sheet",
             "description": "Generate a timestamped grid contact-sheet image for low-token visual self-check.",
             "inputSchema": {
@@ -665,8 +1722,8 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["media", "out"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "audit_audio",
             "description": "Run volumedetect and silencedetect on a media file to detect clipping, low volume, or silent spans.",
             "inputSchema": {
@@ -678,10 +1735,10 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["media"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "render_video",
-            "description": "Render a kumocut TimelineProject JSON file into an MP4 video via FFmpeg.",
+            "description": "Render a kumocut TimelineProject JSON file into an MP4 video via FFmpeg or GPU shader pipeline.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -689,10 +1746,11 @@ fn tool_definitions() -> Value {
                     "out": { "type": "string" },
                     "crf": { "type": "integer" },
                     "preset": { "type": "string" },
-                    "font_name": { "type": "string" }
+                    "font_name": { "type": "string" },
+                    "backend": { "type": "string", "enum": ["auto", "ffmpeg", "gpu"] }
                 },
                 "required": ["project", "out"]
             }
-        }
+        }),
     ])
 }

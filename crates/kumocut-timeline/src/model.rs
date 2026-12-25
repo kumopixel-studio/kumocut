@@ -61,6 +61,82 @@ pub enum FitMode {
     Contain,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyframeProperty {
+    X,
+    Y,
+    Scale,
+    Opacity,
+    RotationDeg,
+    VolumeDb,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EasingKind {
+    #[default]
+    Linear,
+    EaseIn,
+    EaseOut,
+    EaseInOut,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Keyframe {
+    pub time_sec: f64,
+    pub property: KeyframeProperty,
+    pub value: f64,
+    #[serde(default)]
+    pub easing: EasingKind,
+}
+
+/// Evaluates keyframes for `prop` at clip-local timestamp `local_t_sec`.
+///
+/// Keyframes are sorted by `time_sec`, clamped outside `[min_t, max_t]`, and
+/// interpolated using the destination keyframe's `easing` curve.
+pub fn evaluate_keyframes(
+    keyframes: &[Keyframe],
+    prop: KeyframeProperty,
+    local_t_sec: f64,
+    default_val: f64,
+) -> f64 {
+    let mut matching: Vec<&Keyframe> = keyframes.iter().filter(|k| k.property == prop).collect();
+    if matching.is_empty() {
+        return default_val;
+    }
+    matching.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+
+    if local_t_sec <= matching[0].time_sec {
+        return matching[0].value;
+    }
+    let last = matching[matching.len() - 1];
+    if local_t_sec >= last.time_sec {
+        return last.value;
+    }
+
+    for pair in matching.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        if local_t_sec >= a.time_sec && local_t_sec <= b.time_sec {
+            let span = b.time_sec - a.time_sec;
+            if span <= 1e-9 {
+                return b.value;
+            }
+            let t = ((local_t_sec - a.time_sec) / span).clamp(0.0, 1.0);
+            let eased = match b.easing {
+                EasingKind::Linear => t,
+                EasingKind::EaseIn => t * t * t,
+                EasingKind::EaseOut => 1.0 - (1.0 - t).powi(3),
+                EasingKind::EaseInOut => t * t * (3.0 - 2.0 * t),
+            };
+            return a.value + (b.value - a.value) * eased;
+        }
+    }
+
+    last.value
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VideoClip {
     pub id: String,
@@ -73,6 +149,8 @@ pub struct VideoClip {
     pub mute: bool,
     #[serde(default)]
     pub fit_mode: FitMode,
+    #[serde(default)]
+    pub keyframes: Vec<Keyframe>,
 }
 
 fn default_video_volume() -> f32 {
@@ -83,6 +161,138 @@ impl VideoClip {
     pub fn duration_sec(&self) -> f64 {
         (self.out_sec - self.in_sec).max(0.0)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayKind {
+    #[default]
+    Pip,
+    LightLeak,
+    FilmScratch,
+    ChromaKey,
+    VideoOverlay,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendMode {
+    #[default]
+    Normal,
+    Screen,
+    Add,
+    Multiply,
+    Overlay,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChromaKeyConfig {
+    pub color: String,
+    #[serde(default = "default_ck_similarity")]
+    pub similarity: f32,
+    #[serde(default = "default_ck_blend")]
+    pub blend: f32,
+}
+
+fn default_ck_similarity() -> f32 {
+    0.25
+}
+
+fn default_ck_blend() -> f32 {
+    0.10
+}
+
+fn default_one_f64() -> f64 {
+    1.0
+}
+
+fn default_one_f32() -> f32 {
+    1.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayClip {
+    pub id: String,
+    pub source: String,
+    #[serde(default)]
+    pub kind: OverlayKind,
+    #[serde(default)]
+    pub in_sec: f64,
+    pub out_sec: f64,
+    #[serde(default)]
+    pub timeline_start_sec: f64,
+    #[serde(default)]
+    pub x: f64,
+    #[serde(default)]
+    pub y: f64,
+    #[serde(default = "default_one_f64")]
+    pub width: f64,
+    #[serde(default = "default_one_f64")]
+    pub height: f64,
+    #[serde(default = "default_one_f32")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub blend_mode: BlendMode,
+    #[serde(default)]
+    pub chroma_key: Option<ChromaKeyConfig>,
+    #[serde(default = "default_one_f32")]
+    pub volume: f32,
+    #[serde(default = "default_true")]
+    pub mute: bool,
+    #[serde(default)]
+    pub keyframes: Vec<Keyframe>,
+}
+
+impl OverlayClip {
+    pub fn duration_sec(&self) -> f64 {
+        (self.out_sec - self.in_sec).max(0.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionKind {
+    Crossfade,
+    WipeLeft,
+    WipeRight,
+    WipeUp,
+    WipeDown,
+    SlideLeft,
+    SlideRight,
+    ZoomIn,
+    RadialWipe,
+    CircleOpen,
+    CircleClose,
+    Pixelize,
+    DirectionalBlur,
+    GlitchSlice,
+    FlashCut,
+    BurnBlack,
+    DreamyDissolve,
+    SpinSwirl,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineTransition {
+    pub id: String,
+    pub after_clip_index: usize,
+    pub kind: TransitionKind,
+    pub duration_sec: f64,
+}
+
+/// Computes the clamped effective overlap duration between two adjacent clips.
+///
+/// Both `TimelineProject::total_duration_sec()`, `TimelineProject::inspect()`,
+/// and downstream renderers use this exact formula so audio/SFX/subtitle
+/// timestamps stay sample-accurate.
+pub fn effective_transition_overlap_sec(left_dur: f64, right_dur: f64, duration_sec: f64) -> f64 {
+    if duration_sec <= 0.0 || left_dur <= 0.0 || right_dur <= 0.0 {
+        return 0.0;
+    }
+    duration_sec
+        .min(left_dur * 0.45)
+        .min(right_dur * 0.45)
+        .max(0.0)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -149,6 +359,55 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SidechainSource {
+    #[default]
+    MainDialogue,
+    TrackId {
+        id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DuckingRule {
+    pub id: String,
+    #[serde(default)]
+    pub target_bgm_id: Option<String>,
+    #[serde(default)]
+    pub sidechain_source: SidechainSource,
+    #[serde(default = "default_duck_threshold_db")]
+    pub threshold_db: f32,
+    #[serde(default = "default_duck_ratio")]
+    pub ratio: f32,
+    #[serde(default = "default_duck_attack_ms")]
+    pub attack_ms: f64,
+    #[serde(default = "default_duck_release_ms")]
+    pub release_ms: f64,
+    #[serde(default = "default_duck_depth_db")]
+    pub duck_depth_db: f32,
+}
+
+fn default_duck_threshold_db() -> f32 {
+    -28.0
+}
+
+fn default_duck_ratio() -> f32 {
+    6.0
+}
+
+fn default_duck_attack_ms() -> f64 {
+    20.0
+}
+
+fn default_duck_release_ms() -> f64 {
+    250.0
+}
+
+fn default_duck_depth_db() -> f32 {
+    -12.0
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum SubtitleStyle {
@@ -198,6 +457,34 @@ pub enum EffectKind {
     FadeOut {
         duration_sec: f64,
     },
+    ZoomPunch {
+        duration_sec: f64,
+        #[serde(default = "default_zoom_scale")]
+        scale: f32,
+    },
+    Vignette {
+        duration_sec: f64,
+        #[serde(default = "default_vignette")]
+        intensity: f32,
+    },
+    ChromaticAberration {
+        duration_sec: f64,
+        #[serde(default = "default_ca")]
+        intensity: f32,
+    },
+    Grayscale {
+        duration_sec: f64,
+    },
+    Blur {
+        duration_sec: f64,
+        #[serde(default = "default_blur_radius")]
+        radius: f32,
+    },
+    FlashRed {
+        duration_sec: f64,
+        #[serde(default = "default_flash_opacity")]
+        opacity: f32,
+    },
 }
 
 fn default_flash_opacity() -> f32 {
@@ -208,13 +495,35 @@ fn default_shake_intensity() -> f32 {
     12.0
 }
 
+fn default_zoom_scale() -> f32 {
+    1.18
+}
+
+fn default_vignette() -> f32 {
+    0.5
+}
+
+fn default_ca() -> f32 {
+    8.0
+}
+
+fn default_blur_radius() -> f32 {
+    6.0
+}
+
 impl EffectKind {
     pub fn duration_sec(&self) -> f64 {
         match *self {
             Self::FlashWhite { duration_sec, .. }
             | Self::Shake { duration_sec, .. }
             | Self::FadeIn { duration_sec }
-            | Self::FadeOut { duration_sec } => duration_sec,
+            | Self::FadeOut { duration_sec }
+            | Self::ZoomPunch { duration_sec, .. }
+            | Self::Vignette { duration_sec, .. }
+            | Self::ChromaticAberration { duration_sec, .. }
+            | Self::Grayscale { duration_sec }
+            | Self::Blur { duration_sec, .. }
+            | Self::FlashRed { duration_sec, .. } => duration_sec,
         }
     }
 }
@@ -224,6 +533,113 @@ pub struct VideoEffect {
     pub id: String,
     pub kind: EffectKind,
     pub start_sec: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WeChatTheme {
+    #[default]
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NameplateAlign {
+    #[default]
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FancyCaptionPreset {
+    #[default]
+    GoldImpact,
+    NeonShock,
+    SweetPink,
+    DangerRed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum VectorOverlayKind {
+    WeChatPopup {
+        sender: String,
+        message: String,
+        #[serde(default)]
+        time_label: Option<String>,
+        #[serde(default)]
+        avatar_initials: Option<String>,
+        #[serde(default)]
+        theme: WeChatTheme,
+        #[serde(default)]
+        unread_count: Option<u32>,
+    },
+    CharacterNameplate {
+        character_name: String,
+        role_title: String,
+        #[serde(default = "default_accent_color")]
+        accent_color: String,
+        #[serde(default)]
+        align: NameplateAlign,
+    },
+    FancyCaption {
+        text: String,
+        #[serde(default)]
+        preset: FancyCaptionPreset,
+        #[serde(default = "default_fancy_size")]
+        font_size: f32,
+        #[serde(default)]
+        position: SubtitlePosition,
+    },
+}
+
+fn default_accent_color() -> String {
+    "#F59E0B".to_string()
+}
+
+fn default_fancy_size() -> f32 {
+    64.0
+}
+
+fn default_vec_x() -> f64 {
+    0.5
+}
+
+fn default_vec_y() -> f64 {
+    0.5
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VectorOverlayItem {
+    pub id: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    #[serde(default = "default_vec_x")]
+    pub x: f64,
+    #[serde(default = "default_vec_y")]
+    pub y: f64,
+    pub kind: VectorOverlayKind,
+    #[serde(default)]
+    pub keyframes: Vec<Keyframe>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimelineMarker {
+    pub id: String,
+    pub time_sec: f64,
+    pub label: String,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default = "default_author_ai")]
+    pub author: String,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+fn default_author_ai() -> String {
+    "ai".to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -256,4 +672,14 @@ pub struct TimelineProject {
     pub effects: Vec<VideoEffect>,
     #[serde(default)]
     pub lut: Option<LutConfig>,
+    #[serde(default)]
+    pub overlay_track: Vec<OverlayClip>,
+    #[serde(default)]
+    pub transitions: Vec<TimelineTransition>,
+    #[serde(default)]
+    pub ducking: Vec<DuckingRule>,
+    #[serde(default)]
+    pub vector_overlays: Vec<VectorOverlayItem>,
+    #[serde(default)]
+    pub markers: Vec<TimelineMarker>,
 }

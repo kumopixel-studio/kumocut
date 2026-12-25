@@ -16,7 +16,15 @@ kumocut-timeline.workspace = true
 kumocut-assets.workspace = true
 kumocut-render.workspace = true
 kumocut-mcp.workspace = true
+kumocut-ui.workspace = true
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
+tempfile.workspace = true
+
+[dev-dependencies]
+tiny_http = "0.12"
+hound.workspace = true
+zip = { version = "9", default-features = false, features = ["deflate"] }
+sha2 = "0.11"

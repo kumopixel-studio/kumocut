@@ -1,9 +1,117 @@
-use std::io::Cursor;
+use std::fs::{self, File};
+use std::io::{Cursor, Read, Write};
+use std::net::TcpListener;
+use std::path::Path;
+use std::process::Command;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use std::thread;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use kumocut_mcp::serve;
+use kumocut_timeline::{
+    load_or_init_preview_state, load_preview_state, load_project, save_preview_state, save_project,
+};
+
+fn call_mcp(requests: &[Value]) -> Vec<Value> {
+    let mut input = String::new();
+    for r in requests {
+        input.push_str(&serde_json::to_string(r).unwrap());
+        input.push('\n');
+    }
+    let mut output = Vec::new();
+    serve(Cursor::new(input.as_bytes()), &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    text.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn parse_tool_payload(resp: &Value) -> Value {
+    assert_eq!(
+        resp["result"]["isError"], false,
+        "unexpected tool error: {resp}"
+    );
+    let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+    serde_json::from_str(text).unwrap()
+}
+
+fn write_pcm16_wav(path: &Path, sample_rate: u32, samples: &[i16]) {
+    let data_len = (samples.len() * 2) as u32;
+    let riff_len = 36 + data_len;
+    let mut f = File::create(path).unwrap();
+    f.write_all(b"RIFF").unwrap();
+    f.write_all(&riff_len.to_le_bytes()).unwrap();
+    f.write_all(b"WAVE").unwrap();
+    f.write_all(b"fmt ").unwrap();
+    f.write_all(&16_u32.to_le_bytes()).unwrap(); // PCM chunk size
+    f.write_all(&1_u16.to_le_bytes()).unwrap(); // PCM format
+    f.write_all(&1_u16.to_le_bytes()).unwrap(); // mono
+    f.write_all(&sample_rate.to_le_bytes()).unwrap();
+    f.write_all(&(sample_rate * 2).to_le_bytes()).unwrap();
+    f.write_all(&2_u16.to_le_bytes()).unwrap(); // block align
+    f.write_all(&16_u16.to_le_bytes()).unwrap(); // bits per sample
+    f.write_all(b"data").unwrap();
+    f.write_all(&data_len.to_le_bytes()).unwrap();
+    for &s in samples {
+        f.write_all(&s.to_le_bytes()).unwrap();
+    }
+    f.flush().unwrap();
+}
+
+fn synth_two_scene_video_with_silence_gaps(out_mp4: &Path) {
+    // 2.6s video: red (0..1.3s) + blue (1.3..2.6s) with 440Hz tone in [0.0..0.8] and [1.8..2.6]
+    // and silence in [0.8..1.8] (1.0s silent gap).
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=320x240:r=30:d=1.3",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=blue:s=320x240:r=30:d=1.3",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=0.8",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo:d=1.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=660:sample_rate=48000:duration=0.8",
+            "-filter_complex",
+            "[0:v][1:v]concat=n=2:v=1:a=0[v];[2:a]aformat=channel_layouts=stereo:sample_rates=48000[a0];[4:a]aformat=channel_layouts=stereo:sample_rates=48000[a2];[a0][3:a][a2]concat=n=3:v=0:a=1[a]",
+            "-map",
+            "[v]",
+            "-map",
+            "[a]",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            &out_mp4.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffmpeg must run");
+    assert!(
+        status.status.success(),
+        "ffmpeg synth failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+}
 
 #[test]
 fn mcp_initialize_list_and_tool_roundtrip() {
@@ -40,25 +148,66 @@ fn mcp_initialize_list_and_tool_roundtrip() {
         }),
     ];
 
-    let mut input = String::new();
-    for r in requests {
-        input.push_str(&serde_json::to_string(&r).unwrap());
-        input.push('\n');
-    }
-
-    let mut output = Vec::new();
-    serve(Cursor::new(input.as_bytes()), &mut output).unwrap();
-    let text = String::from_utf8(output).unwrap();
-    let lines: Vec<Value> = text
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
+    let lines = call_mcp(&requests);
 
     // Notification produces no reply -> 4 responses total
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 18);
+    assert_eq!(tools.len(), 33);
+
+    let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    let expected_original_18 = [
+        "project_init",
+        "timeline_inspect",
+        "timeline_add_clip",
+        "timeline_split_clip",
+        "timeline_add_sfx",
+        "timeline_add_bgm",
+        "timeline_add_subtitle",
+        "timeline_add_effect",
+        "timeline_set_lut",
+        "timeline_remove",
+        "timeline_undo",
+        "timeline_redo",
+        "media_probe",
+        "asset_search",
+        "asset_analyze",
+        "preview_contact_sheet",
+        "audit_audio",
+        "render_video",
+    ];
+    for name in expected_original_18 {
+        assert!(
+            tool_names.contains(&name),
+            "missing original tool '{name}' in tools/list"
+        );
+    }
+
+    let expected_new_15 = [
+        "timeline_add_overlay",
+        "timeline_add_keyframe",
+        "timeline_add_transition",
+        "timeline_add_ducking",
+        "timeline_apply_macro",
+        "timeline_add_vector",
+        "timeline_add_marker",
+        "asr_transcribe",
+        "media_detect_silence",
+        "media_detect_scenes",
+        "timeline_auto_cut",
+        "asset_split_variations",
+        "pack_install",
+        "preview_state_get",
+        "preview_seek",
+    ];
+    for name in expected_new_15 {
+        assert!(
+            tool_names.contains(&name),
+            "missing new tool '{name}' in tools/list"
+        );
+    }
+
     assert_eq!(lines[2]["result"]["isError"], false);
     assert_eq!(lines[3]["result"]["isError"], false);
 
@@ -67,4 +216,326 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(inspected["name"], "mcp_ep01");
     assert_eq!(inspected["width"], 1080);
     assert_eq!(inspected["height"], 1920);
+}
+
+#[test]
+fn mcp_timeline_editing_macros_effects_and_atomic_undo() {
+    let dir = TempDir::new().unwrap();
+    let project_path = dir.path().join("drama.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+
+    let sfx_dir = dir.path().join("sfx");
+    let sfx_files = kumocut_assets::synthesize_starter_sfx(&sfx_dir).unwrap();
+    let slap_wav = sfx_files[0].to_string_lossy().to_string();
+
+    // Initialize + add 2 clips + overlay + keyframe + transition + ducking + vector + marker + all 10 effects
+    let setup_reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"short_drama"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":"clip_a.mp4","in_sec":0.0,"out_sec":3.0}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":"clip_b.mp4","in_sec":0.0,"out_sec":3.0}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_add_bgm","arguments":{"project":proj,"source":"bgm.wav","start_sec":0.0,"volume_db":-16.0}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_add_overlay","arguments":{"project":proj,"source":"leak.mp4","kind":"light_leak","in_sec":0.0,"out_sec":2.0,"timeline_start_sec":0.5,"blend_mode":"screen","opacity":0.8}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_add_keyframe","arguments":{"project":proj,"id":"ov1","time_sec":0.0,"property":"opacity","value":0.2,"easing":"ease_in"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"timeline_add_transition","arguments":{"project":proj,"after_clip_index":0,"kind":"glitch_slice","duration_sec":0.5}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"timeline_add_ducking","arguments":{"project":proj,"target_bgm_id":"bgm1","threshold_db":-26.0,"ratio":6.0,"duck_depth_db":-12.0}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"timeline_add_vector","arguments":{"project":proj,"kind":"WeChatPopup","start_sec":0.5,"end_sec":2.5,"sender":"CEO Lin","message":"Sign the contract now!","theme":"dark","unread_count":3}}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"timeline_add_vector","arguments":{"project":proj,"kind":"CharacterNameplate","start_sec":2.5,"end_sec":4.5,"character_name":"Su Wan","role_title":"Heiress","align":"left"}}}),
+        json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"timeline_add_vector","arguments":{"project":proj,"kind":"FancyCaption","start_sec":4.5,"end_sec":5.5,"text":"**SHOCKING** TRUTH","preset":"gold_impact","font_size":72.0}}}),
+        json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"timeline_add_marker","arguments":{"project":proj,"time_sec":1.5,"label":"Climax beat","color":"#FF0055","author":"ai","note":"Sync slap"}}}),
+        json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"timeline_add_effect","arguments":{"project":proj,"kind":"flash_white","start_sec":0.1,"duration_sec":0.15}}}),
+        json!({"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"timeline_add_effect","arguments":{"project":proj,"kind":"flash_red","start_sec":0.2,"duration_sec":0.15}}}),
+        json!({"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"timeline_add_effect","arguments":{"project":proj,"kind":"shake","start_sec":0.3,"duration_sec":0.2}}}),
+        json!({"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"timeline_add_effect","arguments":{"project":proj,"kind":"fade_in","start_sec":0.0,"duration_sec":0.3}}}),
+        json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"timeline_add_effect","arguments":{"project":proj,"kind":"fade_out","start_sec":5.0,"duration_sec":0.4}}}),
+        json!({"jsonrpc":"2.0","id":18,"method":"tools/call","params":{"name":"timeline_add_effect","arguments":{"project":proj,"kind":"zoom_punch","start_sec":1.0,"duration_sec":0.2,"scale":1.2}}}),
+        json!({"jsonrpc":"2.0","id":19,"method":"tools/call","params":{"name":"timeline_add_effect","arguments":{"project":proj,"kind":"vignette","start_sec":1.2,"duration_sec":0.5}}}),
+        json!({"jsonrpc":"2.0","id":20,"method":"tools/call","params":{"name":"timeline_add_effect","arguments":{"project":proj,"kind":"chromatic_aberration","start_sec":1.5,"duration_sec":0.2}}}),
+        json!({"jsonrpc":"2.0","id":21,"method":"tools/call","params":{"name":"timeline_add_effect","arguments":{"project":proj,"kind":"grayscale","start_sec":2.0,"duration_sec":0.5}}}),
+        json!({"jsonrpc":"2.0","id":22,"method":"tools/call","params":{"name":"timeline_add_effect","arguments":{"project":proj,"kind":"blur","start_sec":2.5,"duration_sec":0.4,"radius":8.0}}}),
+    ];
+
+    let resps = call_mcp(&setup_reqs);
+    for r in &resps {
+        assert_eq!(r["result"]["isError"], false, "failed response: {r}");
+    }
+
+    let before_macro = parse_tool_payload(&resps[21])["timeline"].clone();
+    assert_eq!(before_macro["overlay_count"], 1);
+    assert_eq!(before_macro["transition_count"], 1);
+    assert_eq!(before_macro["ducking_count"], 1);
+    assert_eq!(before_macro["vector_overlay_count"], 3);
+    assert_eq!(before_macro["marker_count"], 1);
+    assert_eq!(before_macro["effect_count"], 10);
+    assert_eq!(before_macro["sfx_count"], 0);
+    assert_eq!(before_macro["subtitle_count"], 0);
+
+    // Apply drama.slap_combo macro (creates 3 effects + 1 sfx + 1 subtitle = 5 items)
+    let macro_reqs = [
+        json!({
+            "jsonrpc":"2.0",
+            "id":30,
+            "method":"tools/call",
+            "params":{
+                "name":"timeline_apply_macro",
+                "arguments":{
+                    "project":proj,
+                    "macro_name":"drama.slap_combo",
+                    "at_sec":1.5,
+                    "sfx_source":slap_wav,
+                    "hit_point_sec":0.05,
+                    "text":"HOW DARE YOU!"
+                }
+            }
+        }),
+        json!({
+            "jsonrpc":"2.0",
+            "id":31,
+            "method":"tools/call",
+            "params":{"name":"timeline_undo","arguments":{"project":proj}}
+        }),
+    ];
+
+    let macro_resps = call_mcp(&macro_reqs);
+    let macro_payload = parse_tool_payload(&macro_resps[0]);
+    assert_eq!(macro_payload["macro_name"], "drama.slap_combo");
+    assert_eq!(macro_payload["created_ids"].as_array().unwrap().len(), 5);
+    assert_eq!(macro_payload["timeline"]["effect_count"], 13);
+    assert_eq!(macro_payload["timeline"]["sfx_count"], 1);
+    assert_eq!(macro_payload["timeline"]["subtitle_count"], 1);
+
+    // Single timeline_undo must revert all 5 macro items atomically!
+    let undone = parse_tool_payload(&macro_resps[1]);
+    assert_eq!(undone["effect_count"], 10);
+    assert_eq!(undone["sfx_count"], 0);
+    assert_eq!(undone["subtitle_count"], 0);
+}
+
+#[test]
+fn mcp_preview_sync_hook_and_human_collaboration_roundtrip() {
+    let dir = TempDir::new().unwrap();
+    let project_path = dir.path().join("collab.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+
+    // Spin up a mock tiny TCP HTTP server representing kumocut-ui's control endpoint
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let notify_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&notify_hits);
+
+    let handle = thread::spawn(move || {
+        for mut s in listener.incoming().take(3).flatten() {
+            let mut buf = [0_u8; 512];
+            let n = s.read(&mut buf).unwrap_or(0);
+            let req_str = String::from_utf8_lossy(&buf[..n]);
+            if req_str.starts_with("POST /notify") {
+                hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            let _ = s.flush();
+        }
+    });
+
+    // Init project first
+    let init_resp = call_mcp(&[json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"project_init","arguments":{"project":proj,"name":"collab_ep"}}
+    })]);
+    assert_eq!(init_resp[0]["result"]["isError"], false);
+
+    // Register UI control URL in PreviewState
+    let mut state = load_or_init_preview_state(&project_path, 30.0).unwrap();
+    state.ui_control_url = Some(format!("http://127.0.0.1:{port}"));
+    save_preview_state(&project_path, &state).unwrap();
+    assert_eq!(state.revision, 0);
+
+    // Call mutating MCP tools + preview_seek -> each should bump revision & POST /notify
+    let resps = call_mcp(&[
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":"a.mp4","in_sec":0.0,"out_sec":4.0}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_marker","arguments":{"project":proj,"time_sec":1.0,"label":"AI hook"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"preview_seek","arguments":{"project":proj,"frame":45}}}),
+    ]);
+
+    for r in &resps {
+        assert_eq!(r["result"]["isError"], false, "unexpected error: {r}");
+    }
+
+    handle.join().unwrap();
+    assert_eq!(notify_hits.load(Ordering::SeqCst), 3);
+
+    let after_mcp = load_preview_state(&project_path).unwrap().unwrap();
+    assert_eq!(after_mcp.revision, 3);
+    assert_eq!(after_mcp.last_updated_by, "mcp");
+    assert_eq!(after_mcp.playhead_frame, 45);
+    assert!((after_mcp.playhead_sec - 1.5).abs() < 1e-6);
+
+    // Simulate human user scrubbing in Tauri UI and adding a human marker
+    let mut human_proj = load_project(&project_path).unwrap();
+    human_proj
+        .add_marker(
+            2.5,
+            "Human trim note",
+            Some("#00CC88".to_string()),
+            "human",
+            Some("Tighten cut here".to_string()),
+        )
+        .unwrap();
+    save_project(&project_path, &human_proj).unwrap();
+
+    let mut human_state = load_preview_state(&project_path).unwrap().unwrap();
+    human_state.revision += 1;
+    human_state.playhead_frame = 75;
+    human_state.playhead_sec = 2.5;
+    human_state.last_updated_by = "ui".to_string();
+    save_preview_state(&project_path, &human_state).unwrap();
+
+    // MCP immediately observes human playhead & marker via preview_state_get and timeline_inspect
+    let check_resps = call_mcp(&[
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"preview_state_get","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_inspect","arguments":{"project":proj}}}),
+    ]);
+    let pv = parse_tool_payload(&check_resps[0]);
+    assert_eq!(pv["revision"], 4);
+    assert_eq!(pv["playhead_frame"], 75);
+    assert_eq!(pv["last_updated_by"], "ui");
+    let markers = pv["markers"].as_array().unwrap();
+    assert_eq!(markers.len(), 2);
+    assert_eq!(markers[1]["author"], "human");
+    assert_eq!(markers[1]["label"], "Human trim note");
+
+    let insp = parse_tool_payload(&check_resps[1]);
+    assert_eq!(insp["marker_count"], 2);
+    assert_eq!(insp["markers"][1]["author"], "human");
+}
+
+#[test]
+fn mcp_asr_autocut_split_variations_and_pack_install() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Synthesize multi-take WAV (3 distinct hits separated by 0.4s silence)
+    let sr = 48_000_u32;
+    let mut multi_samples = Vec::new();
+    let silence_gap = vec![0_i16; (sr as f64 * 0.4) as usize];
+    for freq in [220.0_f64, 440.0, 660.0] {
+        multi_samples.extend_from_slice(&silence_gap);
+        let hit_len = (sr as f64 * 0.5) as usize;
+        for i in 0..hit_len {
+            let t = i as f64 / sr as f64;
+            let env = (1.0 - (i as f64 / hit_len as f64)).max(0.1);
+            let s = ((2.0 * std::f64::consts::PI * freq * t).sin() * 0.35 * env * 32767.0) as i16;
+            multi_samples.push(s);
+        }
+    }
+    multi_samples.extend_from_slice(&silence_gap);
+    let multi_wav = dir.path().join("multi_hits.wav");
+    write_pcm16_wav(&multi_wav, sr, &multi_samples);
+
+    let split_out = dir.path().join("split_out");
+
+    // 2. Synthesize 2-scene video with silence gap for ASR + silence/scene detection + auto-cut
+    let demo_mp4 = dir.path().join("two_scenes.mp4");
+    synth_two_scene_video_with_silence_gaps(&demo_mp4);
+
+    let project_path = dir.path().join("autocut.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+
+    // 3. Prepare local CC0 pack & disallowed proprietary pack
+    let cc0_pack_src = dir.path().join("cc0_pack_src");
+    fs::create_dir_all(&cc0_pack_src).unwrap();
+    fs::write(
+        cc0_pack_src.join("pack.toml"),
+        r#"
+id = "mcp-cc0-test"
+name = "MCP CC0 Test Pack"
+version = "0.1.0"
+license = "cc0"
+author = "KumoPixel"
+"#,
+    )
+    .unwrap();
+    write_pcm16_wav(&cc0_pack_src.join("sfx_hit.wav"), 48_000, &vec![2000; 2400]);
+
+    let prop_pack_src = dir.path().join("prop_pack_src");
+    fs::create_dir_all(&prop_pack_src).unwrap();
+    fs::write(
+        prop_pack_src.join("pack.toml"),
+        r#"
+id = "prop-blocked"
+name = "Blocked Pack"
+version = "0.1.0"
+license = "proprietary-no-ai-train"
+redistribute_allowed = false
+"#,
+    )
+    .unwrap();
+
+    let packs_dest = dir.path().join("installed_packs");
+    let catalog_path = dir.path().join("catalog.json");
+
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"autocut_demo"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"asr_transcribe","arguments":{"media":demo_mp4.to_string_lossy(),"backend":"mock","apply_to_project":proj}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"media_detect_silence","arguments":{"media":demo_mp4.to_string_lossy(),"noise_db":-35.0,"min_silence_sec":0.35,"keep_padding_sec":0.05}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"media_detect_scenes","arguments":{"media":demo_mp4.to_string_lossy(),"threshold":0.25}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_auto_cut","arguments":{"project":proj,"media":demo_mp4.to_string_lossy(),"mode":"scenes","scene_threshold":0.25}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"asset_split_variations","arguments":{"path":multi_wav.to_string_lossy(),"out_dir":split_out.to_string_lossy(),"prefix":"slap"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"pack_install","arguments":{"source":cc0_pack_src.to_string_lossy(),"dest_dir":packs_dest.to_string_lossy(),"catalog":catalog_path.to_string_lossy(),"tier":"core"}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"pack_install","arguments":{"source":prop_pack_src.to_string_lossy(),"dest_dir":packs_dest.to_string_lossy()}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"preview_state_get","arguments":{"project":proj}}}),
+    ];
+
+    let resps = call_mcp(&reqs);
+
+    // asr_transcribe (mock + apply_to_project)
+    let asr = parse_tool_payload(&resps[1]);
+    assert_eq!(asr["backend"], "mock");
+    assert!(!asr["segments"].as_array().unwrap().is_empty());
+    assert!(!asr["applied_subtitle_ids"].as_array().unwrap().is_empty());
+
+    // media_detect_silence
+    let sil = parse_tool_payload(&resps[2]);
+    assert!(
+        sil["speech_segments"].as_array().unwrap().len() >= 2,
+        "expected >=2 speech segments: {sil}"
+    );
+
+    // media_detect_scenes
+    let scenes = parse_tool_payload(&resps[3]);
+    assert!(
+        !scenes["cuts_sec"].as_array().unwrap().is_empty(),
+        "expected scene cut between red and blue: {scenes}"
+    );
+    assert!(scenes["segments"].as_array().unwrap().len() >= 2);
+
+    // timeline_auto_cut
+    let autocut = parse_tool_payload(&resps[4]);
+    assert_eq!(autocut["mode"], "scenes");
+    assert!(autocut["added_ids"].as_array().unwrap().len() >= 2);
+    assert!(autocut["timeline"]["video_clip_count"].as_u64().unwrap() >= 2);
+
+    // asset_split_variations
+    let split = parse_tool_payload(&resps[5]);
+    let vars = split["variations"].as_array().unwrap();
+    assert_eq!(vars.len(), 3, "expected 3 split variations: {split}");
+    for v in vars {
+        let lufs = v["lufs_integrated"].as_f64().unwrap();
+        assert!(
+            (-15.5..=-12.5).contains(&lufs),
+            "expected -14 +/- 1.5 LUFS, got {lufs}"
+        );
+        assert!(v["hit_point_sec"].as_f64().unwrap() > 0.0);
+    }
+
+    // pack_install CC0 succeeds
+    let installed = parse_tool_payload(&resps[6]);
+    assert_eq!(installed["pack_id"], "mcp-cc0-test");
+    assert_eq!(installed["imported_count"], 1);
+    assert!(packs_dest.join("mcp-cc0-test").join("pack.toml").is_file());
+
+    // pack_install proprietary is rejected
+    assert_eq!(resps[7]["result"]["isError"], true);
+    assert!(!packs_dest.join("prop-blocked").exists());
+
+    // preview_state_get reflects mutations from asr apply_to_project + timeline_auto_cut (revision == 2)
+    let pv = parse_tool_payload(&resps[8]);
+    assert_eq!(pv["revision"], 2);
 }

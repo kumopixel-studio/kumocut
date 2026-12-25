@@ -1,3 +1,4 @@
+use std::fs;
 use std::path::Path;
 use std::process::Command;
 
@@ -5,11 +6,19 @@ use tempfile::TempDir;
 
 use kumocut_assets::{analyze_wav, synthesize_starter_sfx};
 use kumocut_render::{
-    ContactSheetOptions, RenderOptions, audit_audio, escape_ffmpeg_filter_path,
-    generate_contact_sheet, probe_media, render_project,
+    AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions, MockAsrBackend,
+    OpenAiWhisperHttpBackend, RenderBackend, RenderOptions, TranscriptImportBackend,
+    WhisperCliBackend, apply_transcript_to_project, audit_audio, auto_cut_into_project,
+    detect_scene_cuts, detect_silence_gaps, escape_ffmpeg_filter_path, generate_contact_sheet,
+    probe_media, render_frame_rgba, render_project, transcribe_media,
 };
+use kumocut_render_gpu::GpuRenderer;
+use kumocut_text::TextRenderer;
 use kumocut_timeline::{
-    EffectKind, FitMode, LutConfig, ProjectPreset, SubtitlePosition, SubtitleStyle, TimelineProject,
+    BlendMode, ChromaKeyConfig, DuckingParams, EasingKind, EffectKind, FancyCaptionPreset, FitMode,
+    Keyframe, KeyframeProperty, LutConfig, MacroParams, NameplateAlign, OverlayKind, OverlayParams,
+    ProjectPreset, SidechainSource, SubtitlePosition, SubtitleStyle, TimelineProject,
+    TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro,
 };
 
 #[test]
@@ -185,4 +194,1632 @@ fn end_to_end_render_contact_sheet_and_audio_audit() {
     let audit = audit_audio(&output_mp4, -40.0, 0.5).unwrap();
     assert!(audit.mean_volume_db.is_some());
     assert!(audit.max_volume_db.is_some());
+}
+
+fn run_ffmpeg_ok(args: &[&str]) {
+    let out = Command::new("ffmpeg")
+        .args(args)
+        .output()
+        .expect("ffmpeg must be installed");
+    assert!(
+        out.status.success(),
+        "ffmpeg {:?} failed:\n{}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn measure_band_mean_db(media: &Path, start_sec: f64, dur_sec: f64, lowpass_hz: u32) -> f64 {
+    let out = Command::new("ffmpeg")
+        .args([
+            "-ss",
+            &format!("{start_sec:.3}"),
+            "-t",
+            &format!("{dur_sec:.3}"),
+            "-i",
+            media.to_str().unwrap(),
+            "-af",
+            &format!("lowpass=f={lowpass_hz},volumedetect"),
+            "-vn",
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .expect("ffmpeg volumedetect");
+    assert!(
+        out.status.success(),
+        "volumedetect failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for line in stderr.lines() {
+        if let Some(idx) = line.find("mean_volume:") {
+            let rest = line[idx + "mean_volume:".len()..].trim();
+            if let Some(tok) = rest.split_whitespace().next()
+                && let Ok(val) = tok.parse::<f64>()
+            {
+                return val;
+            }
+        }
+    }
+    panic!("mean_volume not found in ffmpeg stderr:\n{stderr}");
+}
+
+fn write_sine_wav(
+    path: &Path,
+    sample_rate: u32,
+    duration_sec: f64,
+    segments: &[(f64, f64, f64, f64)],
+) {
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(path, spec).unwrap();
+    let total_samples = (duration_sec * sample_rate as f64).round() as usize;
+    for i in 0..total_samples {
+        let t = i as f64 / sample_rate as f64;
+        let mut amp = 0.0;
+        for &(s, e, freq, level) in segments {
+            if t >= s && t < e {
+                amp += level * (2.0 * std::f64::consts::PI * freq * t).sin();
+            }
+        }
+        let sample = (amp.clamp(-0.98, 0.98) * i16::MAX as f64).round() as i16;
+        writer.write_sample(sample).unwrap();
+    }
+    writer.finalize().unwrap();
+}
+
+#[test]
+fn short_drama_full_render_overlays_keyframes_transitions_effects_macros_and_sidechain_ducking() {
+    let dir = TempDir::new().unwrap();
+    let sfx_dir = dir.path().join("sfx");
+    let sfx_files = synthesize_starter_sfx(&sfx_dir).unwrap();
+    let slap_path = &sfx_files[1];
+    let boom_path = &sfx_files[2];
+
+    // Dialogue clip 1 (3.0s): silent [0..1.5], 1500Hz dialogue [1.5..3.0]
+    let dlg1_wav = dir.path().join("dlg1.wav");
+    write_sine_wav(&dlg1_wav, 48000, 3.0, &[(1.5, 3.0, 1500.0, 0.55)]);
+    let clip1_mp4 = dir.path().join("clip1.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=duration=3.0:size=360x640:rate=24",
+        "-i",
+        dlg1_wav.to_str().unwrap(),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        clip1_mp4.to_str().unwrap(),
+    ]);
+
+    // Dialogue clip 2 (2.4s): 1500Hz dialogue [0..1.0], silent [1.0..2.4]
+    let dlg2_wav = dir.path().join("dlg2.wav");
+    write_sine_wav(&dlg2_wav, 48000, 2.4, &[(0.0, 1.0, 1500.0, 0.55)]);
+    let clip2_mp4 = dir.path().join("clip2.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=navy:duration=2.4:size=360x640:rate=24",
+        "-i",
+        dlg2_wav.to_str().unwrap(),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        clip2_mp4.to_str().unwrap(),
+    ]);
+
+    // Steady 180Hz BGM WAV (6.0s)
+    let bgm_wav = dir.path().join("bgm_180hz.wav");
+    write_sine_wav(&bgm_wav, 48000, 6.0, &[(0.0, 6.0, 180.0, 0.45)]);
+
+    // Green-screen overlay (1.5s) with bright red box inside #00FF00 background
+    let green_mp4 = dir.path().join("greenscreen.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x00FF00:duration=1.5:size=160x160:rate=24",
+        "-vf",
+        "drawbox=x=40:y=40:w=80:h=80:color=red:t=fill",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        green_mp4.to_str().unwrap(),
+    ]);
+
+    // Synthetic warm light leak + film scratch overlay videos
+    let leak_mp4 = dir.path().join("lightleak.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0xFF8833:duration=1.5:size=360x640:rate=24",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        leak_mp4.to_str().unwrap(),
+    ]);
+    let scratch_mp4 = dir.path().join("scratch.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x111111:duration=1.5:size=360x640:rate=24",
+        "-vf",
+        "drawbox=x=100:y=0:w=3:h=640:color=white:t=fill",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        scratch_mp4.to_str().unwrap(),
+    ]);
+
+    // PiP video with audio (1.5s)
+    let pip_mp4 = dir.path().join("pip.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=1.5:size=160x240:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=880:duration=1.5",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        pip_mp4.to_str().unwrap(),
+    ]);
+
+    let mut project =
+        TimelineProject::new_with_preset("short_drama", ProjectPreset::ShortDrama9x16);
+    project.canvas.width = 360;
+    project.canvas.height = 640;
+    project.canvas.fps = 24.0;
+
+    let v1 = project
+        .add_video_clip(
+            clip1_mp4.to_string_lossy().to_string(),
+            0.0,
+            3.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    let v2 = project
+        .add_video_clip(
+            clip2_mp4.to_string_lossy().to_string(),
+            0.0,
+            2.4,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+
+    // Transition between v1 and v2: overlap = 0.4s -> total = 3.0 + 2.4 - 0.4 = 5.0s
+    project
+        .add_transition(0, TransitionKind::WipeLeft, 0.4)
+        .unwrap();
+    assert!((project.total_duration_sec() - 5.0).abs() < 1e-3);
+
+    // Keyframes on video clip v2
+    project
+        .add_keyframe(
+            &v2,
+            Keyframe {
+                time_sec: 0.0,
+                property: KeyframeProperty::Scale,
+                value: 1.0,
+                easing: EasingKind::Linear,
+            },
+        )
+        .unwrap();
+    project
+        .add_keyframe(
+            &v2,
+            Keyframe {
+                time_sec: 1.0,
+                property: KeyframeProperty::Scale,
+                value: 1.15,
+                easing: EasingKind::EaseOut,
+            },
+        )
+        .unwrap();
+    project
+        .add_keyframe(
+            &v1,
+            Keyframe {
+                time_sec: 0.0,
+                property: KeyframeProperty::VolumeDb,
+                value: 0.0,
+                easing: EasingKind::Linear,
+            },
+        )
+        .unwrap();
+
+    // Multi-track overlays: PiP (with keyframes + audio), LightLeak (Screen), FilmScratch (Add), ChromaKey
+    let ov_pip = project
+        .add_overlay(OverlayParams {
+            source: pip_mp4.to_string_lossy().to_string(),
+            kind: OverlayKind::Pip,
+            in_sec: 0.0,
+            out_sec: 1.2,
+            timeline_start_sec: 0.2,
+            x: 0.55,
+            y: 0.05,
+            width: 0.35,
+            height: 0.25,
+            opacity: 0.9,
+            blend_mode: BlendMode::Normal,
+            chroma_key: None,
+            volume: 0.05,
+            mute: false,
+        })
+        .unwrap();
+    project
+        .add_keyframe(
+            &ov_pip,
+            Keyframe {
+                time_sec: 0.0,
+                property: KeyframeProperty::X,
+                value: 0.55,
+                easing: EasingKind::Linear,
+            },
+        )
+        .unwrap();
+    project
+        .add_keyframe(
+            &ov_pip,
+            Keyframe {
+                time_sec: 1.0,
+                property: KeyframeProperty::X,
+                value: 0.15,
+                easing: EasingKind::EaseInOut,
+            },
+        )
+        .unwrap();
+    project
+        .add_keyframe(
+            &ov_pip,
+            Keyframe {
+                time_sec: 0.0,
+                property: KeyframeProperty::Opacity,
+                value: 0.5,
+                easing: EasingKind::Linear,
+            },
+        )
+        .unwrap();
+    project
+        .add_keyframe(
+            &ov_pip,
+            Keyframe {
+                time_sec: 0.8,
+                property: KeyframeProperty::Opacity,
+                value: 1.0,
+                easing: EasingKind::Linear,
+            },
+        )
+        .unwrap();
+
+    project
+        .add_overlay(OverlayParams {
+            source: leak_mp4.to_string_lossy().to_string(),
+            kind: OverlayKind::LightLeak,
+            in_sec: 0.0,
+            out_sec: 1.0,
+            timeline_start_sec: 1.0,
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            opacity: 0.4,
+            blend_mode: BlendMode::Screen,
+            chroma_key: None,
+            volume: 1.0,
+            mute: true,
+        })
+        .unwrap();
+
+    project
+        .add_overlay(OverlayParams {
+            source: scratch_mp4.to_string_lossy().to_string(),
+            kind: OverlayKind::FilmScratch,
+            in_sec: 0.0,
+            out_sec: 1.0,
+            timeline_start_sec: 2.0,
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            opacity: 0.35,
+            blend_mode: BlendMode::Add,
+            chroma_key: None,
+            volume: 1.0,
+            mute: true,
+        })
+        .unwrap();
+
+    project
+        .add_overlay(OverlayParams {
+            source: green_mp4.to_string_lossy().to_string(),
+            kind: OverlayKind::ChromaKey,
+            in_sec: 0.0,
+            out_sec: 1.2,
+            timeline_start_sec: 3.0,
+            x: 0.1,
+            y: 0.6,
+            width: 0.35,
+            height: 0.2,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            chroma_key: Some(ChromaKeyConfig {
+                color: "#00FF00".to_string(),
+                similarity: 0.25,
+                blend: 0.1,
+            }),
+            volume: 1.0,
+            mute: true,
+        })
+        .unwrap();
+
+    // Director macros (`drama.slap_combo` + `drama.flashback`) + remaining EffectKind variants
+    apply_macro(
+        &mut project,
+        "drama.slap_combo",
+        &MacroParams {
+            at_sec: Some(1.6),
+            sfx_source: Some(slap_path.to_string_lossy().to_string()),
+            hit_point_sec: Some(0.05),
+            text: Some("HOW **DARE** YOU!".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    apply_macro(
+        &mut project,
+        "drama.flashback",
+        &MacroParams {
+            start_sec: Some(3.2),
+            end_sec: Some(4.2),
+            sfx_source: Some(boom_path.to_string_lossy().to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    project
+        .add_effect(EffectKind::FadeIn { duration_sec: 0.25 }, 0.0)
+        .unwrap();
+    project
+        .add_effect(
+            EffectKind::FlashRed {
+                duration_sec: 0.2,
+                opacity: 0.7,
+            },
+            2.2,
+        )
+        .unwrap();
+    project
+        .add_effect(
+            EffectKind::ChromaticAberration {
+                duration_sec: 0.3,
+                intensity: 6.0,
+            },
+            2.5,
+        )
+        .unwrap();
+    project
+        .add_effect(
+            EffectKind::Blur {
+                duration_sec: 0.25,
+                radius: 4.0,
+            },
+            4.2,
+        )
+        .unwrap();
+    project
+        .add_effect(EffectKind::FadeOut { duration_sec: 0.3 }, 4.7)
+        .unwrap();
+
+    // Vector overlays (WeChatPopup + CharacterNameplate + FancyCaption)
+    project
+        .add_vector_overlay(
+            0.3,
+            1.6,
+            0.5,
+            0.22,
+            VectorOverlayKind::WeChatPopup {
+                sender: "CEO Lin".to_string(),
+                message: "Check the contract immediately.".to_string(),
+                time_label: Some("20:15".to_string()),
+                avatar_initials: Some("L".to_string()),
+                theme: WeChatTheme::Light,
+                unread_count: Some(2),
+            },
+        )
+        .unwrap();
+    project
+        .add_vector_overlay(
+            1.7,
+            3.0,
+            0.08,
+            0.75,
+            VectorOverlayKind::CharacterNameplate {
+                character_name: "Su Yan".to_string(),
+                role_title: "Lead Counsel".to_string(),
+                accent_color: "#F59E0B".to_string(),
+                align: NameplateAlign::Left,
+            },
+        )
+        .unwrap();
+    project
+        .add_vector_overlay(
+            3.0,
+            4.5,
+            0.5,
+            0.82,
+            VectorOverlayKind::FancyCaption {
+                text: "THE **TRUTH** REVEALED".to_string(),
+                preset: FancyCaptionPreset::GoldImpact,
+                font_size: 42.0,
+                position: SubtitlePosition::Bottom,
+            },
+        )
+        .unwrap();
+
+    // BGM + True Sidechain Ducking
+    let bgm_id = project
+        .add_bgm(
+            bgm_wav.to_string_lossy().to_string(),
+            0.0,
+            Some(5.0),
+            -6.0,
+            true,
+            0.05,
+            0.05,
+            None,
+        )
+        .unwrap();
+    project
+        .add_ducking(DuckingParams {
+            target_bgm_id: Some(bgm_id),
+            sidechain_source: SidechainSource::MainDialogue,
+            threshold_db: -28.0,
+            ratio: 10.0,
+            attack_ms: 15.0,
+            release_ms: 180.0,
+            duck_depth_db: -14.0,
+        })
+        .unwrap();
+
+    let out_mp4 = dir.path().join("drama_full.mp4");
+    let res = render_project(&project, &RenderOptions::new(&out_mp4)).unwrap();
+    assert_eq!(res.backend_used, "ffmpeg");
+    assert_eq!(res.overlays_rendered, 4);
+    assert_eq!(res.transitions_rendered, 1);
+    assert_eq!(res.vector_overlays_rendered, 3);
+    assert!(out_mp4.exists());
+
+    let probed = probe_media(&out_mp4).unwrap();
+    assert_eq!(probed.width, Some(360));
+    assert_eq!(probed.height, Some(640));
+    assert!(probed.has_audio);
+    // Duration must match `total_duration_sec()` (5.0s) thanks to synchronized `acrossfade`!
+    assert!(
+        (probed.duration_sec - 5.0).abs() < 0.25,
+        "expected ~5.0s duration, got {}",
+        probed.duration_sec
+    );
+
+    // Dedicated ducking measurement check (180Hz BGM isolated via 400Hz lowpass vs 1500Hz dialogue):
+    let mut duck_proj =
+        TimelineProject::new_with_preset("duck_audit", ProjectPreset::ShortDrama9x16);
+    duck_proj.canvas.width = 160;
+    duck_proj.canvas.height = 160;
+    duck_proj.canvas.fps = 12.0;
+
+    let duck_dlg_wav = dir.path().join("duck_dlg.wav");
+    write_sine_wav(&duck_dlg_wav, 48000, 5.0, &[(2.0, 4.0, 1500.0, 0.75)]);
+    let duck_src_mp4 = dir.path().join("duck_src.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:duration=5.0:size=160x160:rate=12",
+        "-i",
+        duck_dlg_wav.to_str().unwrap(),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        duck_src_mp4.to_str().unwrap(),
+    ]);
+    duck_proj
+        .add_video_clip(
+            duck_src_mp4.to_string_lossy().to_string(),
+            0.0,
+            5.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    let bgm2_id = duck_proj
+        .add_bgm(
+            bgm_wav.to_string_lossy().to_string(),
+            0.0,
+            Some(5.0),
+            -6.0,
+            false,
+            0.0,
+            0.0,
+            None,
+        )
+        .unwrap();
+    duck_proj
+        .add_ducking(DuckingParams {
+            target_bgm_id: Some(bgm2_id),
+            sidechain_source: SidechainSource::MainDialogue,
+            threshold_db: -28.0,
+            ratio: 10.0,
+            attack_ms: 15.0,
+            release_ms: 180.0,
+            duck_depth_db: -14.0,
+        })
+        .unwrap();
+    let duck_out = dir.path().join("duck_out.mp4");
+    render_project(&duck_proj, &RenderOptions::new(&duck_out)).unwrap();
+
+    let baseline_db = measure_band_mean_db(&duck_out, 0.2, 1.5, 400);
+    let ducked_db = measure_band_mean_db(&duck_out, 2.2, 1.5, 400);
+    let drop_db = baseline_db - ducked_db;
+    assert!(
+        drop_db >= 4.0,
+        "expected >= 4 dB BGM ducking during dialogue (baseline={baseline_db:.2} dB, ducked={ducked_db:.2} dB, drop={drop_db:.2} dB)"
+    );
+}
+
+#[test]
+fn gpu_backend_render_mp4_with_audio_and_frame_helper() {
+    let dir = TempDir::new().unwrap();
+    let clip1 = dir.path().join("g1.mp4");
+    let clip2 = dir.path().join("g2.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=crimson:duration=1.2:size=240x320:rate=15",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=1.2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        clip1.to_str().unwrap(),
+    ]);
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=royalblue:duration=1.2:size=240x320:rate=15",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=660:duration=1.2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        clip2.to_str().unwrap(),
+    ]);
+
+    let sfx_files = synthesize_starter_sfx(&dir.path().join("sfx")).unwrap();
+    let mut project = TimelineProject::new_with_preset("gpu_e2e", ProjectPreset::ShortDrama9x16);
+    project.canvas.width = 240;
+    project.canvas.height = 320;
+    project.canvas.fps = 15.0;
+    project
+        .add_video_clip(
+            clip1.to_string_lossy().to_string(),
+            0.0,
+            1.2,
+            0.8,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            clip2.to_string_lossy().to_string(),
+            0.0,
+            1.2,
+            0.8,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_transition(0, TransitionKind::Crossfade, 0.4)
+        .unwrap();
+    project
+        .add_effect(
+            EffectKind::Vignette {
+                duration_sec: 1.5,
+                intensity: 0.5,
+            },
+            0.2,
+        )
+        .unwrap();
+    project
+        .add_vector_overlay(
+            0.2,
+            1.8,
+            0.5,
+            0.25,
+            VectorOverlayKind::WeChatPopup {
+                sender: "System".to_string(),
+                message: "GPU preview ready".to_string(),
+                time_label: Some("12:00".to_string()),
+                avatar_initials: Some("S".to_string()),
+                theme: WeChatTheme::Dark,
+                unread_count: Some(1),
+            },
+        )
+        .unwrap();
+    project
+        .add_sfx(
+            sfx_files[0].to_string_lossy().to_string(),
+            1.0,
+            0.0,
+            0.0,
+            None,
+            -6.0,
+            None,
+        )
+        .unwrap();
+
+    let mut gpu = GpuRenderer::new_headless().unwrap();
+    let mut text = TextRenderer::new();
+    let (frame_rgba, fw, fh) = render_frame_rgba(&project, 1.0, &mut gpu, &mut text).unwrap();
+    assert_eq!((fw, fh), (240, 320));
+    assert_eq!(frame_rgba.len(), 240 * 320 * 4);
+    assert!(frame_rgba.iter().any(|&b| b > 0));
+
+    let out_mp4 = dir.path().join("gpu_out.mp4");
+    let res = render_project(
+        &project,
+        &RenderOptions {
+            output_path: out_mp4.clone(),
+            backend: RenderBackend::Gpu,
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.backend_used, "gpu");
+    assert!(out_mp4.exists());
+
+    let probed = probe_media(&out_mp4).unwrap();
+    assert_eq!(probed.width, Some(240));
+    assert_eq!(probed.height, Some(320));
+    assert!(probed.has_audio);
+    assert!((probed.duration_sec - 2.0).abs() < 0.3);
+
+    let audit = audit_audio(&out_mp4, -45.0, 0.5).unwrap();
+    assert!(audit.mean_volume_db.is_some());
+}
+
+#[test]
+fn asr_backends_and_apply_to_project() {
+    let dir = TempDir::new().unwrap();
+    let media_mp4 = dir.path().join("speech.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:duration=3.0:size=160x160:rate=15",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=3.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        media_mp4.to_str().unwrap(),
+    ]);
+
+    // 1. MockAsrBackend via transcribe_media (.mp4 -> 16kHz mono WAV extraction)
+    let mock_tr =
+        transcribe_media(&media_mp4, &MockAsrBackend::new(), &AsrOptions::default()).unwrap();
+    assert_eq!(mock_tr.backend, "mock");
+    assert_eq!(mock_tr.segments.len(), 2);
+    let mut proj = TimelineProject::new_with_preset("asr", ProjectPreset::ShortDrama9x16);
+    let sub_ids = apply_transcript_to_project(
+        &mut proj,
+        &mock_tr,
+        SubtitleStyle::Punch,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    assert_eq!(sub_ids.len(), 2);
+    assert_eq!(proj.subtitle_track.len(), 2);
+
+    // 2. TranscriptImportBackend: SRT (CRLF), VTT (BOM + NOTE + cue settings), JSON, TXT
+    let srt_path = dir.path().join("subs.srt");
+    fs::write(
+        &srt_path,
+        "1\r\n00:00:00,200 --> 00:00:01,400\r\nFirst line\r\n\r\n2\r\n00:00:01,500 --> 00:00:02,800\r\nSecond line\r\n",
+    )
+    .unwrap();
+    let srt_tr = transcribe_media(
+        &media_mp4,
+        &TranscriptImportBackend::new(),
+        &AsrOptions {
+            transcript_path: Some(srt_path),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(srt_tr.segments.len(), 2);
+    assert_eq!(srt_tr.segments[0].text, "First line");
+    assert!((srt_tr.segments[1].start_sec - 1.5).abs() < 0.01);
+
+    let vtt_path = dir.path().join("subs.vtt");
+    fs::write(
+        &vtt_path,
+        "\u{feff}WEBVTT\r\n\r\nNOTE ignore this comment\r\n\r\n00:00.250 --> 00:01.750 align:start position:0%\r\nVTT cue one\r\n",
+    )
+    .unwrap();
+    let vtt_tr = transcribe_media(
+        &media_mp4,
+        &TranscriptImportBackend::new(),
+        &AsrOptions {
+            transcript_path: Some(vtt_path),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(vtt_tr.segments.len(), 1);
+    assert_eq!(vtt_tr.segments[0].text, "VTT cue one");
+    assert!((vtt_tr.segments[0].end_sec - 1.75).abs() < 0.01);
+
+    let json_path = dir.path().join("subs.json");
+    fs::write(
+        &json_path,
+        r#"{"language":"en","duration":3.0,"segments":[{"id":0,"start":0.1,"end":1.2,"text":"JSON hello","words":[{"word":"JSON","start":0.1,"end":0.5},{"word":"hello","start":0.5,"end":1.2}]}]}"#,
+    )
+    .unwrap();
+    let json_tr = transcribe_media(
+        &media_mp4,
+        &TranscriptImportBackend::new(),
+        &AsrOptions {
+            transcript_path: Some(json_path),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(json_tr.segments.len(), 1);
+    assert_eq!(json_tr.segments[0].words.len(), 2);
+
+    let txt_path = dir.path().join("subs.txt");
+    fs::write(
+        &txt_path,
+        "[00:00.10 - 00:01.20] Line A\n[00:01.30 - 00:02.50] Line B\n",
+    )
+    .unwrap();
+    let txt_tr = transcribe_media(
+        &media_mp4,
+        &TranscriptImportBackend::new(),
+        &AsrOptions {
+            transcript_path: Some(txt_path),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(txt_tr.segments.len(), 2);
+    assert_eq!(txt_tr.segments[1].text, "Line B");
+
+    // 3. OpenAiWhisperHttpBackend against local tiny_http mock server
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let addr = server.server_addr().to_ip().unwrap();
+    let endpoint = format!("http://{addr}/v1/audio/transcriptions");
+    let handle = std::thread::spawn(move || {
+        let mut req = server.recv().unwrap();
+        let auth = req
+            .headers()
+            .iter()
+            .find(|h| {
+                h.field
+                    .as_str()
+                    .to_string()
+                    .eq_ignore_ascii_case("authorization")
+            })
+            .map(|h| h.value.as_str().to_string())
+            .unwrap_or_default();
+        assert_eq!(auth, "Bearer test-secret-key");
+        let mut body = Vec::new();
+        req.as_reader().read_to_end(&mut body).unwrap();
+        let body_lossy = String::from_utf8_lossy(&body);
+        assert!(body_lossy.contains("whisper-1"));
+        assert!(body_lossy.contains("verbose_json"));
+        let resp = tiny_http::Response::from_string(
+            r#"{"language":"en","duration":3.0,"segments":[{"id":0,"start":0.2,"end":1.9,"text":"Mock HTTP transcription"}]}"#,
+        )
+        .with_header(tiny_http::Header::from_bytes("Content-Type", "application/json").unwrap());
+        req.respond(resp).unwrap();
+    });
+
+    let http_tr = transcribe_media(
+        &media_mp4,
+        &OpenAiWhisperHttpBackend::new(),
+        &AsrOptions {
+            endpoint_url: Some(endpoint),
+            api_key: Some("test-secret-key".to_string()),
+            language: Some("en".to_string()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    handle.join().unwrap();
+    assert_eq!(http_tr.backend, "openai-http");
+    assert_eq!(http_tr.segments[0].text, "Mock HTTP transcription");
+
+    // 4. WhisperCliBackend against a temp mock executable/script
+    let wav_16k = dir.path().join("clip_16k.wav");
+    write_sine_wav(&wav_16k, 16000, 1.5, &[(0.1, 1.2, 440.0, 0.3)]);
+    let cli_script = create_mock_whisper_cli(dir.path());
+
+    let cli_tr = WhisperCliBackend::new()
+        .transcribe(
+            &wav_16k,
+            &AsrOptions {
+                cli_bin: Some(cli_script.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(cli_tr.backend, "whisper-cli");
+    assert_eq!(cli_tr.segments[0].text, "Mock CLI transcription");
+}
+
+#[cfg(windows)]
+fn create_mock_whisper_cli(dir: &Path) -> std::path::PathBuf {
+    let p = dir.join("mock_whisper.cmd");
+    fs::write(
+        &p,
+        "@echo off\r\nsetlocal\r\nset OUTDIR=\r\n:loop\r\nif \"%~1\"==\"\" goto done\r\nif \"%~1\"==\"--output_dir\" (\r\n  set OUTDIR=%~2\r\n  shift\r\n)\r\nshift\r\ngoto loop\r\n:done\r\necho {\"language\":\"en\",\"duration\":1.5,\"segments\":[{\"id\":0,\"start\":0.1,\"end\":1.2,\"text\":\"Mock CLI transcription\"}]} > \"%OUTDIR%\\clip_16k.json\"\r\n",
+    )
+    .unwrap();
+    p
+}
+
+#[cfg(not(windows))]
+fn create_mock_whisper_cli(dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let p = dir.join("mock_whisper.sh");
+    fs::write(
+        &p,
+        "#!/usr/bin/env sh\nOUTDIR=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--output_dir\" ]; then OUTDIR=\"$2\"; shift 2; else shift; fi\ndone\nprintf '{\"language\":\"en\",\"duration\":1.5,\"segments\":[{\"id\":0,\"start\":0.1,\"end\":1.2,\"text\":\"Mock CLI transcription\"}]}' > \"$OUTDIR/clip_16k.json\"\n",
+    )
+    .unwrap();
+    let mut perms = fs::metadata(&p).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&p, perms).unwrap();
+    p
+}
+
+#[test]
+fn autocut_silence_and_scene_cuts_into_project() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Silence gaps: speech [0..0.9], silence [0.9..2.0], speech [2.0..3.0], silence [3.0..4.0], speech [4.0..5.0]
+    let sil_wav = dir.path().join("silence_gaps.wav");
+    write_sine_wav(
+        &sil_wav,
+        48000,
+        5.0,
+        &[
+            (0.0, 0.9, 440.0, 0.5),
+            (2.0, 3.0, 520.0, 0.5),
+            (4.0, 5.0, 600.0, 0.5),
+        ],
+    );
+    let sil_report = detect_silence_gaps(&sil_wav, -35.0, 0.5, 0.05).unwrap();
+    assert_eq!(sil_report.silent_spans.len(), 2);
+    assert_eq!(sil_report.speech_segments.len(), 3);
+
+    let mut sil_proj = TimelineProject::new_with_preset("sil_cut", ProjectPreset::ShortDrama9x16);
+    let sil_ids = auto_cut_into_project(
+        &mut sil_proj,
+        &sil_wav,
+        AutoCutMode::Silence,
+        -35.0,
+        0.5,
+        0.05,
+        0.3,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    assert_eq!(sil_ids.len(), 3);
+    assert_eq!(sil_proj.video_track.len(), 3);
+
+    // Zero-silence graceful fallback -> single full segment
+    let cont_wav = dir.path().join("continuous.wav");
+    write_sine_wav(&cont_wav, 48000, 2.0, &[(0.0, 2.0, 440.0, 0.5)]);
+    let cont_report = detect_silence_gaps(&cont_wav, -35.0, 0.4, 0.05).unwrap();
+    assert!(cont_report.silent_spans.is_empty());
+    assert_eq!(cont_report.speech_segments.len(), 1);
+    assert!((cont_report.speech_segments[0].duration_sec - 2.0).abs() < 0.15);
+
+    // 2. Scene cuts: red [0..1.5], blue [1.5..3.0], yellow [3.0..4.5]
+    let scene_mp4 = dir.path().join("scenes.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:duration=1.5:size=160x160:rate=20",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:duration=1.5:size=160x160:rate=20",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=yellow:duration=1.5:size=160x160:rate=20",
+        "-filter_complex",
+        "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        scene_mp4.to_str().unwrap(),
+    ]);
+    let scene_report = detect_scene_cuts(&scene_mp4, 0.3).unwrap();
+    assert_eq!(scene_report.cuts_sec.len(), 2);
+    assert!((scene_report.cuts_sec[0] - 1.5).abs() < 0.15);
+    assert!((scene_report.cuts_sec[1] - 3.0).abs() < 0.15);
+    assert_eq!(scene_report.segments.len(), 3);
+
+    let mut scene_proj =
+        TimelineProject::new_with_preset("scene_cut", ProjectPreset::ShortDrama9x16);
+    let scene_ids = auto_cut_into_project(
+        &mut scene_proj,
+        &scene_mp4,
+        AutoCutMode::Scenes,
+        -35.0,
+        0.5,
+        0.05,
+        0.3,
+        1.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    assert_eq!(scene_ids.len(), 3);
+    assert_eq!(scene_proj.video_track.len(), 3);
+
+    // Zero scene cuts graceful fallback -> single full segment
+    let static_mp4 = dir.path().join("static.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=green:duration=2.0:size=160x160:rate=20",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        static_mp4.to_str().unwrap(),
+    ]);
+    let static_report = detect_scene_cuts(&static_mp4, 0.3).unwrap();
+    assert!(static_report.cuts_sec.is_empty());
+    assert_eq!(static_report.segments.len(), 1);
+    assert!((static_report.segments[0].duration_sec - 2.0).abs() < 0.15);
+}
+
+#[test]
+fn all_18_transitions_and_track_id_ducking_and_rotation_keyframes() {
+    let dir = TempDir::new().unwrap();
+    let clip_a = dir.path().join("a.mp4");
+    let clip_b = dir.path().join("b.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=red:duration=0.8:size=128x128:rate=12",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=0.8",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        clip_a.to_str().unwrap(),
+    ]);
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=blue:duration=0.8:size=128x128:rate=12",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        clip_b.to_str().unwrap(), // silent video without audio stream -> tests anullsrc + acrossfade
+    ]);
+
+    let all_transitions = [
+        TransitionKind::Crossfade,
+        TransitionKind::WipeLeft,
+        TransitionKind::WipeRight,
+        TransitionKind::WipeUp,
+        TransitionKind::WipeDown,
+        TransitionKind::SlideLeft,
+        TransitionKind::SlideRight,
+        TransitionKind::ZoomIn,
+        TransitionKind::RadialWipe,
+        TransitionKind::CircleOpen,
+        TransitionKind::CircleClose,
+        TransitionKind::Pixelize,
+        TransitionKind::DirectionalBlur,
+        TransitionKind::GlitchSlice,
+        TransitionKind::FlashCut,
+        TransitionKind::BurnBlack,
+        TransitionKind::DreamyDissolve,
+        TransitionKind::SpinSwirl,
+    ];
+
+    let mut proj = TimelineProject::new_with_preset("all_tr", ProjectPreset::Square1x1);
+    proj.canvas.width = 128;
+    proj.canvas.height = 128;
+    proj.canvas.fps = 12.0;
+
+    for i in 0..=all_transitions.len() {
+        let src = if i % 2 == 0 { &clip_a } else { &clip_b };
+        let cid = proj
+            .add_video_clip(
+                src.to_string_lossy().to_string(),
+                0.0,
+                0.8,
+                1.0,
+                false,
+                FitMode::Contain,
+            )
+            .unwrap();
+        if i == 0 {
+            // Exercise RotationDeg + X + Y + Opacity keyframes on VideoClip
+            proj.add_keyframe(
+                &cid,
+                Keyframe {
+                    time_sec: 0.0,
+                    property: KeyframeProperty::RotationDeg,
+                    value: 0.0,
+                    easing: EasingKind::Linear,
+                },
+            )
+            .unwrap();
+            proj.add_keyframe(
+                &cid,
+                Keyframe {
+                    time_sec: 0.6,
+                    property: KeyframeProperty::RotationDeg,
+                    value: 15.0,
+                    easing: EasingKind::EaseInOut,
+                },
+            )
+            .unwrap();
+            proj.add_keyframe(
+                &cid,
+                Keyframe {
+                    time_sec: 0.0,
+                    property: KeyframeProperty::X,
+                    value: -0.05,
+                    easing: EasingKind::Linear,
+                },
+            )
+            .unwrap();
+            proj.add_keyframe(
+                &cid,
+                Keyframe {
+                    time_sec: 0.6,
+                    property: KeyframeProperty::X,
+                    value: 0.05,
+                    easing: EasingKind::Linear,
+                },
+            )
+            .unwrap();
+            proj.add_keyframe(
+                &cid,
+                Keyframe {
+                    time_sec: 0.0,
+                    property: KeyframeProperty::Opacity,
+                    value: 0.7,
+                    easing: EasingKind::Linear,
+                },
+            )
+            .unwrap();
+            proj.add_keyframe(
+                &cid,
+                Keyframe {
+                    time_sec: 0.6,
+                    property: KeyframeProperty::Opacity,
+                    value: 1.0,
+                    easing: EasingKind::Linear,
+                },
+            )
+            .unwrap();
+        }
+        if i > 0 {
+            proj.add_transition(i - 1, all_transitions[i - 1], 0.25)
+                .unwrap();
+        }
+    }
+
+    // Also test TrackId sidechain ducking + Overlay RotationDeg/Scale/VolumeDb keyframes
+    let sc_wav = dir.path().join("sc_voice.wav");
+    write_sine_wav(&sc_wav, 48000, 3.0, &[(1.0, 2.5, 1600.0, 0.7)]);
+    let bgm_wav = dir.path().join("bgm.wav");
+    write_sine_wav(&bgm_wav, 48000, 6.0, &[(0.0, 6.0, 180.0, 0.45)]);
+    let sfx_id = proj
+        .add_sfx(
+            sc_wav.to_string_lossy().to_string(),
+            0.0,
+            0.0,
+            0.0,
+            None,
+            -2.0,
+            None,
+        )
+        .unwrap();
+    let bgm_id = proj
+        .add_bgm(
+            bgm_wav.to_string_lossy().to_string(),
+            0.0,
+            None,
+            -8.0,
+            true,
+            0.0,
+            0.0,
+            None,
+        )
+        .unwrap();
+    proj.add_ducking(DuckingParams {
+        target_bgm_id: Some(bgm_id),
+        sidechain_source: SidechainSource::TrackId { id: sfx_id },
+        threshold_db: -28.0,
+        ratio: 8.0,
+        attack_ms: 15.0,
+        release_ms: 180.0,
+        duck_depth_db: -12.0,
+    })
+    .unwrap();
+
+    let ov_id = proj
+        .add_overlay(OverlayParams {
+            source: clip_a.to_string_lossy().to_string(),
+            kind: OverlayKind::VideoOverlay,
+            in_sec: 0.0,
+            out_sec: 0.8,
+            timeline_start_sec: 0.5,
+            x: 0.25,
+            y: 0.25,
+            width: 0.5,
+            height: 0.5,
+            opacity: 0.85,
+            blend_mode: BlendMode::Overlay,
+            chroma_key: None,
+            volume: 0.2,
+            mute: false,
+        })
+        .unwrap();
+    proj.add_keyframe(
+        &ov_id,
+        Keyframe {
+            time_sec: 0.0,
+            property: KeyframeProperty::Scale,
+            value: 0.8,
+            easing: EasingKind::Linear,
+        },
+    )
+    .unwrap();
+    proj.add_keyframe(
+        &ov_id,
+        Keyframe {
+            time_sec: 0.8,
+            property: KeyframeProperty::Scale,
+            value: 1.1,
+            easing: EasingKind::Linear,
+        },
+    )
+    .unwrap();
+    proj.add_keyframe(
+        &ov_id,
+        Keyframe {
+            time_sec: 0.0,
+            property: KeyframeProperty::RotationDeg,
+            value: -10.0,
+            easing: EasingKind::Linear,
+        },
+    )
+    .unwrap();
+    proj.add_keyframe(
+        &ov_id,
+        Keyframe {
+            time_sec: 0.8,
+            property: KeyframeProperty::RotationDeg,
+            value: 10.0,
+            easing: EasingKind::Linear,
+        },
+    )
+    .unwrap();
+    proj.add_keyframe(
+        &ov_id,
+        Keyframe {
+            time_sec: 0.0,
+            property: KeyframeProperty::VolumeDb,
+            value: -6.0,
+            easing: EasingKind::Linear,
+        },
+    )
+    .unwrap();
+    proj.add_keyframe(
+        &ov_id,
+        Keyframe {
+            time_sec: 0.8,
+            property: KeyframeProperty::VolumeDb,
+            value: 0.0,
+            easing: EasingKind::Linear,
+        },
+    )
+    .unwrap();
+
+    let out_mp4 = dir.path().join("all_18_tr.mp4");
+    let res = render_project(
+        &proj,
+        &RenderOptions {
+            output_path: out_mp4.clone(),
+            backend: RenderBackend::Ffmpeg,
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(res.transitions_rendered, 18);
+    assert_eq!(res.backend_used, "ffmpeg");
+    let probed = probe_media(&out_mp4).unwrap();
+    assert!(probed.has_audio);
+    assert!((probed.duration_sec - proj.total_duration_sec()).abs() < 0.3);
+}
+
+#[test]
+fn gate2_regression_delayed_vector_opacity_bgm_clamp_odd_gpu_subframe_vtt_and_full_silence() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Delayed VectorOverlayItem Opacity keyframe + out-of-range BGM start_sec >= total_dur - 0.01
+    let src_mp4 = dir.path().join("base.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=black:duration=1.5:size=240x320:rate=15",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=1.5",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        src_mp4.to_str().unwrap(),
+    ]);
+    let bgm_wav = dir.path().join("bgm.wav");
+    write_sine_wav(&bgm_wav, 48000, 2.0, &[(0.0, 2.0, 220.0, 0.3)]);
+
+    let mut proj = TimelineProject::new_with_preset("reg1", ProjectPreset::ShortDrama9x16);
+    proj.canvas.width = 240;
+    proj.canvas.height = 320;
+    proj.canvas.fps = 15.0;
+    proj.add_video_clip(
+        src_mp4.to_string_lossy().to_string(),
+        0.0,
+        1.5,
+        0.8,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+
+    let vec_id = proj
+        .add_vector_overlay(
+            0.6,
+            1.4,
+            0.5,
+            0.5,
+            VectorOverlayKind::FancyCaption {
+                text: "DELAYED **OPACITY**".to_string(),
+                preset: FancyCaptionPreset::GoldImpact,
+                font_size: 40.0,
+                position: SubtitlePosition::Center,
+            },
+        )
+        .unwrap();
+    proj.add_keyframe(
+        &vec_id,
+        Keyframe {
+            time_sec: 0.0,
+            property: KeyframeProperty::Opacity,
+            value: 0.0,
+            easing: EasingKind::Linear,
+        },
+    )
+    .unwrap();
+    proj.add_keyframe(
+        &vec_id,
+        Keyframe {
+            time_sec: 0.6,
+            property: KeyframeProperty::Opacity,
+            value: 1.0,
+            easing: EasingKind::Linear,
+        },
+    )
+    .unwrap();
+
+    // Out-of-range / near-end BGM clips that previously panicked in `f64::clamp`
+    let bgm_near_end = proj
+        .add_bgm(
+            bgm_wav.to_string_lossy().to_string(),
+            1.495,
+            None,
+            -8.0,
+            true,
+            0.0,
+            0.0,
+            None,
+        )
+        .unwrap();
+    proj.add_bgm(
+        bgm_wav.to_string_lossy().to_string(),
+        3.0,
+        None,
+        -8.0,
+        false,
+        0.0,
+        0.0,
+        None,
+    )
+    .unwrap();
+    proj.add_ducking(DuckingParams {
+        target_bgm_id: Some(bgm_near_end),
+        ..Default::default()
+    })
+    .unwrap();
+
+    let ff_out = dir.path().join("reg_ffmpeg.mp4");
+    let ff_res = render_project(&proj, &RenderOptions::new(&ff_out)).unwrap();
+    assert!(ff_out.exists());
+    let fc = ff_res
+        .ffmpeg_args
+        .windows(2)
+        .find(|w| w[0] == "-filter_complex")
+        .map(|w| w[1].as_str())
+        .unwrap_or("");
+    assert!(
+        fc.contains("(T-0.6000)"),
+        "expected vector opacity expression to offset by start_sec=0.6000, got: {fc}"
+    );
+    let ff_probed = probe_media(&ff_out).unwrap();
+    assert!(ff_probed.has_audio);
+    assert_eq!(ff_probed.width, Some(240));
+
+    // 2. RenderBackend::Gpu with odd canvas (359x639) AND sub-frame duration (0.01s @ 10fps)
+    let mut gpu_odd_proj =
+        TimelineProject::new_with_preset("gpu_odd_subframe", ProjectPreset::ShortDrama9x16);
+    gpu_odd_proj.canvas.width = 359;
+    gpu_odd_proj.canvas.height = 639;
+    gpu_odd_proj.canvas.fps = 10.0;
+    gpu_odd_proj
+        .add_video_clip(
+            src_mp4.to_string_lossy().to_string(),
+            0.0,
+            0.01,
+            0.8,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    let gpu_odd_out = dir.path().join("gpu_odd_subframe.mp4");
+    let gpu_res = render_project(
+        &gpu_odd_proj,
+        &RenderOptions {
+            output_path: gpu_odd_out.clone(),
+            backend: RenderBackend::Gpu,
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(gpu_res.backend_used, "gpu");
+    let gpu_probed = probe_media(&gpu_odd_out).unwrap();
+    assert_eq!(gpu_probed.width, Some(358));
+    assert_eq!(gpu_probed.height, Some(638));
+    assert!(gpu_probed.has_audio);
+
+    let ffprobe_streams = Command::new("ffprobe")
+        .args([
+            "-v",
+            "quiet",
+            "-print_format",
+            "json",
+            "-show_streams",
+            gpu_odd_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(ffprobe_streams.status.success());
+    let streams_str = String::from_utf8_lossy(&ffprobe_streams.stdout);
+    assert!(
+        streams_str.contains("\"codec_type\": \"video\""),
+        "expected video stream in sub-frame GPU MP4: {streams_str}"
+    );
+
+    // 3. SRT & VTT with whitespace-only blank lines and tight WEBVTT header
+    let dummy_wav = dir.path().join("dummy_16k.wav");
+    write_sine_wav(&dummy_wav, 16000, 1.5, &[(0.1, 1.2, 440.0, 0.3)]);
+
+    let ws_srt = dir.path().join("ws_blank.srt");
+    fs::write(
+        &ws_srt,
+        "1\r\n00:00:00,100 --> 00:00:00,600\r\nAlpha\r\n   \t  \r\n2\r\n00:00:00,700 --> 00:00:01,200\r\nBeta\r\n",
+    )
+    .unwrap();
+    let srt_tr = TranscriptImportBackend::new()
+        .transcribe(
+            &dummy_wav,
+            &AsrOptions {
+                transcript_path: Some(ws_srt),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(srt_tr.segments.len(), 2);
+    assert_eq!(srt_tr.segments[0].text, "Alpha");
+    assert_eq!(srt_tr.segments[1].text, "Beta");
+
+    let tight_vtt = dir.path().join("tight.vtt");
+    fs::write(
+        &tight_vtt,
+        "\u{feff}WEBVTT\r\nKind: captions\r\nLanguage: en\r\n00:00.100 --> 00:00.600 align:start\r\nTight first\r\n   \r\n00:00.700 --> 00:01.300\r\nSecond cue\r\n",
+    )
+    .unwrap();
+    let vtt_tr = TranscriptImportBackend::new()
+        .transcribe(
+            &dummy_wav,
+            &AsrOptions {
+                transcript_path: Some(tight_vtt),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(vtt_tr.segments.len(), 2);
+    assert_eq!(vtt_tr.segments[0].text, "Tight first");
+    assert_eq!(vtt_tr.segments[1].text, "Second cue");
+
+    // 4. 100% silent audio returns empty speech_segments (not a bogus full-clip segment)
+    let all_silent_wav = dir.path().join("all_silent.wav");
+    write_sine_wav(&all_silent_wav, 48000, 2.0, &[]);
+    let sil_report = detect_silence_gaps(&all_silent_wav, -35.0, 0.5, 0.05).unwrap();
+    assert!(!sil_report.silent_spans.is_empty());
+    assert!(
+        sil_report.speech_segments.is_empty(),
+        "expected empty speech_segments for 100% silent media, got {:?}",
+        sil_report.speech_segments
+    );
+
+    let mut sil_proj = TimelineProject::new_with_preset("all_sil", ProjectPreset::ShortDrama9x16);
+    let added = auto_cut_into_project(
+        &mut sil_proj,
+        &all_silent_wav,
+        AutoCutMode::Silence,
+        -35.0,
+        0.5,
+        0.05,
+        0.3,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    assert!(added.is_empty());
+    assert!(sil_proj.video_track.is_empty());
 }

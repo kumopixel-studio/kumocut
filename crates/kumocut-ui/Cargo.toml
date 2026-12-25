@@ -1,0 +1,26 @@
+[package]
+name = "kumocut-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Tauri v2 human-AI collaborative preview window and live SharedPreviewSession bridge for kumocut."
+
+[dependencies]
+tauri = "2"
+tiny_http = "0.12"
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+image = { version = "0.25", default-features = false, features = ["png"] }
+kumocut-timeline = { workspace = true }
+kumocut-render = { workspace = true }
+kumocut-render-gpu = { workspace = true }
+kumocut-text = { workspace = true }
+
+[build-dependencies]
+tauri-build = "2"
+
+[dev-dependencies]
+tempfile = { workspace = true }

@@ -1,0 +1,957 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Once;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tempfile::TempDir;
+use ureq::unversioned::multipart::Form;
+
+use kumocut_timeline::{SubtitlePosition, SubtitleStyle, TimelineProject};
+
+use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
+use crate::probe::probe_media;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AsrOptions {
+    #[serde(default)]
+    pub language: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub endpoint_url: Option<String>,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub cli_bin: Option<String>,
+    #[serde(default)]
+    pub transcript_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsrWord {
+    pub word: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    #[serde(default)]
+    pub probability: Option<f32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsrSegment {
+    pub id: usize,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+    #[serde(default)]
+    pub words: Vec<AsrWord>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AsrTranscript {
+    pub backend: String,
+    #[serde(default)]
+    pub language: Option<String>,
+    pub duration_sec: f64,
+    pub segments: Vec<AsrSegment>,
+}
+
+pub trait AsrBackend: Send + Sync {
+    fn name(&self) -> &str;
+    fn transcribe(&self, audio_wav: &Path, opts: &AsrOptions)
+    -> Result<AsrTranscript, RenderError>;
+}
+
+/// Probes `media_path`, extracts/normalizes a 16kHz mono PCM WAV via `ffmpeg` when needed
+/// (e.g. `.mp4`, `.mkv`, `.mp3`, stereo or non-16kHz `.wav`), and invokes `backend.transcribe`.
+pub fn transcribe_media(
+    media_path: &Path,
+    backend: &dyn AsrBackend,
+    opts: &AsrOptions,
+) -> Result<AsrTranscript, RenderError> {
+    if !media_path.exists() {
+        return Err(RenderError::Probe(format!(
+            "media file does not exist: {}",
+            media_path.display()
+        )));
+    }
+
+    let info = probe_media(media_path)?;
+    if !info.has_audio {
+        return Err(RenderError::Asr(format!(
+            "media file has no audio stream: {}",
+            media_path.display()
+        )));
+    }
+
+    let is_wav_ext = media_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+    let already_16k_mono_wav = is_wav_ext
+        && info.video_codec.is_none()
+        && info.audio_sample_rate == Some(16_000)
+        && info.audio_channels == Some(1);
+
+    let mut _temp_dir: Option<TempDir> = None;
+    let wav_path = if already_16k_mono_wav {
+        media_path.to_path_buf()
+    } else {
+        ensure_ffmpeg()?;
+        let td = TempDir::new()?;
+        let out_wav = td.path().join("asr_input_16k_mono.wav");
+        let args = vec![
+            "-i".to_string(),
+            media_path.to_string_lossy().to_string(),
+            "-vn".to_string(),
+            "-ac".to_string(),
+            "1".to_string(),
+            "-ar".to_string(),
+            "16000".to_string(),
+            "-c:a".to_string(),
+            "pcm_s16le".to_string(),
+            "-y".to_string(),
+            out_wav.to_string_lossy().to_string(),
+        ];
+        run_command("ffmpeg", &args)?;
+        _temp_dir = Some(td);
+        out_wav
+    };
+
+    let mut transcript = backend.transcribe(&wav_path, opts)?;
+    if transcript.duration_sec <= 0.0 && info.duration_sec > 0.0 {
+        transcript.duration_sec = info.duration_sec;
+    }
+    Ok(transcript)
+}
+
+/// Inserts transcribed `AsrSegment` entries into `project.subtitle_track`.
+pub fn apply_transcript_to_project(
+    project: &mut TimelineProject,
+    transcript: &AsrTranscript,
+    style: SubtitleStyle,
+    position: SubtitlePosition,
+) -> Result<Vec<String>, RenderError> {
+    let mut created_ids = Vec::new();
+    for seg in &transcript.segments {
+        let text = seg.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        let start = seg.start_sec.max(0.0);
+        let end = if seg.end_sec > start {
+            seg.end_sec
+        } else {
+            start + 0.25
+        };
+        let id = project
+            .add_subtitle(start, end, text.to_string(), style, position)
+            .map_err(|e| RenderError::Timeline(e.to_string()))?;
+        created_ids.push(id);
+    }
+    Ok(created_ids)
+}
+
+// ---------------------------------------------------------------------------
+// 1. OpenAI Whisper HTTP Backend
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct OpenAiWhisperHttpBackend;
+
+impl OpenAiWhisperHttpBackend {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl AsrBackend for OpenAiWhisperHttpBackend {
+    fn name(&self) -> &str {
+        "openai-http"
+    }
+
+    fn transcribe(
+        &self,
+        audio_wav: &Path,
+        opts: &AsrOptions,
+    ) -> Result<AsrTranscript, RenderError> {
+        let endpoint = opts
+            .endpoint_url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("https://api.openai.com/v1/audio/transcriptions");
+        let model = opts
+            .model
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("whisper-1");
+
+        let mut form = Form::new()
+            .file("file", audio_wav)
+            .map_err(|e| RenderError::Asr(format!("attach audio file: {e}")))?
+            .text("model", model)
+            .text("response_format", "verbose_json");
+
+        if let Some(lang) = opts.language.as_deref().filter(|s| !s.trim().is_empty()) {
+            form = form.text("language", lang);
+        }
+        if let Some(prompt) = opts.prompt.as_deref().filter(|s| !s.trim().is_empty()) {
+            form = form.text("prompt", prompt);
+        }
+
+        ensure_rustls_provider();
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(120)))
+            .build()
+            .into();
+
+        let mut req = agent.post(endpoint);
+        let env_key = std::env::var("OPENAI_API_KEY").ok();
+        let api_key = opts
+            .api_key
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| env_key.as_deref().filter(|s| !s.trim().is_empty()));
+        if let Some(key) = api_key {
+            req = req.header("Authorization", &format!("Bearer {key}"));
+        }
+
+        let mut resp = req
+            .send(form)
+            .map_err(|e| RenderError::Http(format!("POST {endpoint}: {e}")))?;
+        let body = resp
+            .body_mut()
+            .read_to_string()
+            .map_err(|e| RenderError::Http(format!("read response from {endpoint}: {e}")))?;
+
+        let duration_hint = wav_duration_sec(audio_wav).unwrap_or(0.0);
+        parse_whisper_json_str(self.name(), &body, duration_hint)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. External Whisper CLI Backend
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct WhisperCliBackend;
+
+impl WhisperCliBackend {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl AsrBackend for WhisperCliBackend {
+    fn name(&self) -> &str {
+        "whisper-cli"
+    }
+
+    fn transcribe(
+        &self,
+        audio_wav: &Path,
+        opts: &AsrOptions,
+    ) -> Result<AsrTranscript, RenderError> {
+        let cli_bin = resolve_whisper_cli_bin(opts.cli_bin.as_deref())?;
+        let out_dir = TempDir::new()?;
+
+        let mut args = vec![
+            audio_wav.to_string_lossy().to_string(),
+            "--output_format".to_string(),
+            "json".to_string(),
+            "--output_dir".to_string(),
+            out_dir.path().to_string_lossy().to_string(),
+        ];
+        if let Some(model) = opts.model.as_deref().filter(|s| !s.trim().is_empty()) {
+            args.push("--model".to_string());
+            args.push(model.to_string());
+        }
+        if let Some(lang) = opts.language.as_deref().filter(|s| !s.trim().is_empty()) {
+            args.push("--language".to_string());
+            args.push(lang.to_string());
+        }
+
+        run_command(&cli_bin, &args)?;
+
+        let stem = audio_wav
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("audio");
+        let duration_hint = wav_duration_sec(audio_wav).unwrap_or(0.0);
+
+        let preferred_json = out_dir.path().join(format!("{stem}.json"));
+        if preferred_json.exists() {
+            let raw = fs::read_to_string(&preferred_json)?;
+            return parse_whisper_json_str(self.name(), &raw, duration_hint);
+        }
+
+        let preferred_srt = out_dir.path().join(format!("{stem}.srt"));
+        if preferred_srt.exists() {
+            let raw = fs::read_to_string(&preferred_srt)?;
+            return parse_srt_str(self.name(), &raw, opts.language.clone(), duration_hint);
+        }
+
+        // Fall back to any .json or .srt file written into out_dir.
+        let mut first_json = None;
+        let mut first_srt = None;
+        for entry in fs::read_dir(out_dir.path())? {
+            let entry = entry?;
+            let path = entry.path();
+            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+                if ext.eq_ignore_ascii_case("json") && first_json.is_none() {
+                    first_json = Some(path);
+                } else if ext.eq_ignore_ascii_case("srt") && first_srt.is_none() {
+                    first_srt = Some(path);
+                }
+            }
+        }
+
+        if let Some(path) = first_json {
+            let raw = fs::read_to_string(path)?;
+            return parse_whisper_json_str(self.name(), &raw, duration_hint);
+        }
+        if let Some(path) = first_srt {
+            let raw = fs::read_to_string(path)?;
+            return parse_srt_str(self.name(), &raw, opts.language.clone(), duration_hint);
+        }
+
+        Err(RenderError::Asr(format!(
+            "whisper CLI '{cli_bin}' succeeded but produced no .json or .srt output in {}",
+            out_dir.path().display()
+        )))
+    }
+}
+
+fn resolve_whisper_cli_bin(explicit: Option<&str>) -> Result<String, RenderError> {
+    if let Some(bin) = explicit.filter(|s| !s.trim().is_empty()) {
+        return Ok(bin.to_string());
+    }
+    for candidate in ["whisper", "whisper-cli"] {
+        if std::process::Command::new(candidate)
+            .arg("--help")
+            .output()
+            .is_ok()
+        {
+            return Ok(candidate.to_string());
+        }
+    }
+    Err(RenderError::BinaryNotFound(
+        "whisper (or specify --cli-bin)".to_string(),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// 3. Transcript Import Backend (SRT / VTT / JSON / TXT)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct TranscriptImportBackend {
+    pub path: Option<PathBuf>,
+}
+
+impl TranscriptImportBackend {
+    pub fn new() -> Self {
+        Self { path: None }
+    }
+
+    pub fn from_path(path: impl Into<PathBuf>) -> Self {
+        Self {
+            path: Some(path.into()),
+        }
+    }
+}
+
+impl AsrBackend for TranscriptImportBackend {
+    fn name(&self) -> &str {
+        "import"
+    }
+
+    fn transcribe(
+        &self,
+        audio_wav: &Path,
+        opts: &AsrOptions,
+    ) -> Result<AsrTranscript, RenderError> {
+        let transcript_path = opts
+            .transcript_path
+            .as_deref()
+            .or(self.path.as_deref())
+            .ok_or_else(|| {
+                RenderError::Asr(
+                    "TranscriptImportBackend requires opts.transcript_path".to_string(),
+                )
+            })?;
+
+        if !transcript_path.exists() {
+            return Err(RenderError::Asr(format!(
+                "transcript file does not exist: {}",
+                transcript_path.display()
+            )));
+        }
+
+        let raw = fs::read_to_string(transcript_path)?;
+        let duration_hint = wav_duration_sec(audio_wav).unwrap_or(0.0);
+        let ext = transcript_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        match ext.as_str() {
+            "srt" => parse_srt_str(self.name(), &raw, opts.language.clone(), duration_hint),
+            "vtt" => parse_vtt_str(self.name(), &raw, opts.language.clone(), duration_hint),
+            "json" => parse_whisper_json_str(self.name(), &raw, duration_hint),
+            "txt" => parse_txt_str(self.name(), &raw, opts.language.clone(), duration_hint),
+            _ => {
+                // Auto-detect from content when extension is omitted/unusual.
+                let clean = strip_bom_and_crlf(&raw);
+                let trimmed = clean.trim_start();
+                if trimmed.starts_with('{') || trimmed.starts_with('[') {
+                    parse_whisper_json_str(self.name(), &raw, duration_hint)
+                } else if trimmed.starts_with("WEBVTT") {
+                    parse_vtt_str(self.name(), &raw, opts.language.clone(), duration_hint)
+                } else if clean.contains("-->") {
+                    parse_srt_str(self.name(), &raw, opts.language.clone(), duration_hint)
+                } else {
+                    parse_txt_str(self.name(), &raw, opts.language.clone(), duration_hint)
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Deterministic Mock Backend
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default)]
+pub struct MockAsrBackend {
+    pub custom_segments: Option<Vec<AsrSegment>>,
+    pub language: Option<String>,
+}
+
+impl MockAsrBackend {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn with_segments(segments: Vec<AsrSegment>) -> Self {
+        Self {
+            custom_segments: Some(segments),
+            language: Some("en".to_string()),
+        }
+    }
+}
+
+impl AsrBackend for MockAsrBackend {
+    fn name(&self) -> &str {
+        "mock"
+    }
+
+    fn transcribe(
+        &self,
+        audio_wav: &Path,
+        opts: &AsrOptions,
+    ) -> Result<AsrTranscript, RenderError> {
+        let duration = wav_duration_sec(audio_wav).unwrap_or(2.0).max(0.2);
+        let language = opts
+            .language
+            .clone()
+            .or_else(|| self.language.clone())
+            .or_else(|| Some("en".to_string()));
+
+        if let Some(custom) = &self.custom_segments {
+            let max_end = custom.iter().map(|s| s.end_sec).fold(duration, f64::max);
+            return Ok(AsrTranscript {
+                backend: self.name().to_string(),
+                language,
+                duration_sec: round3(max_end),
+                segments: custom.clone(),
+            });
+        }
+
+        let seg_count = if duration >= 2.4 { 2 } else { 1 };
+        let mut segments = Vec::with_capacity(seg_count);
+        if seg_count == 1 {
+            let s = 0.1_f64.min(duration * 0.1);
+            let e = (duration - 0.1).max(s + 0.2);
+            segments.push(AsrSegment {
+                id: 0,
+                start_sec: round3(s),
+                end_sec: round3(e),
+                text: "You really thought I wouldn't find out?".to_string(),
+                words: vec![
+                    AsrWord {
+                        word: "You".to_string(),
+                        start_sec: round3(s),
+                        end_sec: round3(s + (e - s) * 0.25),
+                        probability: Some(0.98),
+                    },
+                    AsrWord {
+                        word: "really".to_string(),
+                        start_sec: round3(s + (e - s) * 0.25),
+                        end_sec: round3(s + (e - s) * 0.55),
+                        probability: Some(0.97),
+                    },
+                    AsrWord {
+                        word: "did?".to_string(),
+                        start_sec: round3(s + (e - s) * 0.55),
+                        end_sec: round3(e),
+                        probability: Some(0.99),
+                    },
+                ],
+            });
+        } else {
+            let mid = duration * 0.5;
+            segments.push(AsrSegment {
+                id: 0,
+                start_sec: 0.1,
+                end_sec: round3((mid - 0.08).max(0.35)),
+                text: "Hold on, let me explain everything!".to_string(),
+                words: vec![],
+            });
+            segments.push(AsrSegment {
+                id: 1,
+                start_sec: round3(mid + 0.05),
+                end_sec: round3((duration - 0.1).max(mid + 0.3)),
+                text: "It's too late for excuses now.".to_string(),
+                words: vec![],
+            });
+        }
+
+        Ok(AsrTranscript {
+            backend: self.name().to_string(),
+            language,
+            duration_sec: round3(duration),
+            segments,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsers & Helpers
+// ---------------------------------------------------------------------------
+
+fn strip_bom_and_crlf(raw: &str) -> String {
+    raw.trim_start_matches('\u{feff}').replace("\r\n", "\n")
+}
+
+fn wav_duration_sec(path: &Path) -> Option<f64> {
+    let reader = hound::WavReader::open(path).ok()?;
+    let spec = reader.spec();
+    if spec.sample_rate == 0 || spec.channels == 0 {
+        return None;
+    }
+    let frames = reader.duration();
+    Some(frames as f64 / spec.sample_rate as f64)
+}
+
+pub(crate) fn parse_whisper_json_str(
+    backend_name: &str,
+    raw: &str,
+    duration_hint: f64,
+) -> Result<AsrTranscript, RenderError> {
+    let clean = strip_bom_and_crlf(raw);
+    let val: Value = serde_json::from_str(&clean)?;
+
+    // Direct AsrTranscript payload support
+    if val.get("segments").is_some()
+        && val.get("backend").is_some()
+        && val.get("duration_sec").is_some()
+        && let Ok(mut parsed) = serde_json::from_value::<AsrTranscript>(val.clone())
+    {
+        if parsed.backend.trim().is_empty() {
+            parsed.backend = backend_name.to_string();
+        }
+        return Ok(parsed);
+    }
+
+    // Bare array of segments support
+    if let Some(arr) = val.as_array() {
+        let segments = parse_json_segments(arr, &[]);
+        let dur = segments
+            .iter()
+            .map(|s| s.end_sec)
+            .fold(duration_hint, f64::max);
+        return Ok(AsrTranscript {
+            backend: backend_name.to_string(),
+            language: None,
+            duration_sec: round3(dur),
+            segments,
+        });
+    }
+
+    let language = val
+        .get("language")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
+    let top_words = val
+        .get("words")
+        .and_then(Value::as_array)
+        .map(|a| parse_json_words(a))
+        .unwrap_or_default();
+
+    let mut segments = val
+        .get("segments")
+        .and_then(Value::as_array)
+        .map(|arr| parse_json_segments(arr, &top_words))
+        .unwrap_or_default();
+
+    if segments.is_empty()
+        && let Some(text) = val.get("text").and_then(Value::as_str)
+        && !text.trim().is_empty()
+    {
+        let end = duration_hint.max(1.0);
+        segments.push(AsrSegment {
+            id: 0,
+            start_sec: 0.0,
+            end_sec: round3(end),
+            text: text.trim().to_string(),
+            words: top_words,
+        });
+    }
+
+    let duration_sec = val
+        .get("duration")
+        .or_else(|| val.get("duration_sec"))
+        .and_then(Value::as_f64)
+        .unwrap_or_else(|| {
+            segments
+                .iter()
+                .map(|s| s.end_sec)
+                .fold(duration_hint, f64::max)
+        });
+
+    Ok(AsrTranscript {
+        backend: backend_name.to_string(),
+        language,
+        duration_sec: round3(duration_sec),
+        segments,
+    })
+}
+
+fn parse_json_words(arr: &[Value]) -> Vec<AsrWord> {
+    arr.iter()
+        .filter_map(|w| {
+            let word = w
+                .get("word")
+                .or_else(|| w.get("text"))
+                .and_then(Value::as_str)?
+                .trim()
+                .to_string();
+            let start_sec = w
+                .get("start")
+                .or_else(|| w.get("start_sec"))
+                .and_then(Value::as_f64)?;
+            let end_sec = w
+                .get("end")
+                .or_else(|| w.get("end_sec"))
+                .and_then(Value::as_f64)?;
+            let probability = w
+                .get("probability")
+                .and_then(Value::as_f64)
+                .map(|p| p as f32);
+            Some(AsrWord {
+                word,
+                start_sec: round3(start_sec),
+                end_sec: round3(end_sec),
+                probability,
+            })
+        })
+        .collect()
+}
+
+fn parse_json_segments(arr: &[Value], top_words: &[AsrWord]) -> Vec<AsrSegment> {
+    let mut segments = Vec::new();
+    for (idx, item) in arr.iter().enumerate() {
+        let id = item
+            .get("id")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(idx);
+        let start_sec = item
+            .get("start")
+            .or_else(|| item.get("start_sec"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        let end_sec = item
+            .get("end")
+            .or_else(|| item.get("end_sec"))
+            .and_then(Value::as_f64)
+            .unwrap_or(start_sec + 0.5);
+        let text = item
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if text.is_empty() {
+            continue;
+        }
+        let mut words = item
+            .get("words")
+            .and_then(Value::as_array)
+            .map(|a| parse_json_words(a))
+            .unwrap_or_default();
+        if words.is_empty() && !top_words.is_empty() {
+            words = top_words
+                .iter()
+                .filter(|w| w.start_sec >= start_sec - 0.02 && w.end_sec <= end_sec + 0.02)
+                .cloned()
+                .collect();
+        }
+        segments.push(AsrSegment {
+            id,
+            start_sec: round3(start_sec),
+            end_sec: round3(end_sec),
+            text,
+            words,
+        });
+    }
+    segments
+}
+
+fn split_non_empty_blocks(clean: &str) -> Vec<Vec<&str>> {
+    let mut blocks = Vec::new();
+    let mut cur = Vec::new();
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if !cur.is_empty() {
+                blocks.push(cur);
+                cur = Vec::new();
+            }
+        } else {
+            cur.push(trimmed);
+        }
+    }
+    if !cur.is_empty() {
+        blocks.push(cur);
+    }
+    blocks
+}
+
+fn parse_srt_str(
+    backend_name: &str,
+    raw: &str,
+    language: Option<String>,
+    duration_hint: f64,
+) -> Result<AsrTranscript, RenderError> {
+    let clean = strip_bom_and_crlf(raw);
+    let mut segments = Vec::new();
+    for lines in split_non_empty_blocks(&clean) {
+        let Some(arrow_pos) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let Some((start_sec, end_sec)) = parse_timestamp_range(lines[arrow_pos]) else {
+            continue;
+        };
+        let text = lines[arrow_pos + 1..].join(" ").trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        segments.push(AsrSegment {
+            id: segments.len(),
+            start_sec: round3(start_sec),
+            end_sec: round3(end_sec),
+            text,
+            words: vec![],
+        });
+    }
+    let duration_sec = segments
+        .iter()
+        .map(|s| s.end_sec)
+        .fold(duration_hint, f64::max);
+    Ok(AsrTranscript {
+        backend: backend_name.to_string(),
+        language,
+        duration_sec: round3(duration_sec),
+        segments,
+    })
+}
+
+fn parse_vtt_str(
+    backend_name: &str,
+    raw: &str,
+    language: Option<String>,
+    duration_hint: f64,
+) -> Result<AsrTranscript, RenderError> {
+    let clean = strip_bom_and_crlf(raw);
+    let mut segments = Vec::new();
+    for lines in split_non_empty_blocks(&clean) {
+        let first = lines[0];
+        if first.starts_with("NOTE") || first.starts_with("STYLE") || first.starts_with("REGION") {
+            continue;
+        }
+        let Some(arrow_pos) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        if first.starts_with("WEBVTT") && arrow_pos == 0 {
+            continue;
+        }
+        let Some((start_sec, end_sec)) = parse_timestamp_range(lines[arrow_pos]) else {
+            continue;
+        };
+        let text = lines[arrow_pos + 1..].join(" ").trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        segments.push(AsrSegment {
+            id: segments.len(),
+            start_sec: round3(start_sec),
+            end_sec: round3(end_sec),
+            text,
+            words: vec![],
+        });
+    }
+    let duration_sec = segments
+        .iter()
+        .map(|s| s.end_sec)
+        .fold(duration_hint, f64::max);
+    Ok(AsrTranscript {
+        backend: backend_name.to_string(),
+        language,
+        duration_sec: round3(duration_sec),
+        segments,
+    })
+}
+
+static INIT_CRYPTO_PROVIDER: Once = Once::new();
+
+fn ensure_rustls_provider() {
+    INIT_CRYPTO_PROVIDER.call_once(|| {
+        let _ = rustls_rustcrypto::provider().install_default();
+    });
+}
+
+fn parse_txt_str(
+    backend_name: &str,
+    raw: &str,
+    language: Option<String>,
+    duration_hint: f64,
+) -> Result<AsrTranscript, RenderError> {
+    let clean = strip_bom_and_crlf(raw);
+    let lines: Vec<&str> = clean
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Ok(AsrTranscript {
+            backend: backend_name.to_string(),
+            language,
+            duration_sec: round3(duration_hint),
+            segments: vec![],
+        });
+    }
+
+    let mut timestamped = Vec::new();
+    let mut plain = Vec::new();
+    for line in &lines {
+        if let Some((s, e, txt)) = parse_bracketed_txt_line(line) {
+            timestamped.push((s, e, txt));
+        } else {
+            plain.push(*line);
+        }
+    }
+
+    let segments: Vec<AsrSegment> = if !timestamped.is_empty() {
+        timestamped
+            .into_iter()
+            .enumerate()
+            .map(|(id, (start_sec, end_sec, text))| AsrSegment {
+                id,
+                start_sec: round3(start_sec),
+                end_sec: round3(end_sec),
+                text,
+                words: vec![],
+            })
+            .collect()
+    } else {
+        let total = if duration_hint > 0.2 {
+            duration_hint
+        } else {
+            plain.len() as f64 * 2.0
+        };
+        let step = total / plain.len() as f64;
+        plain
+            .into_iter()
+            .enumerate()
+            .map(|(id, text)| {
+                let start_sec = id as f64 * step;
+                let end_sec = (id + 1) as f64 * step;
+                AsrSegment {
+                    id,
+                    start_sec: round3(start_sec),
+                    end_sec: round3(end_sec),
+                    text: text.to_string(),
+                    words: vec![],
+                }
+            })
+            .collect()
+    };
+
+    let duration_sec = segments
+        .iter()
+        .map(|s| s.end_sec)
+        .fold(duration_hint, f64::max);
+    Ok(AsrTranscript {
+        backend: backend_name.to_string(),
+        language,
+        duration_sec: round3(duration_sec),
+        segments,
+    })
+}
+
+fn parse_bracketed_txt_line(line: &str) -> Option<(f64, f64, String)> {
+    let rest = line.strip_prefix('[')?;
+    let (range_part, text_part) = rest.split_once(']')?;
+    let (start_str, end_str) = range_part
+        .split_once("->")
+        .or_else(|| range_part.split_once('-'))?;
+    let start = parse_timecode(start_str.trim())?;
+    let end = parse_timecode(end_str.trim())?;
+    let text = text_part.trim().to_string();
+    if text.is_empty() || end <= start {
+        return None;
+    }
+    Some((start, end, text))
+}
+
+fn parse_timestamp_range(line: &str) -> Option<(f64, f64)> {
+    let (left, right) = line.split_once("-->")?;
+    let start_tok = left.split_whitespace().next()?;
+    // Ignore trailing VTT cue settings (e.g., `00:01.500 align:start position:0%`)
+    let end_tok = right.split_whitespace().next()?;
+    let start = parse_timecode(start_tok)?;
+    let end = parse_timecode(end_tok)?;
+    if end <= start {
+        return None;
+    }
+    Some((start, end))
+}
+
+fn parse_timecode(raw: &str) -> Option<f64> {
+    let norm = raw.trim().replace(',', ".");
+    let parts: Vec<&str> = norm.split(':').collect();
+    match parts.len() {
+        2 => {
+            let m: f64 = parts[0].parse().ok()?;
+            let s: f64 = parts[1].parse().ok()?;
+            Some(m * 60.0 + s)
+        }
+        3 => {
+            let h: f64 = parts[0].parse().ok()?;
+            let m: f64 = parts[1].parse().ok()?;
+            let s: f64 = parts[2].parse().ok()?;
+            Some(h * 3600.0 + m * 60.0 + s)
+        }
+        _ => norm.parse::<f64>().ok(),
+    }
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}

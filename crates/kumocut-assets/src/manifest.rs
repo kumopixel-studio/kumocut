@@ -62,6 +62,10 @@ pub struct PackManifest {
     #[serde(default)]
     pub description: Option<String>,
     #[serde(default)]
+    pub archive_url: Option<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
     pub assets: Vec<PackAssetOverride>,
 }
 
@@ -74,6 +78,13 @@ impl PackManifest {
     pub fn effective_ai_train_allowed(&self) -> bool {
         self.ai_train_allowed
             .unwrap_or_else(|| self.license.default_ai_train_allowed())
+    }
+
+    pub fn is_open_redistributable(&self) -> bool {
+        matches!(
+            self.license,
+            LicenseKind::Cc0 | LicenseKind::Mit | LicenseKind::Apache2 | LicenseKind::Ofl
+        ) && self.effective_redistribute_allowed()
     }
 }
 

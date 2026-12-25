@@ -1,6 +1,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
+use kumocut_render_gpu::GpuRenderError;
+use kumocut_text::TextRenderError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -21,6 +23,14 @@ pub enum RenderError {
     Timeline(String),
     #[error("media probe error: {0}")]
     Probe(String),
+    #[error("GPU render error: {0}")]
+    Gpu(#[from] GpuRenderError),
+    #[error("vector text render error: {0}")]
+    Text(#[from] TextRenderError),
+    #[error("ASR error: {0}")]
+    Asr(String),
+    #[error("HTTP error: {0}")]
+    Http(String),
 }
 
 pub fn ensure_ffmpeg() -> Result<(), RenderError> {

@@ -1,10 +1,19 @@
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::thread;
+
 use tempfile::TempDir;
 
 use kumocut_timeline::subtitle_ass::{convert_highlights, format_ass_time};
 use kumocut_timeline::{
-    EffectKind, FitMode, IssueSeverity, LutConfig, ProjectPreset, SubtitlePosition, SubtitleStyle,
-    TimelineProject, generate_ass, load_project, push_undo_snapshot, redo, save_project, undo,
-    validate_project,
+    BlendMode, ChromaKeyConfig, DuckingParams, EasingKind, EffectKind, FancyCaptionPreset, FitMode,
+    IssueSeverity, Keyframe, KeyframeProperty, LutConfig, MacroParams, NameplateAlign, OverlayKind,
+    OverlayParams, PreviewState, ProjectPreset, SidechainSource, SubtitlePosition, SubtitleStyle,
+    TIMELINE_SCHEMA_VERSION, TimelineProject, TransitionKind, VectorOverlayKind, WeChatTheme,
+    apply_macro, effective_transition_overlap_sec, evaluate_keyframes, generate_ass,
+    load_or_init_preview_state, load_preview_state, load_project, mutate_preview_state_locked,
+    preview_state_path, push_undo_snapshot, redo, save_preview_state, save_project,
+    touch_preview_state, undo, update_project_locked, validate_project, with_project_lock,
 };
 
 #[test]
@@ -152,4 +161,579 @@ fn remove_by_id_works_across_tracks() {
     assert!(p.remove_by_id(&v1).unwrap());
     assert!(p.video_track.is_empty());
     assert!(p.sfx_track.is_empty());
+}
+
+#[test]
+fn backward_compatible_v1_json_deserializes_with_defaults() {
+    let legacy_json = r#"{
+      "schema_version": 1,
+      "name": "legacy_ep",
+      "canvas": { "width": 1080, "height": 1920, "fps": 30.0 },
+      "next_id_counters": { "v": 1 },
+      "video_track": [
+        { "id": "v1", "source": "a.mp4", "in_sec": 0.0, "out_sec": 4.0 }
+      ],
+      "sfx_track": [],
+      "bgm_track": [],
+      "subtitle_track": [],
+      "effects": [
+        { "id": "fx1", "kind": { "type": "flash_white", "duration_sec": 0.2 }, "start_sec": 1.0 }
+      ]
+    }"#;
+
+    let project: TimelineProject = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(project.schema_version, TIMELINE_SCHEMA_VERSION);
+    assert_eq!(project.video_track.len(), 1);
+    assert!(project.video_track[0].keyframes.is_empty());
+    assert!(project.overlay_track.is_empty());
+    assert!(project.transitions.is_empty());
+    assert!(project.ducking.is_empty());
+    assert!(project.vector_overlays.is_empty());
+    assert!(project.markers.is_empty());
+    assert!((project.total_duration_sec() - 4.0).abs() < 1e-6);
+}
+
+#[test]
+fn keyframes_evaluate_sorting_clamping_and_easings() {
+    let kfs = vec![
+        Keyframe {
+            time_sec: 2.0,
+            property: KeyframeProperty::Scale,
+            value: 2.0,
+            easing: EasingKind::Linear,
+        },
+        Keyframe {
+            time_sec: 0.0,
+            property: KeyframeProperty::Scale,
+            value: 1.0,
+            easing: EasingKind::Linear,
+        },
+        Keyframe {
+            time_sec: 1.0,
+            property: KeyframeProperty::Opacity,
+            value: 0.5,
+            easing: EasingKind::EaseInOut,
+        },
+    ];
+
+    // Clamping outside [0.0, 2.0]
+    assert!((evaluate_keyframes(&kfs, KeyframeProperty::Scale, -1.0, 9.0) - 1.0).abs() < 1e-6);
+    assert!((evaluate_keyframes(&kfs, KeyframeProperty::Scale, 5.0, 9.0) - 2.0).abs() < 1e-6);
+    // Midpoint linear
+    assert!((evaluate_keyframes(&kfs, KeyframeProperty::Scale, 1.0, 9.0) - 1.5).abs() < 1e-6);
+    // Missing property falls back to default
+    assert!(
+        (evaluate_keyframes(&kfs, KeyframeProperty::RotationDeg, 0.5, 45.0) - 45.0).abs() < 1e-6
+    );
+
+    // EaseIn / EaseOut / EaseInOut curves
+    let ease_in = vec![
+        Keyframe {
+            time_sec: 0.0,
+            property: KeyframeProperty::X,
+            value: 0.0,
+            easing: EasingKind::Linear,
+        },
+        Keyframe {
+            time_sec: 1.0,
+            property: KeyframeProperty::X,
+            value: 100.0,
+            easing: EasingKind::EaseIn,
+        },
+    ];
+    let v_in = evaluate_keyframes(&ease_in, KeyframeProperty::X, 0.5, 0.0);
+    assert!((v_in - 12.5).abs() < 1e-6); // 0.5^3 * 100
+
+    let ease_out = vec![
+        Keyframe {
+            time_sec: 0.0,
+            property: KeyframeProperty::X,
+            value: 0.0,
+            easing: EasingKind::Linear,
+        },
+        Keyframe {
+            time_sec: 1.0,
+            property: KeyframeProperty::X,
+            value: 100.0,
+            easing: EasingKind::EaseOut,
+        },
+    ];
+    let v_out = evaluate_keyframes(&ease_out, KeyframeProperty::X, 0.5, 0.0);
+    assert!((v_out - 87.5).abs() < 1e-6); // (1 - 0.5^3) * 100
+
+    let ease_inout = vec![
+        Keyframe {
+            time_sec: 0.0,
+            property: KeyframeProperty::X,
+            value: 0.0,
+            easing: EasingKind::Linear,
+        },
+        Keyframe {
+            time_sec: 1.0,
+            property: KeyframeProperty::X,
+            value: 100.0,
+            easing: EasingKind::EaseInOut,
+        },
+    ];
+    let v_q = evaluate_keyframes(&ease_inout, KeyframeProperty::X, 0.25, 0.0);
+    assert!((v_q - 15.625).abs() < 1e-6); // 0.25^2 * (3 - 0.5) * 100
+}
+
+#[test]
+fn transitions_overlap_timing_split_and_remove_reindex() {
+    let all_18 = [
+        TransitionKind::Crossfade,
+        TransitionKind::WipeLeft,
+        TransitionKind::WipeRight,
+        TransitionKind::WipeUp,
+        TransitionKind::WipeDown,
+        TransitionKind::SlideLeft,
+        TransitionKind::SlideRight,
+        TransitionKind::ZoomIn,
+        TransitionKind::RadialWipe,
+        TransitionKind::CircleOpen,
+        TransitionKind::CircleClose,
+        TransitionKind::Pixelize,
+        TransitionKind::DirectionalBlur,
+        TransitionKind::GlitchSlice,
+        TransitionKind::FlashCut,
+        TransitionKind::BurnBlack,
+        TransitionKind::DreamyDissolve,
+        TransitionKind::SpinSwirl,
+    ];
+    assert_eq!(all_18.len(), 18);
+    let roundtrip: Vec<TransitionKind> =
+        serde_json::from_str(&serde_json::to_string(&all_18).unwrap()).unwrap();
+    assert_eq!(roundtrip, all_18);
+
+    // Overlap formula clamping
+    assert!((effective_transition_overlap_sec(1.0, 2.0, 1.0) - 0.45).abs() < 1e-6);
+    assert!((effective_transition_overlap_sec(3.0, 3.0, 0.5) - 0.5).abs() < 1e-6);
+
+    let mut p = TimelineProject::new_with_preset("tr", ProjectPreset::ShortDrama9x16);
+    let v1 = p
+        .add_video_clip("a.mp4", 0.0, 4.0, 1.0, false, FitMode::Cover)
+        .unwrap();
+    let v2 = p
+        .add_video_clip("b.mp4", 0.0, 4.0, 1.0, false, FitMode::Cover)
+        .unwrap();
+    let v3 = p
+        .add_video_clip("c.mp4", 0.0, 4.0, 1.0, false, FitMode::Cover)
+        .unwrap();
+
+    let tr1 = p.add_transition(0, TransitionKind::Crossfade, 0.5).unwrap();
+    let tr2 = p
+        .add_transition(1, TransitionKind::GlitchSlice, 0.8)
+        .unwrap();
+    assert_eq!(tr1, "tr1");
+    assert_eq!(tr2, "tr2");
+
+    // 4.0 + 4.0 + 4.0 - 0.5 - 0.8 = 10.7
+    assert!((p.total_duration_sec() - 10.7).abs() < 1e-6);
+    let insp = p.inspect();
+    assert!((insp.video_clips[0].timeline_start_sec - 0.0).abs() < 1e-6);
+    assert!((insp.video_clips[0].timeline_end_sec - 4.0).abs() < 1e-6);
+    assert!((insp.video_clips[1].timeline_start_sec - 3.5).abs() < 1e-6);
+    assert!((insp.video_clips[1].timeline_end_sec - 7.5).abs() < 1e-6);
+    assert!((insp.video_clips[2].timeline_start_sec - 6.7).abs() < 1e-6);
+    assert!((insp.video_clips[2].timeline_end_sec - 10.7).abs() < 1e-6);
+
+    // Split v1 (index 0): [v1(0..2), v4(2..4), v2(0..4), v3(0..4)]
+    // tr1 moves from after_clip_index 0 -> 1 (right half's outgoing boundary), tr2 moves 1 -> 2
+    let (_, v4) = p.split_video_clip(&v1, 2.0).unwrap();
+    assert_eq!(v4, "v4");
+    assert_eq!(p.transitions[0].after_clip_index, 1);
+    assert_eq!(p.transitions[1].after_clip_index, 2);
+
+    // Remove v4 (index 1): tr1 (after_clip_index == 1) is removed; tr2 shifts 2 -> 1 (between v2 and v3)
+    assert!(p.remove_by_id(&v4).unwrap());
+    assert_eq!(p.transitions.len(), 1);
+    assert_eq!(p.transitions[0].id, tr2);
+    assert_eq!(p.transitions[0].after_clip_index, 1);
+
+    // Remove last clip v3 (index 2): tr2 (after_clip_index == 1) is orphaned and removed
+    assert!(p.remove_by_id(&v3).unwrap());
+    assert!(p.transitions.is_empty());
+
+    // Remove v2, leaving v1
+    assert!(p.remove_by_id(&v2).unwrap());
+    assert_eq!(p.video_track.len(), 1);
+}
+
+#[test]
+fn all_new_tracks_add_validate_and_remove_by_id() {
+    let mut p = TimelineProject::new_with_preset("tracks", ProjectPreset::ShortDrama9x16);
+    p.add_video_clip("main.mp4", 0.0, 5.0, 1.0, false, FitMode::Cover)
+        .unwrap();
+    let bgm1 = p
+        .add_bgm("bgm.wav", 0.0, Some(5.0), -18.0, true, 0.1, 0.2, None)
+        .unwrap();
+
+    let ov1 = p
+        .add_overlay(OverlayParams {
+            source: "green.mp4".into(),
+            kind: OverlayKind::ChromaKey,
+            in_sec: 0.0,
+            out_sec: 3.0,
+            timeline_start_sec: 0.5,
+            x: 0.1,
+            y: 0.1,
+            width: 0.4,
+            height: 0.4,
+            opacity: 0.9,
+            blend_mode: BlendMode::Screen,
+            chroma_key: Some(ChromaKeyConfig {
+                color: "#00FF00".into(),
+                similarity: 0.25,
+                blend: 0.10,
+            }),
+            volume: 1.0,
+            mute: true,
+        })
+        .unwrap();
+    assert_eq!(ov1, "ov1");
+
+    p.add_keyframe(
+        &ov1,
+        Keyframe {
+            time_sec: 0.5,
+            property: KeyframeProperty::X,
+            value: 0.2,
+            easing: EasingKind::EaseOut,
+        },
+    )
+    .unwrap();
+
+    let duck1 = p
+        .add_ducking(DuckingParams {
+            target_bgm_id: Some(bgm1.clone()),
+            sidechain_source: SidechainSource::MainDialogue,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(duck1, "duck1");
+
+    let vec1 = p
+        .add_vector_overlay(
+            0.5,
+            2.5,
+            0.5,
+            0.2,
+            VectorOverlayKind::FancyCaption {
+                text: "**SHOCK**".into(),
+                preset: FancyCaptionPreset::GoldImpact,
+                font_size: 64.0,
+                position: SubtitlePosition::Center,
+            },
+        )
+        .unwrap();
+    assert_eq!(vec1, "vec1");
+
+    let m1 = p
+        .add_marker(
+            1.25,
+            "Slap Impact",
+            Some("#EF4444".into()),
+            "human",
+            Some("Tighten reaction cut".into()),
+        )
+        .unwrap();
+    assert_eq!(m1, "m1");
+
+    // Add all 6 new EffectKind variants
+    for fx in [
+        EffectKind::ZoomPunch {
+            duration_sec: 0.2,
+            scale: 1.18,
+        },
+        EffectKind::Vignette {
+            duration_sec: 1.0,
+            intensity: 0.5,
+        },
+        EffectKind::ChromaticAberration {
+            duration_sec: 0.25,
+            intensity: 8.0,
+        },
+        EffectKind::Grayscale { duration_sec: 1.0 },
+        EffectKind::Blur {
+            duration_sec: 0.5,
+            radius: 6.0,
+        },
+        EffectKind::FlashRed {
+            duration_sec: 0.15,
+            opacity: 0.7,
+        },
+    ] {
+        p.add_effect(fx, 0.5).unwrap();
+    }
+
+    let insp = p.inspect();
+    assert_eq!(insp.overlay_count, 1);
+    assert_eq!(insp.ducking_count, 1);
+    assert_eq!(insp.vector_overlay_count, 1);
+    assert_eq!(insp.marker_count, 1);
+    assert_eq!(insp.effect_count, 6);
+    assert!(
+        !insp
+            .issues
+            .iter()
+            .any(|i| i.severity == IssueSeverity::Error)
+    );
+
+    // Validate warnings on missing ducking targets & out-of-range marker/vector
+    p.add_ducking(DuckingParams {
+        target_bgm_id: Some("bgm999".into()),
+        sidechain_source: SidechainSource::TrackId {
+            id: "missing_track".into(),
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    let m2 = p.add_marker(9.0, "Late marker", None, "ai", None).unwrap();
+    let issues = validate_project(&p);
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.message.contains("target_bgm_id 'bgm999'"))
+    );
+    assert!(
+        issues
+            .iter()
+            .any(|i| i.message.contains("TrackId 'missing_track'"))
+    );
+    assert!(issues.iter().any(|i| i.message.contains("marker time_sec")));
+
+    // remove_by_id across all new tracks
+    assert!(p.remove_by_id(&ov1).unwrap());
+    assert!(p.remove_by_id(&duck1).unwrap());
+    assert!(p.remove_by_id(&vec1).unwrap());
+    assert!(p.remove_by_id(&m1).unwrap());
+    assert!(p.remove_by_id(&m2).unwrap());
+    assert!(p.overlay_track.is_empty());
+    assert_eq!(p.ducking.len(), 1);
+    assert!(p.vector_overlays.is_empty());
+    assert!(p.markers.is_empty());
+}
+
+#[test]
+fn director_macros_expand_and_undo_atomically() {
+    let dir = TempDir::new().unwrap();
+    let project_path = dir.path().join("macro.timeline.json");
+
+    let mut p = TimelineProject::new_with_preset("macro", ProjectPreset::ShortDrama9x16);
+    p.add_video_clip("ep.mp4", 0.0, 12.0, 1.0, false, FitMode::Cover)
+        .unwrap();
+    save_project(&project_path, &p).unwrap();
+
+    // Test atomic undo on slap_combo
+    let before = p.clone();
+    let slap = apply_macro(
+        &mut p,
+        "drama.slap_combo",
+        &MacroParams {
+            at_sec: Some(2.0),
+            sfx_source: Some("slap.wav".into()),
+            hit_point_sec: Some(0.1),
+            text: Some("PA!".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(slap.created_ids.len(), 5);
+    assert_eq!(p.effects.len(), 3);
+    assert_eq!(p.sfx_track.len(), 1);
+    assert_eq!(p.subtitle_track.len(), 1);
+
+    push_undo_snapshot(&project_path, &before).unwrap();
+    save_project(&project_path, &p).unwrap();
+
+    let reverted = undo(&project_path).unwrap();
+    assert!(reverted.effects.is_empty());
+    assert!(reverted.sfx_track.is_empty());
+    assert!(reverted.subtitle_track.is_empty());
+
+    // Exercise remaining 4 macros
+    let fb = apply_macro(
+        &mut p,
+        "drama.flashback",
+        &MacroParams {
+            start_sec: Some(3.0),
+            end_sec: Some(6.0),
+            sfx_source: Some("whoosh.wav".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(fb.created_ids.len(), 4);
+
+    let freeze = apply_macro(
+        &mut p,
+        "drama.cliffhanger_freeze",
+        &MacroParams {
+            at_sec: Some(10.0),
+            duration_sec: Some(2.0),
+            sfx_source: Some("boom.wav".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(freeze.created_ids.len(), 3);
+
+    let wc = apply_macro(
+        &mut p,
+        "drama.wechat_reveal",
+        &MacroParams {
+            start_sec: Some(1.0),
+            end_sec: Some(3.5),
+            sender: Some("CEO".into()),
+            text: Some("You are fired.".into()),
+            theme: Some(WeChatTheme::Dark),
+            unread_count: Some(1),
+            sfx_source: Some("ping.wav".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(wc.created_ids.len(), 2);
+
+    let intro = apply_macro(
+        &mut p,
+        "drama.character_intro",
+        &MacroParams {
+            start_sec: Some(0.5),
+            end_sec: Some(2.5),
+            character_name: Some("Lin Wan".into()),
+            role_title: Some("Heiress".into()),
+            align: Some(NameplateAlign::Right),
+            sfx_source: Some("swoosh.wav".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(intro.created_ids.len(), 2);
+
+    assert!(apply_macro(&mut p, "drama.nonexistent", &MacroParams::default()).is_err());
+}
+
+#[test]
+fn preview_state_roundtrip_and_concurrent_atomic_writes() {
+    let dir = TempDir::new().unwrap();
+    let project_path = dir.path().join("collab.timeline.json");
+
+    let mut p = TimelineProject::new_with_preset("collab", ProjectPreset::ShortDrama9x16);
+    p.add_video_clip("a.mp4", 0.0, 5.0, 1.0, false, FitMode::Cover)
+        .unwrap();
+    save_project(&project_path, &p).unwrap();
+
+    assert!(load_preview_state(&project_path).unwrap().is_none());
+    assert_eq!(
+        preview_state_path(&project_path),
+        dir.path().join("collab.timeline.json.preview.json")
+    );
+
+    let s1 = touch_preview_state(&project_path, "mcp").unwrap();
+    assert_eq!(s1.revision, 1);
+    assert_eq!(s1.last_updated_by, "mcp");
+    assert!(s1.render_dirty);
+
+    let mut s2 = load_or_init_preview_state(&project_path, 30.0).unwrap();
+    s2.playhead_sec = 2.0;
+    s2.playhead_frame = 60;
+    s2.last_updated_by = "ui".to_string();
+    s2.render_dirty = false;
+    save_preview_state(&project_path, &s2).unwrap();
+
+    let loaded = load_preview_state(&project_path).unwrap().unwrap();
+    assert_eq!(loaded.playhead_frame, 60);
+    assert_eq!(loaded.last_updated_by, "ui");
+
+    // Stress concurrent writers across threads
+    let shared_path = Arc::new(project_path.clone());
+    let mut handles = Vec::new();
+    for t in 0..6 {
+        let pp = Arc::clone(&shared_path);
+        let proj = p.clone();
+        handles.push(thread::spawn(move || {
+            for i in 0..10 {
+                if (t + i) % 2 == 0 {
+                    touch_preview_state(&pp, "mcp").unwrap();
+                } else {
+                    save_project(&pp, &proj).unwrap();
+                }
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let final_proj = load_project(&project_path).unwrap();
+    assert_eq!(final_proj.name, "collab");
+    let final_state: PreviewState = load_preview_state(&project_path).unwrap().unwrap();
+    assert!(final_state.revision >= 30);
+}
+
+#[test]
+fn concurrent_update_project_locked_preserves_all_30_markers_and_reenters_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let project_path = dir.path().join("rmw_stress.timeline.json");
+
+    let mut p = TimelineProject::new_with_preset("rmw", ProjectPreset::ShortDrama9x16);
+    p.add_video_clip("a.mp4", 0.0, 20.0, 1.0, false, FitMode::Cover)
+        .unwrap();
+    save_project(&project_path, &p).unwrap();
+
+    // Verify re-entrant with_project_lock does not deadlock when nested with save/touch/mutate
+    with_project_lock(&project_path, || {
+        let proj = load_project(&project_path)?;
+        save_project(&project_path, &proj)?;
+        let st = mutate_preview_state_locked(&project_path, "ui", |s| {
+            s.playhead_frame = 12;
+            Ok(())
+        })?;
+        assert_eq!(st.playhead_frame, 12);
+        touch_preview_state(&project_path, "cli")?;
+        Ok(())
+    })
+    .unwrap();
+
+    let baseline_rev = load_preview_state(&project_path).unwrap().unwrap().revision;
+    assert_eq!(baseline_rev, 2);
+
+    // 3 threads (simulating UI, MCP, CLI) each perform 10 concurrent update_project_locked add_marker calls
+    let shared_path = Arc::new(project_path.clone());
+    let actors = ["ui", "mcp", "cli"];
+    let mut handles = Vec::new();
+    for (t_idx, actor) in actors.iter().enumerate() {
+        let pp = Arc::clone(&shared_path);
+        let actor_name = (*actor).to_string();
+        handles.push(thread::spawn(move || {
+            for i in 0..10 {
+                let label = format!("{actor_name}-{i}");
+                let time_sec = (t_idx as f64) * 2.0 + (i as f64) * 0.1;
+                let (_, _, id) = update_project_locked(&pp, &actor_name, |proj| {
+                    proj.add_marker(time_sec, label, None, actor_name.clone(), None)
+                })
+                .unwrap();
+                assert!(id.starts_with('m'));
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+
+    let final_proj = load_project(&project_path).unwrap();
+    assert_eq!(final_proj.markers.len(), 30);
+    let unique_ids: HashSet<_> = final_proj.markers.iter().map(|m| m.id.as_str()).collect();
+    let unique_labels: HashSet<_> = final_proj
+        .markers
+        .iter()
+        .map(|m| m.label.as_str())
+        .collect();
+    assert_eq!(unique_ids.len(), 30);
+    assert_eq!(unique_labels.len(), 30);
+
+    let final_state = load_preview_state(&project_path).unwrap().unwrap();
+    assert_eq!(final_state.revision, baseline_rev + 30);
 }

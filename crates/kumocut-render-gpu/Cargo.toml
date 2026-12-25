@@ -1,0 +1,15 @@
+[package]
+name = "kumocut-render-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "wgpu + WGSL GPU shader renderer for kumocut transitions, effects, and compositing."
+
+[dependencies]
+wgpu = "31"
+pollster = "1"
+bytemuck = { version = "1", features = ["derive"] }
+thiserror = { workspace = true }
+kumocut-timeline = { workspace = true }

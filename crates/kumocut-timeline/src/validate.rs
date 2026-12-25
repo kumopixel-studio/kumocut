@@ -1,8 +1,9 @@
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::TimelineProject;
+use crate::model::{Keyframe, KeyframeProperty, SidechainSource, TimelineProject};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -16,6 +17,31 @@ pub struct ValidationIssue {
     pub severity: IssueSeverity,
     pub item_id: Option<String>,
     pub message: String,
+}
+
+fn validate_keyframes(item_id: &str, keyframes: &[Keyframe], issues: &mut Vec<ValidationIssue>) {
+    for kf in keyframes {
+        if kf.time_sec < 0.0 || !kf.time_sec.is_finite() {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(item_id.to_string()),
+                message: format!("invalid keyframe time_sec ({})", kf.time_sec),
+            });
+        }
+        if !kf.value.is_finite() {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(item_id.to_string()),
+                message: format!("non-finite keyframe value ({})", kf.value),
+            });
+        } else if kf.property == KeyframeProperty::Scale && kf.value <= 0.0 {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(item_id.to_string()),
+                message: format!("scale keyframe value must be positive (got {})", kf.value),
+            });
+        }
+    }
 }
 
 pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
@@ -47,6 +73,80 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
                 severity: IssueSeverity::Warning,
                 item_id: Some(clip.id.clone()),
                 message: format!("video source file not found on disk: {}", clip.source),
+            });
+        }
+        validate_keyframes(&clip.id, &clip.keyframes, &mut issues);
+    }
+
+    for ov in &project.overlay_track {
+        if ov.in_sec < 0.0 || ov.out_sec <= ov.in_sec || ov.timeline_start_sec < 0.0 {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(ov.id.clone()),
+                message: format!(
+                    "invalid overlay timing: in_sec={} out_sec={} timeline_start_sec={}",
+                    ov.in_sec, ov.out_sec, ov.timeline_start_sec
+                ),
+            });
+        }
+        if ov.width <= 0.0 || ov.height <= 0.0 {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(ov.id.clone()),
+                message: format!(
+                    "overlay dimensions must be positive: width={} height={}",
+                    ov.width, ov.height
+                ),
+            });
+        }
+        if !(0.0..=1.0).contains(&ov.opacity) {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Warning,
+                item_id: Some(ov.id.clone()),
+                message: format!("overlay opacity ({:.2}) outside [0.0, 1.0]", ov.opacity),
+            });
+        }
+        if !Path::new(&ov.source).exists() {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Warning,
+                item_id: Some(ov.id.clone()),
+                message: format!("overlay source file not found on disk: {}", ov.source),
+            });
+        }
+        validate_keyframes(&ov.id, &ov.keyframes, &mut issues);
+    }
+
+    let mut seen_transition_indices = HashSet::new();
+    for tr in &project.transitions {
+        if tr.duration_sec <= 0.0 || !tr.duration_sec.is_finite() {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(tr.id.clone()),
+                message: format!(
+                    "transition duration must be positive (got {})",
+                    tr.duration_sec
+                ),
+            });
+        }
+        if tr.after_clip_index + 1 >= project.video_track.len() {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(tr.id.clone()),
+                message: format!(
+                    "transition after_clip_index ({}) is out of bounds for {} video clips",
+                    tr.after_clip_index,
+                    project.video_track.len()
+                ),
+            });
+        }
+        if !seen_transition_indices.insert(tr.after_clip_index) {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Warning,
+                item_id: Some(tr.id.clone()),
+                message: format!(
+                    "duplicate transition at after_clip_index {}",
+                    tr.after_clip_index
+                ),
             });
         }
     }
@@ -93,6 +193,50 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
         }
     }
 
+    for rule in &project.ducking {
+        if rule.ratio < 1.0
+            || rule.attack_ms <= 0.0
+            || rule.release_ms <= 0.0
+            || rule.duck_depth_db > 0.0
+        {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(rule.id.clone()),
+                message: format!(
+                    "invalid ducking rule: ratio={} attack_ms={} release_ms={} duck_depth_db={}",
+                    rule.ratio, rule.attack_ms, rule.release_ms, rule.duck_depth_db
+                ),
+            });
+        }
+        if let Some(target_id) = &rule.target_bgm_id
+            && !project.bgm_track.iter().any(|b| &b.id == target_id)
+        {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Warning,
+                item_id: Some(rule.id.clone()),
+                message: format!(
+                    "ducking target_bgm_id '{}' does not match any BGM clip",
+                    target_id
+                ),
+            });
+        }
+        if let SidechainSource::TrackId { id } = &rule.sidechain_source {
+            let exists = project.video_track.iter().any(|v| &v.id == id)
+                || project.sfx_track.iter().any(|s| &s.id == id)
+                || project.overlay_track.iter().any(|o| &o.id == id);
+            if !exists {
+                issues.push(ValidationIssue {
+                    severity: IssueSeverity::Warning,
+                    item_id: Some(rule.id.clone()),
+                    message: format!(
+                        "ducking sidechain_source TrackId '{}' does not match any clip",
+                        id
+                    ),
+                });
+            }
+        }
+    }
+
     let mut subs: Vec<_> = project.subtitle_track.iter().collect();
     subs.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
     for sub in &subs {
@@ -125,6 +269,57 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
                 message: format!(
                     "subtitle overlaps with '{}' ({:.2}s > {:.2}s)",
                     pair[0].id, pair[0].end_sec, pair[1].start_sec
+                ),
+            });
+        }
+    }
+
+    for vec_ov in &project.vector_overlays {
+        if vec_ov.start_sec < 0.0 || vec_ov.end_sec <= vec_ov.start_sec {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(vec_ov.id.clone()),
+                message: format!(
+                    "invalid vector overlay range: start_sec={} end_sec={}",
+                    vec_ov.start_sec, vec_ov.end_sec
+                ),
+            });
+        }
+        if total_duration > 0.0 && vec_ov.end_sec > total_duration + 0.05 {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Warning,
+                item_id: Some(vec_ov.id.clone()),
+                message: format!(
+                    "vector overlay end_sec ({:.2}s) exceeds total timeline duration ({:.2}s)",
+                    vec_ov.end_sec, total_duration
+                ),
+            });
+        }
+        validate_keyframes(&vec_ov.id, &vec_ov.keyframes, &mut issues);
+    }
+
+    for marker in &project.markers {
+        if marker.time_sec < 0.0 || !marker.time_sec.is_finite() {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(marker.id.clone()),
+                message: format!("invalid marker time_sec ({})", marker.time_sec),
+            });
+        }
+        if marker.label.trim().is_empty() {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(marker.id.clone()),
+                message: "marker label cannot be empty".to_string(),
+            });
+        }
+        if total_duration > 0.0 && marker.time_sec > total_duration + 0.05 {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Warning,
+                item_id: Some(marker.id.clone()),
+                message: format!(
+                    "marker time_sec ({:.2}s) exceeds total timeline duration ({:.2}s)",
+                    marker.time_sec, total_duration
                 ),
             });
         }

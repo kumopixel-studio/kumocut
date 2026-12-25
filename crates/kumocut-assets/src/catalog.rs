@@ -28,6 +28,26 @@ pub enum AssetError {
         format: hound::SampleFormat,
         bits: u16,
     },
+    #[error("ebur128 loudness error: {0}")]
+    Loudness(String),
+    #[error("HTTP request error: {0}")]
+    Http(String),
+    #[error("archive error: {0}")]
+    Archive(String),
+    #[error("unsafe archive entry rejected: {0}")]
+    UnsafeArchiveEntry(String),
+    #[error(
+        "disallowed pack license '{license:?}' (redistribute_allowed={redistribute_allowed}) for pack '{pack_id}'"
+    )]
+    DisallowedPackLicense {
+        pack_id: String,
+        license: LicenseKind,
+        redistribute_allowed: bool,
+    },
+    #[error("SHA-256 checksum mismatch: expected {expected}, got {actual}")]
+    ChecksumMismatch { expected: String, actual: String },
+    #[error("invalid pack: {0}")]
+    InvalidPack(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

@@ -1,16 +1,29 @@
 pub mod history;
+pub mod macros;
 pub mod model;
 pub mod ops;
+pub mod preview_state;
 pub mod subtitle_ass;
 pub mod validate;
 
 pub use history::{HistoryStore, history_path, push_undo_snapshot, redo, undo};
+pub use macros::{MacroParams, MacroResult, apply_macro};
 pub use model::{
-    BgmClip, CanvasConfig, EffectKind, FitMode, LutConfig, ProjectPreset, SfxClip, SubtitleItem,
-    SubtitlePosition, SubtitleStyle, TimelineProject, VideoClip, VideoEffect,
+    BgmClip, BlendMode, CanvasConfig, ChromaKeyConfig, DuckingRule, EasingKind, EffectKind,
+    FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty, LutConfig, NameplateAlign,
+    OverlayClip, OverlayKind, ProjectPreset, SfxClip, SidechainSource, SubtitleItem,
+    SubtitlePosition, SubtitleStyle, TIMELINE_SCHEMA_VERSION, TimelineMarker, TimelineProject,
+    TimelineTransition, TransitionKind, VectorOverlayItem, VectorOverlayKind, VideoClip,
+    VideoEffect, WeChatTheme, effective_transition_overlap_sec, evaluate_keyframes,
 };
 pub use ops::{
-    ClipSpan, SfxPlacement, TimelineError, TimelineInspection, load_project, save_project,
+    ClipSpan, DuckingParams, OverlayParams, SfxPlacement, TimelineError, TimelineInspection,
+    load_project, save_project,
+};
+pub use preview_state::{
+    PreviewState, load_or_init_preview_state, load_preview_state, mutate_preview_state_locked,
+    preview_state_path, project_lock_path, save_preview_state, touch_preview_state,
+    update_project_locked, with_project_lock,
 };
 pub use subtitle_ass::generate_ass;
 pub use validate::{IssueSeverity, ValidationIssue, validate_project};

@@ -6,10 +6,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::model::{
-    BgmClip, EffectKind, FitMode, LutConfig, ProjectPreset, SfxClip, SubtitleItem,
-    SubtitlePosition, SubtitleStyle, TIMELINE_SCHEMA_VERSION, TimelineProject, VideoClip,
-    VideoEffect,
+    BgmClip, BlendMode, ChromaKeyConfig, DuckingRule, EffectKind, FitMode, Keyframe,
+    KeyframeProperty, LutConfig, OverlayClip, OverlayKind, ProjectPreset, SfxClip, SidechainSource,
+    SubtitleItem, SubtitlePosition, SubtitleStyle, TIMELINE_SCHEMA_VERSION, TimelineMarker,
+    TimelineProject, TimelineTransition, TransitionKind, VectorOverlayItem, VectorOverlayKind,
+    VideoClip, VideoEffect, effective_transition_overlap_sec,
 };
+use crate::preview_state::{acquire_project_lock, atomic_write_file};
 use crate::validate::{ValidationIssue, validate_project};
 
 #[derive(Debug, Error)]
@@ -77,13 +80,97 @@ pub struct TimelineInspection {
     pub bgm_count: usize,
     pub subtitle_count: usize,
     pub effect_count: usize,
+    #[serde(default)]
+    pub overlay_count: usize,
+    #[serde(default)]
+    pub transition_count: usize,
+    #[serde(default)]
+    pub ducking_count: usize,
+    #[serde(default)]
+    pub vector_overlay_count: usize,
+    #[serde(default)]
+    pub marker_count: usize,
     pub video_clips: Vec<ClipSpan>,
     pub sfx_placements: Vec<SfxPlacement>,
     pub bgm_track: Vec<BgmClip>,
     pub subtitle_track: Vec<SubtitleItem>,
     pub effects: Vec<VideoEffect>,
     pub lut: Option<LutConfig>,
+    #[serde(default)]
+    pub overlay_track: Vec<OverlayClip>,
+    #[serde(default)]
+    pub transitions: Vec<TimelineTransition>,
+    #[serde(default)]
+    pub ducking: Vec<DuckingRule>,
+    #[serde(default)]
+    pub vector_overlays: Vec<VectorOverlayItem>,
+    #[serde(default)]
+    pub markers: Vec<TimelineMarker>,
     pub issues: Vec<ValidationIssue>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct OverlayParams {
+    pub source: String,
+    pub kind: OverlayKind,
+    pub in_sec: f64,
+    pub out_sec: f64,
+    pub timeline_start_sec: f64,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub opacity: f32,
+    pub blend_mode: BlendMode,
+    pub chroma_key: Option<ChromaKeyConfig>,
+    pub volume: f32,
+    pub mute: bool,
+}
+
+impl Default for OverlayParams {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            kind: OverlayKind::Pip,
+            in_sec: 0.0,
+            out_sec: 0.0,
+            timeline_start_sec: 0.0,
+            x: 0.0,
+            y: 0.0,
+            width: 1.0,
+            height: 1.0,
+            opacity: 1.0,
+            blend_mode: BlendMode::Normal,
+            chroma_key: None,
+            volume: 1.0,
+            mute: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DuckingParams {
+    pub target_bgm_id: Option<String>,
+    pub sidechain_source: SidechainSource,
+    pub threshold_db: f32,
+    pub ratio: f32,
+    pub attack_ms: f64,
+    pub release_ms: f64,
+    pub duck_depth_db: f32,
+}
+
+impl Default for DuckingParams {
+    fn default() -> Self {
+        Self {
+            target_bgm_id: None,
+            sidechain_source: SidechainSource::MainDialogue,
+            threshold_db: -28.0,
+            ratio: 6.0,
+            attack_ms: 20.0,
+            release_ms: 250.0,
+            duck_depth_db: -12.0,
+        }
+    }
 }
 
 impl TimelineProject {
@@ -99,6 +186,11 @@ impl TimelineProject {
             subtitle_track: Vec::new(),
             effects: Vec::new(),
             lut: None,
+            overlay_track: Vec::new(),
+            transitions: Vec::new(),
+            ducking: Vec::new(),
+            vector_overlays: Vec::new(),
+            markers: Vec::new(),
         }
     }
 
@@ -108,8 +200,50 @@ impl TimelineProject {
         format!("{prefix}{}", *counter)
     }
 
+    fn compute_video_spans(&self) -> (Vec<ClipSpan>, f64) {
+        let mut cursor = 0.0;
+        let mut spans = Vec::with_capacity(self.video_track.len());
+        let n = self.video_track.len();
+
+        for (i, clip) in self.video_track.iter().enumerate() {
+            if i > 0
+                && let Some(tr) = self
+                    .transitions
+                    .iter()
+                    .find(|t| t.after_clip_index == i - 1)
+            {
+                let left_dur = self.video_track[i - 1].duration_sec();
+                let right_dur = clip.duration_sec();
+                let overlap =
+                    effective_transition_overlap_sec(left_dur, right_dur, tr.duration_sec);
+                cursor = (cursor - overlap).max(0.0);
+            }
+
+            let dur = clip.duration_sec();
+            let span = ClipSpan {
+                id: clip.id.clone(),
+                source: clip.source.clone(),
+                in_sec: clip.in_sec,
+                out_sec: clip.out_sec,
+                timeline_start_sec: cursor,
+                timeline_end_sec: cursor + dur,
+                duration_sec: dur,
+                volume: clip.volume,
+                mute: clip.mute,
+                fit_mode: clip.fit_mode,
+            };
+            cursor += dur;
+            spans.push(span);
+        }
+
+        if n == 0 {
+            return (spans, 0.0);
+        }
+        (spans, cursor)
+    }
+
     pub fn total_duration_sec(&self) -> f64 {
-        self.video_track.iter().map(VideoClip::duration_sec).sum()
+        self.compute_video_spans().1
     }
 
     pub fn add_video_clip(
@@ -138,6 +272,7 @@ impl TimelineProject {
             volume,
             mute,
             fit_mode,
+            keyframes: Vec::new(),
         });
         Ok(id)
     }
@@ -166,19 +301,294 @@ impl TimelineProject {
         let original = self.video_track[idx].clone();
         let right_id = self.alloc_id("v");
 
+        let mut left_keyframes = Vec::new();
+        let mut right_keyframes = Vec::new();
+        for kf in &original.keyframes {
+            if kf.time_sec <= offset_in_clip_sec {
+                left_keyframes.push(kf.clone());
+            } else {
+                let mut rkf = kf.clone();
+                rkf.time_sec -= offset_in_clip_sec;
+                right_keyframes.push(rkf);
+            }
+        }
+
         let left = VideoClip {
             out_sec: split_at,
+            keyframes: left_keyframes,
             ..original.clone()
         };
         let right = VideoClip {
             id: right_id.clone(),
             in_sec: split_at,
+            keyframes: right_keyframes,
             ..original
         };
 
         self.video_track[idx] = left;
         self.video_track.insert(idx + 1, right);
+
+        for tr in &mut self.transitions {
+            if tr.after_clip_index >= idx {
+                tr.after_clip_index += 1;
+            }
+        }
+
         Ok((clip_id.to_string(), right_id))
+    }
+
+    pub fn add_overlay(&mut self, params: OverlayParams) -> Result<String, TimelineError> {
+        if params.source.trim().is_empty() {
+            return Err(TimelineError::InvalidParam(
+                "overlay source cannot be empty".to_string(),
+            ));
+        }
+        if params.in_sec < 0.0 || params.out_sec <= params.in_sec {
+            return Err(TimelineError::InvalidClipRange {
+                in_sec: params.in_sec,
+                out_sec: params.out_sec,
+            });
+        }
+        if params.timeline_start_sec < 0.0 {
+            return Err(TimelineError::InvalidParam(
+                "timeline_start_sec must be non-negative".to_string(),
+            ));
+        }
+        if params.width <= 0.0 || params.height <= 0.0 {
+            return Err(TimelineError::InvalidParam(
+                "overlay width and height must be positive".to_string(),
+            ));
+        }
+        if params.volume < 0.0 {
+            return Err(TimelineError::InvalidParam(
+                "volume must be non-negative".to_string(),
+            ));
+        }
+
+        let id = self.alloc_id("ov");
+        self.overlay_track.push(OverlayClip {
+            id: id.clone(),
+            source: params.source,
+            kind: params.kind,
+            in_sec: params.in_sec,
+            out_sec: params.out_sec,
+            timeline_start_sec: params.timeline_start_sec,
+            x: params.x,
+            y: params.y,
+            width: params.width,
+            height: params.height,
+            opacity: params.opacity,
+            blend_mode: params.blend_mode,
+            chroma_key: params.chroma_key,
+            volume: params.volume,
+            mute: params.mute,
+            keyframes: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    pub fn add_keyframe(
+        &mut self,
+        target_id: &str,
+        keyframe: Keyframe,
+    ) -> Result<(), TimelineError> {
+        if keyframe.time_sec < 0.0 || !keyframe.time_sec.is_finite() {
+            return Err(TimelineError::InvalidParam(
+                "keyframe time_sec must be finite and non-negative".to_string(),
+            ));
+        }
+        if !keyframe.value.is_finite() {
+            return Err(TimelineError::InvalidParam(
+                "keyframe value must be finite".to_string(),
+            ));
+        }
+        if keyframe.property == KeyframeProperty::Scale && keyframe.value <= 0.0 {
+            return Err(TimelineError::InvalidParam(
+                "scale keyframe value must be positive".to_string(),
+            ));
+        }
+
+        if let Some(clip) = self.video_track.iter_mut().find(|c| c.id == target_id) {
+            clip.keyframes.push(keyframe);
+            clip.keyframes
+                .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+            return Ok(());
+        }
+        if let Some(ov) = self.overlay_track.iter_mut().find(|c| c.id == target_id) {
+            ov.keyframes.push(keyframe);
+            ov.keyframes
+                .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+            return Ok(());
+        }
+        if let Some(vec_ov) = self.vector_overlays.iter_mut().find(|c| c.id == target_id) {
+            vec_ov.keyframes.push(keyframe);
+            vec_ov
+                .keyframes
+                .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+            return Ok(());
+        }
+
+        Err(TimelineError::ItemNotFound(target_id.to_string()))
+    }
+
+    pub fn add_transition(
+        &mut self,
+        after_clip_index: usize,
+        kind: TransitionKind,
+        duration_sec: f64,
+    ) -> Result<String, TimelineError> {
+        if duration_sec <= 0.0 || !duration_sec.is_finite() {
+            return Err(TimelineError::InvalidParam(
+                "transition duration_sec must be positive".to_string(),
+            ));
+        }
+        if after_clip_index + 1 >= self.video_track.len() {
+            return Err(TimelineError::InvalidParam(format!(
+                "after_clip_index ({after_clip_index}) requires at least {} video clips",
+                after_clip_index + 2
+            )));
+        }
+        if self
+            .transitions
+            .iter()
+            .any(|t| t.after_clip_index == after_clip_index)
+        {
+            return Err(TimelineError::InvalidParam(format!(
+                "a transition already exists at after_clip_index {after_clip_index}"
+            )));
+        }
+        let id = self.alloc_id("tr");
+        self.transitions.push(TimelineTransition {
+            id: id.clone(),
+            after_clip_index,
+            kind,
+            duration_sec,
+        });
+        Ok(id)
+    }
+
+    pub fn add_ducking(&mut self, params: DuckingParams) -> Result<String, TimelineError> {
+        if params.ratio < 1.0 {
+            return Err(TimelineError::InvalidParam(
+                "ducking ratio must be >= 1.0".to_string(),
+            ));
+        }
+        if params.attack_ms <= 0.0 || params.release_ms <= 0.0 {
+            return Err(TimelineError::InvalidParam(
+                "ducking attack_ms and release_ms must be positive".to_string(),
+            ));
+        }
+        if params.duck_depth_db > 0.0 {
+            return Err(TimelineError::InvalidParam(
+                "duck_depth_db must be <= 0.0".to_string(),
+            ));
+        }
+        let id = self.alloc_id("duck");
+        self.ducking.push(DuckingRule {
+            id: id.clone(),
+            target_bgm_id: params.target_bgm_id,
+            sidechain_source: params.sidechain_source,
+            threshold_db: params.threshold_db,
+            ratio: params.ratio,
+            attack_ms: params.attack_ms,
+            release_ms: params.release_ms,
+            duck_depth_db: params.duck_depth_db,
+        });
+        Ok(id)
+    }
+
+    pub fn add_vector_overlay(
+        &mut self,
+        start_sec: f64,
+        end_sec: f64,
+        x: f64,
+        y: f64,
+        kind: VectorOverlayKind,
+    ) -> Result<String, TimelineError> {
+        if start_sec < 0.0 || end_sec <= start_sec {
+            return Err(TimelineError::InvalidTimeRange { start_sec, end_sec });
+        }
+        match &kind {
+            VectorOverlayKind::WeChatPopup {
+                sender, message, ..
+            } => {
+                if sender.trim().is_empty() || message.trim().is_empty() {
+                    return Err(TimelineError::InvalidParam(
+                        "wechat popup sender and message cannot be empty".to_string(),
+                    ));
+                }
+            }
+            VectorOverlayKind::CharacterNameplate { character_name, .. } => {
+                if character_name.trim().is_empty() {
+                    return Err(TimelineError::InvalidParam(
+                        "character_name cannot be empty".to_string(),
+                    ));
+                }
+            }
+            VectorOverlayKind::FancyCaption {
+                text, font_size, ..
+            } => {
+                if text.trim().is_empty() {
+                    return Err(TimelineError::InvalidParam(
+                        "fancy caption text cannot be empty".to_string(),
+                    ));
+                }
+                if *font_size <= 0.0 {
+                    return Err(TimelineError::InvalidParam(
+                        "fancy caption font_size must be positive".to_string(),
+                    ));
+                }
+            }
+        }
+
+        let id = self.alloc_id("vec");
+        self.vector_overlays.push(VectorOverlayItem {
+            id: id.clone(),
+            start_sec,
+            end_sec,
+            x,
+            y,
+            kind,
+            keyframes: Vec::new(),
+        });
+        Ok(id)
+    }
+
+    pub fn add_marker(
+        &mut self,
+        time_sec: f64,
+        label: impl Into<String>,
+        color: Option<String>,
+        author: impl Into<String>,
+        note: Option<String>,
+    ) -> Result<String, TimelineError> {
+        if time_sec < 0.0 || !time_sec.is_finite() {
+            return Err(TimelineError::InvalidParam(
+                "marker time_sec must be finite and non-negative".to_string(),
+            ));
+        }
+        let label = label.into();
+        if label.trim().is_empty() {
+            return Err(TimelineError::InvalidParam(
+                "marker label cannot be empty".to_string(),
+            ));
+        }
+        let author_raw = author.into();
+        let author = if author_raw.trim().is_empty() {
+            "ai".to_string()
+        } else {
+            author_raw
+        };
+        let id = self.alloc_id("m");
+        self.markers.push(TimelineMarker {
+            id: id.clone(),
+            time_sec,
+            label,
+            color,
+            author,
+            note,
+        });
+        Ok(id)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -345,9 +755,30 @@ impl TimelineProject {
 
     pub fn remove_by_id(&mut self, id: &str) -> Result<bool, TimelineError> {
         let mut removed = false;
-        let before = self.video_track.len();
-        self.video_track.retain(|c| c.id != id);
-        removed |= self.video_track.len() != before;
+
+        while let Some(idx) = self.video_track.iter().position(|c| c.id == id) {
+            let old_len = self.video_track.len();
+            self.video_track.remove(idx);
+            removed = true;
+
+            self.transitions.retain(|tr| {
+                if tr.after_clip_index == idx {
+                    return false;
+                }
+                if idx > 0 && idx == old_len - 1 && tr.after_clip_index == idx - 1 {
+                    return false;
+                }
+                true
+            });
+            for tr in &mut self.transitions {
+                if tr.after_clip_index > idx {
+                    tr.after_clip_index -= 1;
+                }
+            }
+            let new_len = self.video_track.len();
+            self.transitions
+                .retain(|tr| tr.after_clip_index + 1 < new_len);
+        }
 
         let before = self.sfx_track.len();
         self.sfx_track.retain(|c| c.id != id);
@@ -365,32 +796,31 @@ impl TimelineProject {
         self.effects.retain(|c| c.id != id);
         removed |= self.effects.len() != before;
 
+        let before = self.overlay_track.len();
+        self.overlay_track.retain(|c| c.id != id);
+        removed |= self.overlay_track.len() != before;
+
+        let before = self.transitions.len();
+        self.transitions.retain(|c| c.id != id);
+        removed |= self.transitions.len() != before;
+
+        let before = self.ducking.len();
+        self.ducking.retain(|c| c.id != id);
+        removed |= self.ducking.len() != before;
+
+        let before = self.vector_overlays.len();
+        self.vector_overlays.retain(|c| c.id != id);
+        removed |= self.vector_overlays.len() != before;
+
+        let before = self.markers.len();
+        self.markers.retain(|c| c.id != id);
+        removed |= self.markers.len() != before;
+
         Ok(removed)
     }
 
     pub fn inspect(&self) -> TimelineInspection {
-        let mut cursor = 0.0;
-        let video_clips = self
-            .video_track
-            .iter()
-            .map(|c| {
-                let dur = c.duration_sec();
-                let span = ClipSpan {
-                    id: c.id.clone(),
-                    source: c.source.clone(),
-                    in_sec: c.in_sec,
-                    out_sec: c.out_sec,
-                    timeline_start_sec: cursor,
-                    timeline_end_sec: cursor + dur,
-                    duration_sec: dur,
-                    volume: c.volume,
-                    mute: c.mute,
-                    fit_mode: c.fit_mode,
-                };
-                cursor += dur;
-                span
-            })
-            .collect();
+        let (video_clips, total_duration_sec) = self.compute_video_spans();
 
         let sfx_placements = self
             .sfx_track
@@ -418,18 +848,28 @@ impl TimelineProject {
             width: self.canvas.width,
             height: self.canvas.height,
             fps: self.canvas.fps,
-            total_duration_sec: cursor,
+            total_duration_sec,
             video_clip_count: self.video_track.len(),
             sfx_count: self.sfx_track.len(),
             bgm_count: self.bgm_track.len(),
             subtitle_count: self.subtitle_track.len(),
             effect_count: self.effects.len(),
+            overlay_count: self.overlay_track.len(),
+            transition_count: self.transitions.len(),
+            ducking_count: self.ducking.len(),
+            vector_overlay_count: self.vector_overlays.len(),
+            marker_count: self.markers.len(),
             video_clips,
             sfx_placements,
             bgm_track: self.bgm_track.clone(),
             subtitle_track: self.subtitle_track.clone(),
             effects: self.effects.clone(),
             lut: self.lut.clone(),
+            overlay_track: self.overlay_track.clone(),
+            transitions: self.transitions.clone(),
+            ducking: self.ducking.clone(),
+            vector_overlays: self.vector_overlays.clone(),
+            markers: self.markers.clone(),
             issues,
         }
     }
@@ -442,12 +882,7 @@ pub fn load_project(path: &Path) -> Result<TimelineProject, TimelineError> {
 }
 
 pub fn save_project(path: &Path, project: &TimelineProject) -> Result<(), TimelineError> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        fs::create_dir_all(parent)?;
-    }
+    let _guard = acquire_project_lock(path)?;
     let json = serde_json::to_string_pretty(project)?;
-    fs::write(path, json)?;
-    Ok(())
+    atomic_write_file(path, json.as_bytes())
 }

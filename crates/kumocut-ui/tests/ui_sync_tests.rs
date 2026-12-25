@@ -1,0 +1,331 @@
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+use kumocut_timeline::{
+    FitMode, ProjectPreset, SubtitlePosition, SubtitleStyle, TimelineProject, load_preview_state,
+    load_project, push_undo_snapshot, save_project, touch_preview_state, update_project_locked,
+};
+use kumocut_ui::SharedPreviewSession;
+
+fn create_synthetic_video(path: &Path) {
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=duration=2:size=360x640:rate=30",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=2",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+        ])
+        .arg(path)
+        .status()
+        .expect("ffmpeg must be available in PATH for kumocut-ui tests");
+    assert!(status.success(), "ffmpeg synthetic video generation failed");
+}
+
+fn http_request(base_url: &str, method: &str, path: &str, body: Option<&str>) -> (u16, Value) {
+    let addr = base_url.strip_prefix("http://").expect("http:// URL");
+    let mut stream = TcpStream::connect(addr).expect("connect to ui_control_url");
+    let payload = body.unwrap_or("");
+    let req = if body.is_some() {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+    } else {
+        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+    };
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.flush().unwrap();
+
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+    let (head, resp_body) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
+    let status_line = head.lines().next().unwrap_or("");
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let json_val: Value = serde_json::from_str(resp_body.trim()).unwrap_or(Value::Null);
+    (code, json_val)
+}
+
+#[test]
+fn headless_human_ai_collaborative_sync_roundtrip() {
+    let dir = TempDir::new().unwrap();
+    let video_path = dir.path().join("scene_cc0.mp4");
+    let project_path = dir.path().join("drama.timeline.json");
+
+    create_synthetic_video(&video_path);
+
+    let project = TimelineProject::new_with_preset("ep01_collab", ProjectPreset::ShortDrama9x16);
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let update_count = Arc::new(AtomicUsize::new(0));
+    let update_count_cb = Arc::clone(&update_count);
+    session.set_on_update(move |_snap| {
+        update_count_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let control_url = session
+        .ui_control_url()
+        .expect("ui_control_url should be bound");
+    let persisted_ps = load_preview_state(&project_path)
+        .unwrap()
+        .expect(".preview.json should exist");
+    assert_eq!(
+        persisted_ps.ui_control_url.as_deref(),
+        Some(control_url.as_str())
+    );
+
+    let initial_png = session.preview_png_bytes();
+    assert!(
+        initial_png.starts_with(&[0x89, b'P', b'N', b'G']),
+        "initial preview should be a valid PNG"
+    );
+    let rev_before_ai = session.snapshot().preview_state.revision;
+
+    // 1. Simulate AI editing via shared timeline persistence + touch_preview_state("mcp")
+    let mut ai_proj = load_project(&project_path).unwrap();
+    let before = ai_proj.clone();
+    ai_proj
+        .add_video_clip(
+            video_path.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    ai_proj
+        .add_subtitle(
+            0.2,
+            1.6,
+            "Who sent this message?!",
+            SubtitleStyle::Default,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    push_undo_snapshot(&project_path, &before).unwrap();
+    save_project(&project_path, &ai_proj).unwrap();
+
+    let touched = touch_preview_state(&project_path, "mcp").unwrap();
+    assert!(touched.revision > rev_before_ai);
+
+    // Notify UI over tiny_http bridge
+    let (status, notify_body) = http_request(&control_url, "POST", "/notify", Some("{}"));
+    assert_eq!(status, 200);
+    assert_eq!(notify_body["ok"], true);
+
+    let snap_after_ai = session.snapshot();
+    assert_eq!(snap_after_ai.inspection.video_clip_count, 1);
+    assert_eq!(snap_after_ai.inspection.subtitle_count, 1);
+    assert!(snap_after_ai.preview_state.revision > rev_before_ai);
+    assert!(snap_after_ai.has_rendered_frame);
+    assert_eq!(snap_after_ai.last_render_error, None);
+    assert!(!snap_after_ai.preview_state.render_dirty);
+    assert!(update_count.load(Ordering::SeqCst) >= 1);
+
+    let rendered_png = session.preview_png_bytes();
+    assert!(rendered_png.starts_with(&[0x89, b'P', b'N', b'G']));
+    assert_ne!(
+        rendered_png, initial_png,
+        "rendered video frame PNG should differ from empty initial canvas"
+    );
+    assert!(!session.preview_png_base64().is_empty());
+
+    // Also verify GET /state endpoint
+    let (state_status, state_json) = http_request(&control_url, "GET", "/state", None);
+    assert_eq!(state_status, 200);
+    assert_eq!(state_json["inspection"]["video_clip_count"], 1);
+
+    // 2. Simulate Human actions (seek frame + add marker + toggle play)
+    let seek_snap = session.seek_frame(15).unwrap();
+    assert_eq!(seek_snap.preview_state.playhead_frame, 15);
+    assert!((seek_snap.preview_state.playhead_sec - 0.5).abs() < 1e-4);
+    assert_eq!(seek_snap.preview_state.last_updated_by, "ui");
+
+    let ps_after_seek = load_preview_state(&project_path).unwrap().unwrap();
+    assert_eq!(ps_after_seek.playhead_frame, 15);
+    assert_eq!(ps_after_seek.last_updated_by, "ui");
+
+    let marker_id = session
+        .add_marker(
+            0.5,
+            "Human fix lip sync",
+            Some("#f59e0b".to_string()),
+            Some("Tighten reaction cut".to_string()),
+        )
+        .unwrap();
+    assert!(marker_id.starts_with('m'));
+
+    // 3. Verify AI reading shared project file immediately observes the human marker
+    let reloaded = load_project(&project_path).unwrap();
+    let inspected = reloaded.inspect();
+    assert_eq!(inspected.marker_count, 1);
+    assert_eq!(inspected.markers[0].id, marker_id);
+    assert_eq!(inspected.markers[0].label, "Human fix lip sync");
+    assert_eq!(inspected.markers[0].author, "human");
+    assert!((inspected.markers[0].time_sec - 0.5).abs() < 1e-6);
+
+    // Test HTTP POST /seek and POST /marker endpoints as well
+    let (seek_http_status, seek_http_json) = http_request(
+        &control_url,
+        "POST",
+        "/seek",
+        Some(&json!({ "frame": 30 }).to_string()),
+    );
+    assert_eq!(seek_http_status, 200);
+    assert_eq!(seek_http_json["preview_state"]["playhead_frame"], 30);
+
+    let (marker_http_status, marker_http_json) = http_request(
+        &control_url,
+        "POST",
+        "/marker",
+        Some(&json!({ "time_sec": 1.0, "label": "HTTP marker" }).to_string()),
+    );
+    assert_eq!(marker_http_status, 200);
+    assert_eq!(marker_http_json["ok"], true);
+    let http_marker_id = marker_http_json["added_id"].as_str().unwrap().to_string();
+
+    // Toggle play and remove markers roundtrip
+    let play_snap = session.toggle_play().unwrap();
+    assert!(play_snap.preview_state.is_playing);
+    assert!(session.remove_marker(&marker_id).unwrap());
+    assert!(session.remove_marker(&http_marker_id).unwrap());
+
+    let inspected_after_remove = load_project(&project_path).unwrap().inspect();
+    assert_eq!(inspected_after_remove.marker_count, 0);
+
+    // Drop session and verify ui_control_url cleanup
+    drop(session);
+    let ps_after_drop = load_preview_state(&project_path).unwrap().unwrap();
+    assert_eq!(ps_after_drop.ui_control_url, None);
+}
+
+#[test]
+fn concurrent_human_markers_and_ai_edits_lose_no_updates() {
+    let dir = TempDir::new().unwrap();
+    let video_path = dir.path().join("scene_cc0.mp4");
+    let project_path = dir.path().join("concurrent.timeline.json");
+
+    create_synthetic_video(&video_path);
+
+    let mut project =
+        TimelineProject::new_with_preset("ep02_concurrent", ProjectPreset::ShortDrama9x16);
+    project
+        .add_video_clip(
+            video_path.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = Arc::new(SharedPreviewSession::open(&project_path).unwrap());
+    let expected_url = session.ui_control_url().unwrap();
+
+    let iterations = 10usize;
+    let session_ui = Arc::clone(&session);
+    let ui_handle = thread::spawn(move || {
+        for i in 0..iterations {
+            session_ui
+                .add_marker(
+                    0.1 * (i as f64),
+                    format!("human_m_{i}"),
+                    Some("#10b981".to_string()),
+                    None,
+                )
+                .unwrap();
+            if i % 3 == 0 {
+                session_ui.seek_frame((i as u64) * 2).unwrap();
+            }
+        }
+    });
+
+    let ai_project_path = project_path.clone();
+    let ai_handle = thread::spawn(move || {
+        for i in 0..iterations {
+            let t0 = 0.1 * (i as f64);
+            update_project_locked(&ai_project_path, "mcp", |p| {
+                p.add_subtitle(
+                    t0,
+                    t0 + 0.08,
+                    format!("ai_sub_{i}"),
+                    SubtitleStyle::Default,
+                    SubtitlePosition::Bottom,
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        }
+    });
+
+    ui_handle.join().unwrap();
+    ai_handle.join().unwrap();
+
+    let _ = session.poll_external_changes().unwrap();
+
+    let final_project = load_project(&project_path).unwrap();
+    assert_eq!(
+        final_project.markers.len(),
+        iterations,
+        "all human markers must survive concurrent AI edits"
+    );
+    assert_eq!(
+        final_project.subtitle_track.len(),
+        iterations,
+        "all AI subtitles must survive concurrent human markers"
+    );
+    for i in 0..iterations {
+        let m_label = format!("human_m_{i}");
+        assert!(
+            final_project
+                .markers
+                .iter()
+                .any(|m| m.label == m_label && m.author == "human"),
+            "missing marker {m_label}"
+        );
+        let sub_text = format!("ai_sub_{i}");
+        assert!(
+            final_project
+                .subtitle_track
+                .iter()
+                .any(|s| s.text == sub_text),
+            "missing subtitle {sub_text}"
+        );
+    }
+
+    let final_ps = load_preview_state(&project_path).unwrap().unwrap();
+    assert_eq!(
+        final_ps.ui_control_url.as_deref(),
+        Some(expected_url.as_str()),
+        "ui_control_url must never be clobbered by concurrent updates"
+    );
+}

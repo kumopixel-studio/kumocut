@@ -1,0 +1,1334 @@
+use cosmic_text::{
+    Align, Attrs, Buffer, Color as CosmicColor, Family, FontSystem, Metrics, PhysicalGlyph,
+    Shaping, SwashCache, SwashContent, Weight, Wrap,
+};
+use kumocut_timeline::{
+    FancyCaptionPreset, KeyframeProperty, NameplateAlign, SubtitlePosition, VectorOverlayItem,
+    VectorOverlayKind, WeChatTheme, evaluate_keyframes,
+};
+use tiny_skia::{Color as SkiaColor, Paint, Path, PathBuilder, Pixmap, Stroke, Transform};
+
+use crate::{RasterizedOverlay, TextRenderError};
+
+pub(crate) fn rasterize_item(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    item: &VectorOverlayItem,
+    canvas_w: u32,
+    canvas_h: u32,
+    time_sec: f64,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    if canvas_w == 0 || canvas_h == 0 {
+        return Err(TextRenderError::InvalidCanvasSize {
+            width: canvas_w,
+            height: canvas_h,
+        });
+    }
+    if !item.start_sec.is_finite()
+        || !item.end_sec.is_finite()
+        || !time_sec.is_finite()
+        || item.start_sec < 0.0
+        || item.end_sec <= item.start_sec
+    {
+        return Err(TextRenderError::InvalidTimeRange {
+            start_sec: item.start_sec,
+            end_sec: item.end_sec,
+        });
+    }
+
+    if time_sec < item.start_sec || time_sec > item.end_sec {
+        return Ok(RasterizedOverlay {
+            width: 1,
+            height: 1,
+            x_px: 0,
+            y_px: 0,
+            rgba: vec![0, 0, 0, 0],
+        });
+    }
+
+    let local_t = (time_sec - item.start_sec).max(0.0);
+    let total_dur = (item.end_sec - item.start_sec).max(1e-6);
+
+    let norm_x = evaluate_keyframes(&item.keyframes, KeyframeProperty::X, local_t, item.x);
+    let base_y = match &item.kind {
+        VectorOverlayKind::FancyCaption { position, .. } if (item.y - 0.5).abs() < 1e-6 => {
+            match position {
+                SubtitlePosition::Top => 0.16,
+                SubtitlePosition::Center => 0.50,
+                SubtitlePosition::Bottom => 0.80,
+            }
+        }
+        _ => item.y,
+    };
+    let norm_y = evaluate_keyframes(&item.keyframes, KeyframeProperty::Y, local_t, base_y);
+    let kf_scale =
+        evaluate_keyframes(&item.keyframes, KeyframeProperty::Scale, local_t, 1.0).clamp(0.05, 4.0);
+    let kf_opacity = evaluate_keyframes(&item.keyframes, KeyframeProperty::Opacity, local_t, 1.0)
+        .clamp(0.0, 1.0);
+
+    match &item.kind {
+        VectorOverlayKind::WeChatPopup {
+            sender,
+            message,
+            time_label,
+            avatar_initials,
+            theme,
+            unread_count,
+        } => render_wechat_popup(
+            font_system,
+            swash_cache,
+            WeChatPopupParams {
+                sender,
+                message,
+                time_label: time_label.as_deref(),
+                avatar_initials: avatar_initials.as_deref(),
+                theme: *theme,
+                unread_count: *unread_count,
+                canvas_w,
+                canvas_h,
+                norm_x,
+                norm_y,
+                kf_scale: kf_scale as f32,
+                kf_opacity: kf_opacity as f32,
+                local_t,
+                total_dur,
+            },
+        ),
+        VectorOverlayKind::CharacterNameplate {
+            character_name,
+            role_title,
+            accent_color,
+            align,
+        } => render_character_nameplate(
+            font_system,
+            swash_cache,
+            NameplateParams {
+                character_name,
+                role_title,
+                accent_color,
+                align: *align,
+                canvas_w,
+                canvas_h,
+                norm_x,
+                norm_y,
+                kf_scale: kf_scale as f32,
+                kf_opacity: kf_opacity as f32,
+                local_t,
+                total_dur,
+            },
+        ),
+        VectorOverlayKind::FancyCaption {
+            text,
+            preset,
+            font_size,
+            position: _,
+        } => render_fancy_caption(
+            font_system,
+            swash_cache,
+            FancyCaptionParams {
+                text,
+                preset: *preset,
+                font_size: *font_size,
+                canvas_w,
+                canvas_h,
+                norm_x,
+                norm_y,
+                kf_scale: kf_scale as f32,
+                kf_opacity: kf_opacity as f32,
+                local_t,
+                total_dur,
+            },
+        ),
+    }
+}
+
+struct WeChatPopupParams<'a> {
+    sender: &'a str,
+    message: &'a str,
+    time_label: Option<&'a str>,
+    avatar_initials: Option<&'a str>,
+    theme: WeChatTheme,
+    unread_count: Option<u32>,
+    canvas_w: u32,
+    canvas_h: u32,
+    norm_x: f64,
+    norm_y: f64,
+    kf_scale: f32,
+    kf_opacity: f32,
+    local_t: f64,
+    total_dur: f64,
+}
+
+fn render_wechat_popup(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    p: WeChatPopupParams<'_>,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    let base_scale = (p.canvas_w.min(p.canvas_h) as f32 / 1080.0).clamp(0.45, 2.0);
+    let pop_dur = 0.22_f64.min(p.total_dur * 0.45);
+    let (pop_scale, pop_alpha) = if pop_dur > 1e-6 && p.local_t < pop_dur {
+        let u = (p.local_t / pop_dur) as f32;
+        let inv = 1.0 - u;
+        let back = 1.0 + 1.8 * inv * inv * inv + 0.8 * inv * inv;
+        let scale = (0.82 + 0.18 * back).clamp(0.80, 1.04);
+        let alpha = (u / 0.55).clamp(0.0, 1.0);
+        (scale, alpha)
+    } else {
+        (1.0, 1.0)
+    };
+
+    let s = (base_scale * p.kf_scale * pop_scale).clamp(0.25, 4.0);
+    let final_alpha = (p.kf_opacity * pop_alpha).clamp(0.0, 1.0);
+
+    let card_w = (760.0 * s).clamp(
+        180.0,
+        (p.canvas_w as f32 * 0.92).max(200.0) * p.kf_scale.max(1.0),
+    );
+    let pad = 22.0 * s;
+    let avatar_r = 30.0 * s;
+    let gap = 18.0 * s;
+    let text_x_in_card = pad + avatar_r * 2.0 + gap;
+    let text_max_w = (card_w - text_x_in_card - pad).max(80.0);
+
+    let (
+        card_bg,
+        border_col,
+        sender_col,
+        msg_col,
+        time_col,
+        avatar_bg,
+        avatar_fg,
+        unread_bg,
+        unread_fg,
+    ) = match p.theme {
+        WeChatTheme::Light => (
+            [255, 255, 255, 248],
+            [226, 232, 240, 255],
+            [17, 24, 39, 255],
+            [55, 65, 81, 255],
+            [148, 163, 184, 255],
+            [7, 193, 96, 255],
+            [255, 255, 255, 255],
+            [239, 68, 68, 255],
+            [255, 255, 255, 255],
+        ),
+        WeChatTheme::Dark => (
+            [30, 41, 59, 248],
+            [51, 65, 85, 255],
+            [248, 250, 252, 255],
+            [203, 213, 225, 255],
+            [148, 163, 184, 255],
+            [7, 193, 96, 255],
+            [255, 255, 255, 255],
+            [239, 68, 68, 255],
+            [255, 255, 255, 255],
+        ),
+    };
+
+    // Measure sender
+    let sender_font = (26.0 * s).max(10.0);
+    let sender_lh = (34.0 * s).max(12.0);
+    let mut sender_buf = Buffer::new(font_system, Metrics::new(sender_font, sender_lh));
+    let sender_attrs = Attrs::new()
+        .family(Family::SansSerif)
+        .weight(Weight::BOLD)
+        .color(to_cosmic_color(sender_col));
+    {
+        let mut b = sender_buf.borrow_with(font_system);
+        b.set_wrap(Wrap::None);
+        b.set_size(Some(text_max_w * 0.72), None);
+        b.set_text(p.sender, &sender_attrs, Shaping::Advanced, None);
+    }
+    let (_, sender_h) = measure_buffer(font_system, &mut sender_buf, sender_lh);
+
+    // Optional time label
+    let meta_font = (19.0 * s).max(9.0);
+    let meta_lh = (24.0 * s).max(11.0);
+    let mut time_buf = p.time_label.filter(|t| !t.trim().is_empty()).map(|lbl| {
+        let mut buf = Buffer::new(font_system, Metrics::new(meta_font, meta_lh));
+        let attrs = Attrs::new()
+            .family(Family::SansSerif)
+            .color(to_cosmic_color(time_col));
+        let mut b = buf.borrow_with(font_system);
+        b.set_wrap(Wrap::None);
+        b.set_size(Some(text_max_w * 0.35), None);
+        b.set_text(lbl, &attrs, Shaping::Advanced, None);
+        buf
+    });
+    let time_w = time_buf
+        .as_mut()
+        .map(|b| measure_buffer(font_system, b, meta_lh).0)
+        .unwrap_or(0.0);
+
+    // Optional unread pill
+    let unread_text = p.unread_count.filter(|&c| c > 0).map(|c| {
+        if c > 99 {
+            "99+".to_string()
+        } else {
+            c.to_string()
+        }
+    });
+    let mut unread_buf = unread_text.as_deref().map(|txt| {
+        let mut buf = Buffer::new(font_system, Metrics::new(17.0 * s, 21.0 * s));
+        let attrs = Attrs::new()
+            .family(Family::SansSerif)
+            .weight(Weight::BOLD)
+            .color(to_cosmic_color(unread_fg));
+        let mut b = buf.borrow_with(font_system);
+        b.set_wrap(Wrap::None);
+        b.set_size(Some(100.0 * s), None);
+        b.set_text(txt, &attrs, Shaping::Advanced, None);
+        buf
+    });
+    let unread_text_w = unread_buf
+        .as_mut()
+        .map(|b| measure_buffer(font_system, b, 21.0 * s).0)
+        .unwrap_or(0.0);
+
+    // Message body
+    let msg_font = (23.0 * s).max(10.0);
+    let msg_lh = (32.0 * s).max(12.0);
+    let mut msg_buf = Buffer::new(font_system, Metrics::new(msg_font, msg_lh));
+    let msg_attrs = Attrs::new()
+        .family(Family::SansSerif)
+        .color(to_cosmic_color(msg_col));
+    {
+        let mut b = msg_buf.borrow_with(font_system);
+        b.set_wrap(Wrap::WordOrGlyph);
+        b.set_size(Some(text_max_w), None);
+        b.set_text(p.message, &msg_attrs, Shaping::Advanced, None);
+    }
+    let (_, msg_h) = measure_buffer(font_system, &mut msg_buf, msg_lh);
+
+    let header_h = sender_h.max(meta_lh);
+    let text_block_h = header_h + 8.0 * s + msg_h;
+    let card_h = (pad * 2.0 + text_block_h).max(pad * 2.0 + avatar_r * 2.0);
+
+    let shadow_margin = (18.0 * s).ceil().max(6.0);
+    let shadow_offset_y = 6.0 * s;
+    let pix_w = (card_w + shadow_margin * 2.0).ceil().max(1.0) as u32;
+    let pix_h = (card_h + shadow_margin * 2.0 + shadow_offset_y)
+        .ceil()
+        .max(1.0) as u32;
+
+    let mut pixmap = new_pixmap(pix_w, pix_h)?;
+    let card_x = shadow_margin;
+    let card_y = shadow_margin;
+    let corner_r = 18.0 * s;
+
+    // Drop shadow
+    draw_soft_shadow(
+        &mut pixmap,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        corner_r,
+        14.0 * s,
+        shadow_offset_y,
+        75,
+    );
+
+    // Card background + subtle 1px border
+    fill_rounded_rect(
+        &mut pixmap,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        corner_r,
+        card_bg,
+    );
+    stroke_rounded_rect(
+        &mut pixmap,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        corner_r,
+        (1.5 * s).max(1.0),
+        border_col,
+    );
+
+    // Avatar circle
+    let av_cx = card_x + pad + avatar_r;
+    let av_cy = card_y + pad + avatar_r;
+    draw_circle(&mut pixmap, av_cx, av_cy, avatar_r, avatar_bg);
+
+    // Avatar initials
+    let initials = extract_initials(p.avatar_initials, p.sender);
+    let init_font = (24.0 * s).max(10.0);
+    let init_lh = (28.0 * s).max(12.0);
+    let mut init_buf = Buffer::new(font_system, Metrics::new(init_font, init_lh));
+    let init_attrs = Attrs::new()
+        .family(Family::SansSerif)
+        .weight(Weight::BOLD)
+        .color(to_cosmic_color(avatar_fg));
+    {
+        let mut b = init_buf.borrow_with(font_system);
+        b.set_wrap(Wrap::None);
+        b.set_size(Some(avatar_r * 1.9), None);
+        b.set_text(
+            &initials,
+            &init_attrs,
+            Shaping::Advanced,
+            Some(Align::Center),
+        );
+    }
+    let (_, init_h) = measure_buffer(font_system, &mut init_buf, init_lh);
+    draw_buffer(
+        font_system,
+        swash_cache,
+        &mut init_buf,
+        &mut pixmap,
+        av_cx - avatar_r * 0.95,
+        av_cy - init_h * 0.5,
+        avatar_fg,
+    );
+
+    // Sender name
+    let text_origin_x = card_x + text_x_in_card;
+    let text_origin_y = card_y + pad;
+    draw_buffer(
+        font_system,
+        swash_cache,
+        &mut sender_buf,
+        &mut pixmap,
+        text_origin_x,
+        text_origin_y,
+        sender_col,
+    );
+
+    // Right-aligned unread badge & time label
+    let mut right_cursor = card_x + card_w - pad;
+    if let Some(ubuf) = unread_buf.as_mut() {
+        let pill_h = (26.0 * s).max(14.0);
+        let pill_w = (unread_text_w + 16.0 * s).max(pill_h);
+        let pill_x = right_cursor - pill_w;
+        let pill_y = text_origin_y + (header_h - pill_h) * 0.5;
+        fill_rounded_rect(
+            &mut pixmap,
+            pill_x,
+            pill_y,
+            pill_w,
+            pill_h,
+            pill_h * 0.5,
+            unread_bg,
+        );
+        draw_buffer(
+            font_system,
+            swash_cache,
+            ubuf,
+            &mut pixmap,
+            pill_x + (pill_w - unread_text_w) * 0.5,
+            pill_y + (pill_h - 21.0 * s) * 0.5,
+            unread_fg,
+        );
+        right_cursor = pill_x - 10.0 * s;
+    }
+
+    if let Some(tbuf) = time_buf.as_mut() {
+        let tx = right_cursor - time_w;
+        let ty = text_origin_y + (header_h - meta_lh) * 0.5;
+        draw_buffer(
+            font_system,
+            swash_cache,
+            tbuf,
+            &mut pixmap,
+            tx,
+            ty,
+            time_col,
+        );
+    }
+
+    // Message body
+    draw_buffer(
+        font_system,
+        swash_cache,
+        &mut msg_buf,
+        &mut pixmap,
+        text_origin_x,
+        text_origin_y + header_h + 8.0 * s,
+        msg_col,
+    );
+
+    let x_px = (p.norm_x * p.canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;
+    let y_px = (p.norm_y * p.canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+
+    Ok(RasterizedOverlay {
+        width: pix_w,
+        height: pix_h,
+        x_px,
+        y_px,
+        rgba: pixmap_to_straight_rgba(&pixmap, final_alpha),
+    })
+}
+
+struct NameplateParams<'a> {
+    character_name: &'a str,
+    role_title: &'a str,
+    accent_color: &'a str,
+    align: NameplateAlign,
+    canvas_w: u32,
+    canvas_h: u32,
+    norm_x: f64,
+    norm_y: f64,
+    kf_scale: f32,
+    kf_opacity: f32,
+    local_t: f64,
+    total_dur: f64,
+}
+
+fn render_character_nameplate(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    p: NameplateParams<'_>,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    let base_scale = (p.canvas_w.min(p.canvas_h) as f32 / 1080.0).clamp(0.45, 2.0);
+    let s = (base_scale * p.kf_scale).clamp(0.25, 4.0);
+
+    let slide_dur = 0.25_f64.min(p.total_dur * 0.45);
+    let (slide_offset_px, slide_alpha) = if slide_dur > 1e-6 && p.local_t < slide_dur {
+        let u = (p.local_t / slide_dur) as f32;
+        let ease = 1.0 - (1.0 - u).powi(3);
+        let dist = (1.0 - ease) * 72.0 * s;
+        let signed = match p.align {
+            NameplateAlign::Left => -dist.round() as i32,
+            NameplateAlign::Right => dist.round() as i32,
+        };
+        (signed, (u / 0.6).clamp(0.0, 1.0))
+    } else {
+        (0, 1.0)
+    };
+    let final_alpha = (p.kf_opacity * slide_alpha).clamp(0.0, 1.0);
+
+    let accent_rgba = parse_hex_color(p.accent_color, [245, 158, 11, 255]);
+    let card_bg = [15, 23, 42, 232];
+    let border_col = [accent_rgba[0], accent_rgba[1], accent_rgba[2], 120];
+    let name_col = [255, 255, 255, 255];
+    let role_col = [203, 213, 225, 255];
+
+    let max_text_w = (p.canvas_w as f32 * 0.68).max(160.0);
+    let name_font = (38.0 * s).max(12.0);
+    let name_lh = (46.0 * s).max(14.0);
+    let mut name_buf = Buffer::new(font_system, Metrics::new(name_font, name_lh));
+    let name_attrs = Attrs::new()
+        .family(Family::SansSerif)
+        .weight(Weight::BOLD)
+        .color(to_cosmic_color(name_col));
+    let text_align = match p.align {
+        NameplateAlign::Left => Some(Align::Left),
+        NameplateAlign::Right => Some(Align::Right),
+    };
+    {
+        let mut b = name_buf.borrow_with(font_system);
+        b.set_wrap(Wrap::WordOrGlyph);
+        b.set_size(Some(max_text_w), None);
+        b.set_text(p.character_name, &name_attrs, Shaping::Advanced, text_align);
+    }
+    let (name_w, name_h) = measure_buffer(font_system, &mut name_buf, name_lh);
+
+    let has_role = !p.role_title.trim().is_empty();
+    let role_font = (22.0 * s).max(10.0);
+    let role_lh = (28.0 * s).max(12.0);
+    let mut role_buf = if has_role {
+        let mut buf = Buffer::new(font_system, Metrics::new(role_font, role_lh));
+        let attrs = Attrs::new()
+            .family(Family::SansSerif)
+            .color(to_cosmic_color(role_col));
+        let mut b = buf.borrow_with(font_system);
+        b.set_wrap(Wrap::WordOrGlyph);
+        b.set_size(Some(max_text_w), None);
+        b.set_text(p.role_title, &attrs, Shaping::Advanced, text_align);
+        Some(buf)
+    } else {
+        None
+    };
+    let (role_w, role_h) = role_buf
+        .as_mut()
+        .map(|b| measure_buffer(font_system, b, role_lh))
+        .unwrap_or((0.0, 0.0));
+
+    let content_w = name_w.max(role_w).max(140.0 * s);
+    let pad_x = 22.0 * s;
+    let pad_y = 16.0 * s;
+    let bar_w = 8.0 * s;
+    let bar_gap = 16.0 * s;
+    let card_w = (pad_x * 2.0 + bar_w + bar_gap + content_w).min(p.canvas_w as f32 * 0.90);
+    let effective_text_w = (card_w - pad_x * 2.0 - bar_w - bar_gap).max(80.0);
+
+    // Re-set buffer width to effective_text_w so right alignment aligns flush to the bar
+    name_buf.set_size(Some(effective_text_w), None);
+    if let Some(rb) = role_buf.as_mut() {
+        rb.set_size(Some(effective_text_w), None);
+    }
+
+    let card_h = pad_y * 2.0 + name_h + if has_role { 6.0 * s + role_h } else { 0.0 };
+
+    let shadow_margin = (14.0 * s).ceil().max(5.0);
+    let shadow_offset_y = 5.0 * s;
+    let pix_w = (card_w + shadow_margin * 2.0).ceil().max(1.0) as u32;
+    let pix_h = (card_h + shadow_margin * 2.0 + shadow_offset_y)
+        .ceil()
+        .max(1.0) as u32;
+
+    let mut pixmap = new_pixmap(pix_w, pix_h)?;
+    let card_x = shadow_margin;
+    let card_y = shadow_margin;
+    let corner_r = 12.0 * s;
+
+    draw_soft_shadow(
+        &mut pixmap,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        corner_r,
+        12.0 * s,
+        shadow_offset_y,
+        85,
+    );
+    fill_rounded_rect(
+        &mut pixmap,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        corner_r,
+        card_bg,
+    );
+    stroke_rounded_rect(
+        &mut pixmap,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        corner_r,
+        (1.5 * s).max(1.0),
+        border_col,
+    );
+
+    let bar_h = card_h - pad_y * 1.4;
+    let bar_y = card_y + (card_h - bar_h) * 0.5;
+    let (bar_x, text_x) = match p.align {
+        NameplateAlign::Left => (
+            card_x + pad_x * 0.75,
+            card_x + pad_x * 0.75 + bar_w + bar_gap,
+        ),
+        NameplateAlign::Right => (card_x + card_w - pad_x * 0.75 - bar_w, card_x + pad_x),
+    };
+    fill_rounded_rect(
+        &mut pixmap,
+        bar_x,
+        bar_y,
+        bar_w,
+        bar_h,
+        bar_w * 0.5,
+        accent_rgba,
+    );
+
+    draw_buffer(
+        font_system,
+        swash_cache,
+        &mut name_buf,
+        &mut pixmap,
+        text_x,
+        card_y + pad_y,
+        name_col,
+    );
+    if let Some(rb) = role_buf.as_mut() {
+        draw_buffer(
+            font_system,
+            swash_cache,
+            rb,
+            &mut pixmap,
+            text_x,
+            card_y + pad_y + name_h + 6.0 * s,
+            role_col,
+        );
+    }
+
+    let anchor_x = (p.norm_x * p.canvas_w as f64).round() as i32;
+    let x_px = match p.align {
+        NameplateAlign::Left => anchor_x - shadow_margin.round() as i32 + slide_offset_px,
+        NameplateAlign::Right => {
+            anchor_x - (pix_w as i32 - shadow_margin.round() as i32) + slide_offset_px
+        }
+    };
+    let y_px = (p.norm_y * p.canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+
+    Ok(RasterizedOverlay {
+        width: pix_w,
+        height: pix_h,
+        x_px,
+        y_px,
+        rgba: pixmap_to_straight_rgba(&pixmap, final_alpha),
+    })
+}
+
+struct FancyCaptionParams<'a> {
+    text: &'a str,
+    preset: FancyCaptionPreset,
+    font_size: f32,
+    canvas_w: u32,
+    canvas_h: u32,
+    norm_x: f64,
+    norm_y: f64,
+    kf_scale: f32,
+    kf_opacity: f32,
+    local_t: f64,
+    total_dur: f64,
+}
+
+fn render_fancy_caption(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    p: FancyCaptionParams<'_>,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    let base_scale = (p.canvas_w.min(p.canvas_h) as f32 / 1080.0).clamp(0.45, 2.0);
+    let pop_dur = 0.20_f64.min(p.total_dur * 0.45);
+    let (pop_scale, pop_alpha) = if pop_dur > 1e-6 && p.local_t < pop_dur {
+        let u = (p.local_t / pop_dur) as f32;
+        let scale = if u < 0.6 {
+            let t = u / 0.6;
+            0.78 + (1.08 - 0.78) * (1.0 - (1.0 - t).powi(3))
+        } else {
+            let t = (u - 0.6) / 0.4;
+            1.08 - 0.08 * (t * t * (3.0 - 2.0 * t))
+        };
+        let alpha = (u / 0.5).clamp(0.0, 1.0);
+        (scale, alpha)
+    } else {
+        (1.0, 1.0)
+    };
+    let final_alpha = (p.kf_opacity * pop_alpha).clamp(0.0, 1.0);
+
+    let eff_font = (p.font_size.max(12.0) * base_scale * p.kf_scale * pop_scale).clamp(12.0, 240.0);
+    let line_height = (eff_font * 1.25).ceil();
+
+    let (primary_col, accent_col, stroke_col, shadow_col) = match p.preset {
+        FancyCaptionPreset::GoldImpact => (
+            [255, 255, 255, 255],
+            [250, 204, 21, 255],
+            [28, 18, 4, 255],
+            [0, 0, 0, 210],
+        ),
+        FancyCaptionPreset::NeonShock => (
+            [224, 242, 254, 255],
+            [34, 211, 238, 255],
+            [15, 23, 42, 255],
+            [8, 47, 73, 220],
+        ),
+        FancyCaptionPreset::SweetPink => (
+            [255, 255, 255, 255],
+            [255, 107, 157, 255],
+            [74, 14, 46, 255],
+            [30, 6, 20, 210],
+        ),
+        FancyCaptionPreset::DangerRed => (
+            [254, 242, 242, 255],
+            [239, 68, 68, 255],
+            [42, 5, 5, 255],
+            [0, 0, 0, 220],
+        ),
+    };
+
+    let spans = parse_fancy_spans(p.text);
+    let wrap_w = (p.canvas_w as f32 * 0.88).max(160.0);
+
+    let base_attrs = Attrs::new()
+        .family(Family::SansSerif)
+        .weight(Weight::BOLD)
+        .color(to_cosmic_color(primary_col));
+    let accent_attrs = Attrs::new()
+        .family(Family::SansSerif)
+        .weight(Weight::EXTRA_BOLD)
+        .color(to_cosmic_color(accent_col));
+
+    let mut buffer = Buffer::new(font_system, Metrics::new(eff_font, line_height));
+    {
+        let mut b = buffer.borrow_with(font_system);
+        b.set_wrap(Wrap::WordOrGlyph);
+        b.set_size(Some(wrap_w), None);
+        if spans.is_empty() {
+            b.set_text(" ", &base_attrs, Shaping::Advanced, Some(Align::Center));
+        } else {
+            let rich_iter = spans.iter().map(|(txt, is_accent)| {
+                let attrs = if *is_accent {
+                    accent_attrs.clone()
+                } else {
+                    base_attrs.clone()
+                };
+                (*txt, attrs)
+            });
+            b.set_rich_text(
+                rich_iter,
+                &base_attrs,
+                Shaping::Advanced,
+                Some(Align::Center),
+            );
+        }
+    }
+
+    buffer.shape_until_scroll(font_system, false);
+
+    // Collect glyph runs and tight horizontal bounds
+    let mut glyphs_to_draw: Vec<(PhysicalGlyph, [u8; 4])> = Vec::new();
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = 0.0_f32;
+
+    for run in buffer.layout_runs() {
+        max_y = max_y.max(run.line_top + run.line_height);
+        for glyph in run.glyphs {
+            min_x = min_x.min(glyph.x);
+            max_x = max_x.max(glyph.x + glyph.w);
+            let phys = glyph.physical((0.0, run.line_y), 1.0);
+            let col = glyph
+                .color_opt
+                .map(|c| [c.r(), c.g(), c.b(), c.a()])
+                .unwrap_or(primary_col);
+            glyphs_to_draw.push((phys, col));
+        }
+    }
+
+    if !min_x.is_finite() || !max_x.is_finite() || max_x <= min_x {
+        min_x = 0.0;
+        max_x = eff_font;
+        max_y = max_y.max(line_height);
+    }
+
+    let stroke_r = (eff_font * 0.085).clamp(2.0, 8.0).round() as i32;
+    let shadow_dx = (eff_font * 0.05).round() as i32;
+    let shadow_dy = (eff_font * 0.08).round() as i32;
+    let pad = stroke_r + shadow_dx.abs().max(shadow_dy.abs()) + 8;
+
+    let content_w = (max_x - min_x).ceil().max(1.0) as u32;
+    let content_h = max_y.ceil().max(line_height).max(1.0) as u32;
+    let pix_w = content_w + (pad as u32) * 2;
+    let pix_h = content_h + (pad as u32) * 2;
+
+    let mut pixmap = new_pixmap(pix_w, pix_h)?;
+    let shift_x = pad - min_x.floor() as i32;
+    let shift_y = pad;
+
+    // Pass 1: Drop shadow
+    for (phys, _) in &glyphs_to_draw {
+        draw_physical_glyph(
+            font_system,
+            swash_cache,
+            &mut pixmap,
+            phys,
+            shift_x + shadow_dx,
+            shift_y + shadow_dy,
+            shadow_col,
+        );
+    }
+
+    // Pass 2: Multi-pass radial outline / stroke
+    let mut offsets: Vec<(i32, i32)> = Vec::new();
+    for dy in -stroke_r..=stroke_r {
+        for dx in -stroke_r..=stroke_r {
+            let d2 = dx * dx + dy * dy;
+            if d2 > 0 && d2 <= stroke_r * stroke_r {
+                offsets.push((dx, dy));
+            }
+        }
+    }
+    for (phys, _) in &glyphs_to_draw {
+        for &(ox, oy) in &offsets {
+            draw_physical_glyph(
+                font_system,
+                swash_cache,
+                &mut pixmap,
+                phys,
+                shift_x + ox,
+                shift_y + oy,
+                stroke_col,
+            );
+        }
+    }
+
+    // Pass 3: Foreground fill
+    for &(ref phys, col) in &glyphs_to_draw {
+        draw_physical_glyph(
+            font_system,
+            swash_cache,
+            &mut pixmap,
+            phys,
+            shift_x,
+            shift_y,
+            col,
+        );
+    }
+
+    let x_px = (p.norm_x * p.canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;
+    let y_px = (p.norm_y * p.canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+
+    Ok(RasterizedOverlay {
+        width: pix_w,
+        height: pix_h,
+        x_px,
+        y_px,
+        rgba: pixmap_to_straight_rgba(&pixmap, final_alpha),
+    })
+}
+
+/// Parses `**keyword**` inline highlight markers into `(slice, is_highlighted)` spans.
+pub(crate) fn parse_fancy_spans(input: &str) -> Vec<(&str, bool)> {
+    let mut spans = Vec::new();
+    let mut rest = input;
+    while !rest.is_empty() {
+        if let Some(open_idx) = rest.find("**") {
+            if open_idx > 0 {
+                spans.push((&rest[..open_idx], false));
+            }
+            let after_open = &rest[open_idx + 2..];
+            if let Some(close_idx) = after_open.find("**") {
+                if close_idx > 0 {
+                    spans.push((&after_open[..close_idx], true));
+                }
+                rest = &after_open[close_idx + 2..];
+            } else {
+                // Unclosed `**`: treat the remainder literally
+                spans.push((&rest[open_idx..], false));
+                break;
+            }
+        } else {
+            spans.push((rest, false));
+            break;
+        }
+    }
+    spans
+}
+
+fn extract_initials(explicit: Option<&str>, sender: &str) -> String {
+    if let Some(s) = explicit {
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            return trimmed.chars().take(2).collect();
+        }
+    }
+    let trimmed = sender.trim();
+    if trimmed.is_empty() {
+        return "?".to_string();
+    }
+    let mut out = String::new();
+    for ch in trimmed.chars().take(2) {
+        if ch.is_ascii_alphabetic() {
+            out.push(ch.to_ascii_uppercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn to_cosmic_color(rgba: [u8; 4]) -> CosmicColor {
+    CosmicColor::rgba(rgba[0], rgba[1], rgba[2], rgba[3])
+}
+
+fn parse_hex_color(hex: &str, fallback: [u8; 4]) -> [u8; 4] {
+    let trimmed = hex.trim();
+    let raw = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+
+    match raw.len() {
+        3 => {
+            let mut b = [0u8; 3];
+            for (i, ch) in raw.chars().enumerate() {
+                let Some(d) = ch.to_digit(16) else {
+                    return fallback;
+                };
+                b[i] = (d as u8) * 17;
+            }
+            [b[0], b[1], b[2], 255]
+        }
+        6 => {
+            let Ok(v) = u32::from_str_radix(raw, 16) else {
+                return fallback;
+            };
+            [
+                ((v >> 16) & 0xFF) as u8,
+                ((v >> 8) & 0xFF) as u8,
+                (v & 0xFF) as u8,
+                255,
+            ]
+        }
+        8 => {
+            let Ok(v) = u32::from_str_radix(raw, 16) else {
+                return fallback;
+            };
+            [
+                ((v >> 24) & 0xFF) as u8,
+                ((v >> 16) & 0xFF) as u8,
+                ((v >> 8) & 0xFF) as u8,
+                (v & 0xFF) as u8,
+            ]
+        }
+        _ => fallback,
+    }
+}
+
+fn new_pixmap(width: u32, height: u32) -> Result<Pixmap, TextRenderError> {
+    Pixmap::new(width, height).ok_or(TextRenderError::PixmapAllocation { width, height })
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let mut pb = PathBuilder::new();
+    if r <= 0.5 {
+        pb.move_to(x, y);
+        pb.line_to(x + w, y);
+        pb.line_to(x + w, y + h);
+        pb.line_to(x, y + h);
+        pb.close();
+        return pb.finish();
+    }
+    // Bezier approximation of a quarter-circle arc
+    const K: f32 = 0.552_284_8;
+    let c = r * K;
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.cubic_to(x + w - r + c, y, x + w, y + r - c, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.cubic_to(x + w, y + h - r + c, x + w - r + c, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.cubic_to(x + r - c, y + h, x, y + h - r + c, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - c, x + r - c, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
+fn fill_rounded_rect(pixmap: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, r: f32, rgba: [u8; 4]) {
+    let Some(path) = rounded_rect_path(x, y, w, h, r) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color(SkiaColor::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]));
+    paint.anti_alias = true;
+    pixmap.fill_path(
+        &path,
+        &paint,
+        tiny_skia::FillRule::Winding,
+        Transform::identity(),
+        None,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stroke_rounded_rect(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    stroke_w: f32,
+    rgba: [u8; 4],
+) {
+    let Some(path) = rounded_rect_path(x, y, w, h, r) else {
+        return;
+    };
+    let mut paint = Paint::default();
+    paint.set_color(SkiaColor::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]));
+    paint.anti_alias = true;
+    let stroke = Stroke {
+        width: stroke_w,
+        ..Stroke::default()
+    };
+    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_soft_shadow(
+    pixmap: &mut Pixmap,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    r: f32,
+    spread: f32,
+    offset_y: f32,
+    max_alpha: u8,
+) {
+    let steps = 5;
+    for i in (1..=steps).rev() {
+        let t = i as f32 / steps as f32;
+        let expand = spread * t;
+        let layer_alpha = ((1.0 - t * 0.78).powi(2) * (max_alpha as f32 / steps as f32) * 1.6)
+            .round()
+            .clamp(1.0, 255.0) as u8;
+        fill_rounded_rect(
+            pixmap,
+            x - expand * 0.5,
+            y + offset_y - expand * 0.35,
+            w + expand,
+            h + expand,
+            r + expand * 0.4,
+            [0, 0, 0, layer_alpha],
+        );
+    }
+}
+
+fn draw_circle(pixmap: &mut Pixmap, cx: f32, cy: f32, r: f32, rgba: [u8; 4]) {
+    if let Some(path) = PathBuilder::from_circle(cx, cy, r) {
+        let mut paint = Paint::default();
+        paint.set_color(SkiaColor::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]));
+        paint.anti_alias = true;
+        pixmap.fill_path(
+            &path,
+            &paint,
+            tiny_skia::FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
+    }
+}
+
+fn measure_buffer(
+    font_system: &mut FontSystem,
+    buffer: &mut Buffer,
+    line_height: f32,
+) -> (f32, f32) {
+    buffer.shape_until_scroll(font_system, false);
+    let mut max_w = 0.0_f32;
+    let mut max_h = 0.0_f32;
+    for run in buffer.layout_runs() {
+        max_w = max_w.max(run.line_w);
+        max_h = max_h.max(run.line_top + run.line_height);
+    }
+    (max_w.max(1.0), max_h.max(line_height))
+}
+
+fn draw_buffer(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    buffer: &mut Buffer,
+    pixmap: &mut Pixmap,
+    offset_x: f32,
+    offset_y: f32,
+    default_rgba: [u8; 4],
+) {
+    buffer.shape_until_scroll(font_system, false);
+    let ox = offset_x.round() as i32;
+    let oy = offset_y.round() as i32;
+    for run in buffer.layout_runs() {
+        for glyph in run.glyphs {
+            let phys = glyph.physical((0.0, run.line_y), 1.0);
+            let rgba = glyph
+                .color_opt
+                .map(|c| [c.r(), c.g(), c.b(), c.a()])
+                .unwrap_or(default_rgba);
+            draw_physical_glyph(font_system, swash_cache, pixmap, &phys, ox, oy, rgba);
+        }
+    }
+}
+
+fn draw_physical_glyph(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    pixmap: &mut Pixmap,
+    phys: &PhysicalGlyph,
+    offset_x: i32,
+    offset_y: i32,
+    rgba: [u8; 4],
+) {
+    let Some(image) = swash_cache.get_image(font_system, phys.cache_key) else {
+        return;
+    };
+    let gx = phys.x + offset_x + image.placement.left;
+    let gy = phys.y + offset_y - image.placement.top;
+    let gw = image.placement.width as i32;
+    let gh = image.placement.height as i32;
+    if gw <= 0 || gh <= 0 {
+        return;
+    }
+
+    let pix_w = pixmap.width() as i32;
+    let pix_h = pixmap.height() as i32;
+    let data = pixmap.data_mut();
+
+    match image.content {
+        SwashContent::Mask => {
+            let mut idx = 0usize;
+            for row in 0..gh {
+                let py = gy + row;
+                for col in 0..gw {
+                    let mask_a = image.data[idx];
+                    idx += 1;
+                    if mask_a == 0 {
+                        continue;
+                    }
+                    let px = gx + col;
+                    if px >= 0 && px < pix_w && py >= 0 && py < pix_h {
+                        let eff_a = ((mask_a as u16 * rgba[3] as u16 + 127) / 255) as u8;
+                        if eff_a > 0 {
+                            blend_pixel_premul(
+                                data,
+                                (py * pix_w + px) as usize * 4,
+                                rgba[0],
+                                rgba[1],
+                                rgba[2],
+                                eff_a,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        SwashContent::Color => {
+            let mut idx = 0usize;
+            for row in 0..gh {
+                let py = gy + row;
+                for col in 0..gw {
+                    let sr = image.data[idx];
+                    let sg = image.data[idx + 1];
+                    let sb = image.data[idx + 2];
+                    let sa = image.data[idx + 3];
+                    idx += 4;
+                    if sa == 0 {
+                        continue;
+                    }
+                    let px = gx + col;
+                    if px >= 0 && px < pix_w && py >= 0 && py < pix_h {
+                        let eff_a = ((sa as u16 * rgba[3] as u16 + 127) / 255) as u8;
+                        if eff_a > 0 {
+                            blend_pixel_premul(
+                                data,
+                                (py * pix_w + px) as usize * 4,
+                                sr,
+                                sg,
+                                sb,
+                                eff_a,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        SwashContent::SubpixelMask => {
+            let mut idx = 0usize;
+            for row in 0..gh {
+                let py = gy + row;
+                for col in 0..gw {
+                    let r_a = image.data[idx] as u16;
+                    let g_a = image.data[idx + 1] as u16;
+                    let b_a = image.data[idx + 2] as u16;
+                    idx += 3;
+                    let mask_a = ((r_a + g_a + b_a) / 3) as u8;
+                    if mask_a == 0 {
+                        continue;
+                    }
+                    let px = gx + col;
+                    if px >= 0 && px < pix_w && py >= 0 && py < pix_h {
+                        let eff_a = ((mask_a as u16 * rgba[3] as u16 + 127) / 255) as u8;
+                        if eff_a > 0 {
+                            blend_pixel_premul(
+                                data,
+                                (py * pix_w + px) as usize * 4,
+                                rgba[0],
+                                rgba[1],
+                                rgba[2],
+                                eff_a,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn blend_pixel_premul(dst: &mut [u8], offset: usize, r: u8, g: u8, b: u8, a: u8) {
+    let sa = a as u16;
+    let sr = (r as u16 * sa + 127) / 255;
+    let sg = (g as u16 * sa + 127) / 255;
+    let sb = (b as u16 * sa + 127) / 255;
+    let inv_sa = 255 - sa;
+
+    dst[offset] = (sr + (dst[offset] as u16 * inv_sa + 127) / 255).min(255) as u8;
+    dst[offset + 1] = (sg + (dst[offset + 1] as u16 * inv_sa + 127) / 255).min(255) as u8;
+    dst[offset + 2] = (sb + (dst[offset + 2] as u16 * inv_sa + 127) / 255).min(255) as u8;
+    dst[offset + 3] = (sa + (dst[offset + 3] as u16 * inv_sa + 127) / 255).min(255) as u8;
+}
+
+/// Converts a `tiny_skia::Pixmap` (premultiplied RGBA8) into straight RGBA8 with optional opacity modulation.
+fn pixmap_to_straight_rgba(pixmap: &Pixmap, opacity: f32) -> Vec<u8> {
+    let src = pixmap.data();
+    let mut out = vec![0u8; src.len()];
+    let alpha_scale = opacity.clamp(0.0, 1.0);
+
+    for (dst_px, src_px) in out
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(src.as_chunks::<4>().0.iter())
+    {
+        let a = src_px[3];
+        if a == 0 || alpha_scale <= 0.0 {
+            continue;
+        }
+        let (r, g, b) = if a == 255 {
+            (src_px[0], src_px[1], src_px[2])
+        } else {
+            let a16 = a as u16;
+            let half = a16 / 2;
+            (
+                ((src_px[0] as u16 * 255 + half) / a16).min(255) as u8,
+                ((src_px[1] as u16 * 255 + half) / a16).min(255) as u8,
+                ((src_px[2] as u16 * 255 + half) / a16).min(255) as u8,
+            )
+        };
+        let out_a = ((a as f32) * alpha_scale).round().clamp(0.0, 255.0) as u8;
+        if out_a == 0 {
+            continue;
+        }
+        dst_px[0] = r;
+        dst_px[1] = g;
+        dst_px[2] = b;
+        dst_px[3] = out_a;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_fancy_spans_handles_keywords_and_unclosed_markers() {
+        assert_eq!(
+            parse_fancy_spans("霸总归来：**你敢背叛我**？"),
+            vec![("霸总归来：", false), ("你敢背叛我", true), ("？", false)]
+        );
+        assert_eq!(
+            parse_fancy_spans("**A****B**"),
+            vec![("A", true), ("B", true)]
+        );
+        assert_eq!(
+            parse_fancy_spans("hello **unclosed"),
+            vec![("hello ", false), ("**unclosed", false)]
+        );
+    }
+
+    #[test]
+    fn parse_hex_color_supports_rgb_rrggbb_and_rrggbbaa() {
+        assert_eq!(parse_hex_color("#F59E0B", [0; 4]), [245, 158, 11, 255]);
+        assert_eq!(parse_hex_color("0x00FF00", [0; 4]), [0, 255, 0, 255]);
+        assert_eq!(parse_hex_color("#F0A", [0; 4]), [255, 0, 170, 255]);
+        assert_eq!(
+            parse_hex_color("#11223344", [0; 4]),
+            [0x11, 0x22, 0x33, 0x44]
+        );
+        assert_eq!(parse_hex_color("invalid", [1, 2, 3, 4]), [1, 2, 3, 4]);
+    }
+}

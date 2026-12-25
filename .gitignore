@@ -4,6 +4,7 @@
 *.mkv
 *.jpg
 *.png
+!crates/kumocut-ui/icons/*.png
 *.history.json
 *.ass
 local-packs/

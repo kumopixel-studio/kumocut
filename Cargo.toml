@@ -3,9 +3,12 @@ resolver = "2"
 members = [
     "crates/kumocut-timeline",
     "crates/kumocut-assets",
+    "crates/kumocut-render-gpu",
+    "crates/kumocut-text",
     "crates/kumocut-render",
     "crates/kumocut-mcp",
     "crates/kumocut-cli",
+    "crates/kumocut-ui",
 ]
 
 [workspace.package]
@@ -29,5 +32,8 @@ tempfile = "3"
 
 kumocut-timeline = { path = "crates/kumocut-timeline" }
 kumocut-assets = { path = "crates/kumocut-assets" }
+kumocut-render-gpu = { path = "crates/kumocut-render-gpu" }
+kumocut-text = { path = "crates/kumocut-text" }
 kumocut-render = { path = "crates/kumocut-render" }
 kumocut-mcp = { path = "crates/kumocut-mcp" }
+kumocut-ui = { path = "crates/kumocut-ui" }
