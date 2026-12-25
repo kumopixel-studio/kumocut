@@ -3343,3 +3343,146 @@ fn v11_karaoke_pop_bars_sections_and_snap_beats() {
         "missing karaoke pop scale: {ass}"
     );
 }
+
+#[test]
+fn v12_dynamic_subject_tracking_and_auto_grade() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. Moving warm skin-tone box sweeping left -> right across 2.0s dark frame
+    let pan_mp4 = dir.path().join("moving_subject.mp4");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x101820:s=320x180:r=20:d=2.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0xE0AC88:s=56x72:r=20:d=2.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo:d=2.0",
+            "-filter_complex",
+            "[0:v][1:v]overlay=x='20+220*(t/2.0)':y=45:eval=frame[v]",
+            "-map",
+            "[v]",
+            "-map",
+            "2:a",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            pan_mp4.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let traj = kumocut_render::probe_subject_trajectory(&pan_mp4, 0.0, 2.0, 5.0).unwrap();
+    assert!(traj.samples.len() >= 8);
+    let first_x = traj.samples.first().unwrap().crop_x;
+    let last_x = traj.samples.last().unwrap().crop_x;
+    assert!(
+        first_x < -0.2 && last_x > 0.2,
+        "expected left->right tracking, got {first_x} -> {last_x}"
+    );
+
+    // 2. Apply auto_reframe_project to 9:16 canvas and render smoothly with dynamic CropX keyframes
+    let mut proj = TimelineProject::new_with_preset("v12-reframe", ProjectPreset::ShortDrama9x16);
+    proj.canvas.width = 270;
+    proj.canvas.height = 480;
+    proj.add_video_clip(
+        pan_mp4.to_string_lossy().as_ref(),
+        0.0,
+        2.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let ref_rep = kumocut_render::auto_reframe_project(&mut proj, 5.0, true).unwrap();
+    assert_eq!(ref_rep.clips_processed, 1);
+    assert!(
+        ref_rep.clips[0].keyframes_added >= 2,
+        "expected dynamic crop keyframes: {ref_rep:?}"
+    );
+
+    // 3. Test auto_grade_project softens severe dark<->bright cut jump
+    let dark_mp4 = dir.path().join("dark.mp4");
+    let bright_mp4 = dir.path().join("bright.mp4");
+    for (c, p) in [("0x22262C", &dark_mp4), ("0xD8DCE0", &bright_mp4)] {
+        let s = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={c}:s=320x180:r=20:d=1.6"),
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=r=48000:cl=stereo:d=1.6",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(s.success());
+    }
+    let mut gproj = TimelineProject::new_with_preset("v12-grade", ProjectPreset::Landscape16x9);
+    gproj
+        .add_video_clip(
+            dark_mp4.to_string_lossy().as_ref(),
+            0.0,
+            1.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    gproj
+        .add_video_clip(
+            bright_mp4.to_string_lossy().as_ref(),
+            0.0,
+            1.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    let before_audit = kumocut_render::audit_cut_continuity(&gproj, None).unwrap();
+    assert!(before_audit.cut_jumps[0].warning);
+
+    let grade_rep = kumocut_render::auto_grade_project(&mut gproj, Some(115.0), true).unwrap();
+    assert_eq!(grade_rep.clips_graded, 2);
+    let after_audit = kumocut_render::audit_cut_continuity(&gproj, None).unwrap();
+    assert!(
+        !after_audit.cut_jumps[0].warning,
+        "auto_grade should clear jump warning: {:?}",
+        after_audit.cut_jumps[0]
+    );
+
+    let out_mp4 = dir.path().join("v12_reframe_out.mp4");
+    let res = render_project(
+        &proj,
+        &RenderOptions {
+            output_path: out_mp4,
+            backend: RenderBackend::Ffmpeg,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!((res.duration_sec - 2.0).abs() < 0.08);
+}

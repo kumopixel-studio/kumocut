@@ -40,6 +40,19 @@ fn validate_keyframes(item_id: &str, keyframes: &[Keyframe], issues: &mut Vec<Va
                 item_id: Some(item_id.to_string()),
                 message: format!("scale keyframe value must be positive (got {})", kf.value),
             });
+        } else if matches!(
+            kf.property,
+            KeyframeProperty::CropX | KeyframeProperty::CropY
+        ) && !(-1.0..=1.0).contains(&kf.value)
+        {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(item_id.to_string()),
+                message: format!(
+                    "crop keyframe value must be within -1.0..=1.0 (got {})",
+                    kf.value
+                ),
+            });
         }
     }
 }

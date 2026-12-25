@@ -71,6 +71,8 @@ pub enum KeyframeProperty {
     Opacity,
     RotationDeg,
     VolumeDb,
+    CropX,
+    CropY,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

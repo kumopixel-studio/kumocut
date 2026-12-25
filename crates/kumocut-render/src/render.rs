@@ -511,9 +511,21 @@ fn render_project_ffmpeg(
         } else {
             let scale_chain = match clip.fit_mode {
                 FitMode::Cover => {
+                    let cx_kf = build_keyframe_expr(&clip.keyframes, KeyframeProperty::CropX, "t");
+                    let cy_kf = build_keyframe_expr(&clip.keyframes, KeyframeProperty::CropY, "t");
                     let cx = clip.crop_x.clamp(-1.0, 1.0);
                     let cy = clip.crop_y.clamp(-1.0, 1.0);
-                    if cx.abs() > 1e-4 || cy.abs() > 1e-4 {
+                    if cx_kf.is_some() || cy_kf.is_some() {
+                        let x_expr = cx_kf
+                            .map(|e| format!("(iw-{w})*0.5*(1+clip({e}\\,-1\\,1))"))
+                            .unwrap_or_else(|| format!("(iw-{w})*0.5*(1+{cx:.4})"));
+                        let y_expr = cy_kf
+                            .map(|e| format!("(ih-{h})*0.5*(1+clip({e}\\,-1\\,1))"))
+                            .unwrap_or_else(|| format!("(ih-{h})*0.5*(1+{cy:.4})"));
+                        format!(
+                            "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}:x='{x_expr}':y='{y_expr}'"
+                        )
+                    } else if cx.abs() > 1e-4 || cy.abs() > 1e-4 {
                         format!(
                             "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h}:x='(iw-{w})*0.5*(1+{cx:.4})':y='(ih-{h})*0.5*(1+{cy:.4})'"
                         )

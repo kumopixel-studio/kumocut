@@ -2,9 +2,11 @@ pub mod asr;
 pub mod audit;
 pub mod autocut;
 pub mod ffmpeg;
+pub mod grade;
 pub mod ingest;
 pub mod preview;
 pub mod probe;
+pub mod reframe;
 pub mod render;
 pub mod storyboard;
 pub mod voice;
@@ -28,9 +30,14 @@ pub use autocut::{
 pub use ffmpeg::{
     RenderError, ensure_ffmpeg, ensure_ffprobe, escape_ffmpeg_filter_path, find_default_font,
 };
+pub use grade::{AutoGradeClipResult, AutoGradeReport, auto_grade_project};
 pub use ingest::{IngestOptions, IngestResult, ingest_media};
 pub use preview::{ContactSheetOptions, ContactSheetResult, generate_contact_sheet};
 pub use probe::{MediaProbeInfo, probe_media};
+pub use reframe::{
+    AutoReframeClipReport, AutoReframeReport, SubjectSample, SubjectTrajectory,
+    auto_reframe_project, probe_subject_trajectory,
+};
 pub use render::{RenderBackend, RenderOptions, RenderResult, render_frame_rgba, render_project};
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};
 pub use voice::{

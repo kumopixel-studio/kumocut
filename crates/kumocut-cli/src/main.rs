@@ -21,10 +21,11 @@ use kumocut_render::{
     IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
     TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     analyze_audio_energy_with_spacing, analyze_video, apply_transcript_to_project, audit_audio,
-    audit_cut_continuity, auto_cut_into_project, detect_scene_cuts, detect_silence_gaps,
-    download_whisper_model, ensure_ffmpeg, generate_contact_sheet, ingest_media,
-    probe_clip_color_stats, probe_media, render_project, snap_range_to_cuts,
-    snap_timeline_to_beats, synthesize_voiceover, transcribe_media, whisper_model_path,
+    audit_cut_continuity, auto_cut_into_project, auto_grade_project, auto_reframe_project,
+    detect_scene_cuts, detect_silence_gaps, download_whisper_model, ensure_ffmpeg,
+    generate_contact_sheet, ingest_media, probe_clip_color_stats, probe_media,
+    probe_subject_trajectory, render_project, snap_range_to_cuts, snap_timeline_to_beats,
+    synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig,
@@ -317,6 +318,8 @@ enum CliKeyframeProperty {
     Opacity,
     RotationDeg,
     VolumeDb,
+    CropX,
+    CropY,
 }
 
 impl From<CliKeyframeProperty> for KeyframeProperty {
@@ -328,6 +331,8 @@ impl From<CliKeyframeProperty> for KeyframeProperty {
             CliKeyframeProperty::Opacity => Self::Opacity,
             CliKeyframeProperty::RotationDeg => Self::RotationDeg,
             CliKeyframeProperty::VolumeDb => Self::VolumeDb,
+            CliKeyframeProperty::CropX => Self::CropX,
+            CliKeyframeProperty::CropY => Self::CropY,
         }
     }
 }
@@ -732,6 +737,22 @@ enum TimelineCommands {
         max_shift: f64,
         #[arg(long)]
         prefer_bars: bool,
+    },
+    /// Automatically track primary subjects and apply CropX/CropY smart-reframe keyframes to Cover clips.
+    AutoReframe {
+        project: PathBuf,
+        #[arg(long, default_value_t = 3.0)]
+        sample_fps: f64,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        dynamic: bool,
+    },
+    /// Automatically match exposure and contrast across clips (and soften unavoidable dark/bright seams).
+    AutoGrade {
+        project: PathBuf,
+        #[arg(long)]
+        target_y: Option<f64>,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        soften_seams: bool,
     },
     AddMarker(Box<AddMarkerArgs>),
     SetLut {
@@ -1479,6 +1500,16 @@ enum MediaCommands {
         in_sec: f64,
         #[arg(long = "out", default_value_t = 1.0)]
         out_sec: f64,
+    },
+    /// Track primary subject centroid trajectory (skin + edges + motion + headroom prior).
+    TrackSubject {
+        media: PathBuf,
+        #[arg(long = "in", default_value_t = 0.0)]
+        in_sec: f64,
+        #[arg(long = "out", default_value_t = 3.0)]
+        out_sec: f64,
+        #[arg(long, default_value_t = 3.0)]
+        sample_fps: f64,
     },
 }
 
@@ -2394,6 +2425,34 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
             let msg = format!(
                 "Snapped {} cut(s) to {} (bpm={:?})",
                 report.snapped_count, report.targets_used, report.bpm
+            );
+            emit(json_mode, &report, &msg)
+        }
+        TimelineCommands::AutoReframe {
+            project,
+            sample_fps,
+            dynamic,
+        } => {
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(auto_reframe_project(p, sample_fps, dynamic)?)
+            })?;
+            let msg = format!(
+                "Auto-reframed {} clip(s) (dynamic={dynamic})",
+                report.clips_processed
+            );
+            emit(json_mode, &report, &msg)
+        }
+        TimelineCommands::AutoGrade {
+            project,
+            target_y,
+            soften_seams,
+        } => {
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(auto_grade_project(p, target_y, soften_seams)?)
+            })?;
+            let msg = format!(
+                "Auto-graded {} clip(s) toward Y={:.1} (seams_softened={})",
+                report.clips_graded, report.target_y, report.seams_softened
             );
             emit(json_mode, &report, &msg)
         }
@@ -3388,6 +3447,24 @@ fn handle_media(json_mode: bool, action: MediaCommands) -> Result<()> {
                 stats.recommended_contrast
             );
             emit(json_mode, &stats, &msg)
+        }
+        MediaCommands::TrackSubject {
+            media,
+            in_sec,
+            out_sec,
+            sample_fps,
+        } => {
+            let traj = probe_subject_trajectory(&media, in_sec, out_sec, sample_fps)?;
+            let msg = format!(
+                "{} [{:.2}..{:.2}] | samples={} kf_x={} kf_y={}",
+                traj.path,
+                traj.in_sec,
+                traj.out_sec,
+                traj.samples.len(),
+                traj.keyframes_x.len(),
+                traj.keyframes_y.len()
+            );
+            emit(json_mode, &traj, &msg)
         }
     }
 }

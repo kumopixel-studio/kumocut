@@ -18,10 +18,11 @@ use kumocut_render::{
     IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, RenderBackend, RenderOptions,
     TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     analyze_audio_energy_with_spacing, analyze_video, apply_transcript_to_project, audit_audio,
-    audit_cut_continuity, auto_cut_into_project, detect_scene_cuts, detect_silence_gaps,
-    download_whisper_model, ensure_ffmpeg, generate_contact_sheet, ingest_media,
-    probe_clip_color_stats, probe_media, render_project, snap_range_to_cuts,
-    snap_timeline_to_beats, synthesize_voiceover, transcribe_media, whisper_model_path,
+    audit_cut_continuity, auto_cut_into_project, auto_grade_project, auto_reframe_project,
+    detect_scene_cuts, detect_silence_gaps, download_whisper_model, ensure_ffmpeg,
+    generate_contact_sheet, ingest_media, probe_clip_color_stats, probe_media,
+    probe_subject_trajectory, render_project, snap_range_to_cuts, snap_timeline_to_beats,
+    synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, BlendMode, ChromaKeyConfig, CinemaLook, CinemaStyleConfig,
@@ -407,6 +408,8 @@ fn parse_keyframe_property(raw: &str) -> Result<KeyframeProperty> {
         "opacity" => Ok(KeyframeProperty::Opacity),
         "rotation_deg" | "rotation-deg" => Ok(KeyframeProperty::RotationDeg),
         "volume_db" | "volume-db" => Ok(KeyframeProperty::VolumeDb),
+        "crop_x" | "crop-x" => Ok(KeyframeProperty::CropX),
+        "crop_y" | "crop-y" => Ok(KeyframeProperty::CropY),
         other => Err(anyhow!("unknown keyframe property: {other}")),
     }
 }
@@ -1715,6 +1718,33 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             })?;
             Ok(serde_json::to_value(report)?)
         }
+        "media_track_subject" => {
+            let media = Path::new(req_str(args, "media")?);
+            let in_sec = opt_f64(args, "in_sec").unwrap_or(0.0);
+            let out_sec = opt_f64(args, "out_sec").unwrap_or(3.0);
+            let sample_fps = opt_f64(args, "sample_fps").unwrap_or(3.0);
+            Ok(serde_json::to_value(probe_subject_trajectory(
+                media, in_sec, out_sec, sample_fps,
+            )?)?)
+        }
+        "timeline_auto_reframe" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let sample_fps = opt_f64(args, "sample_fps").unwrap_or(3.0);
+            let dynamic = opt_bool(args, "dynamic", true);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(auto_reframe_project(p, sample_fps, dynamic)?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_auto_grade" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let target_y = opt_f64(args, "target_y");
+            let soften_seams = opt_bool(args, "soften_seams", true);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(auto_grade_project(p, target_y, soften_seams)?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
         "video_analyze" => {
             let media = Path::new(req_str(args, "media")?);
             let out_dir = Path::new(req_str(args, "out_dir")?);
@@ -2581,6 +2611,46 @@ fn tool_definitions() -> Value {
                     "prefer_bars": { "type": "boolean" }
                 },
                 "required": ["project", "bgm"]
+            }
+        }),
+        json!({
+            "name": "media_track_subject",
+            "description": "Track primary subject centroid trajectory (skin-tone + Sobel edge + motion saliency) for smart reframing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "string" },
+                    "in_sec": { "type": "number" },
+                    "out_sec": { "type": "number" },
+                    "sample_fps": { "type": "number" }
+                },
+                "required": ["media"]
+            }
+        }),
+        json!({
+            "name": "timeline_auto_reframe",
+            "description": "Automatically track subjects and apply dynamic CropX/CropY keyframes to Cover clips (ideal for 16:9 -> 9:16).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "sample_fps": { "type": "number" },
+                    "dynamic": { "type": "boolean" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_auto_grade",
+            "description": "Automatically match exposure and contrast across clips via signalstats medians and optionally soften dark/bright seams.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "target_y": { "type": "number" },
+                    "soften_seams": { "type": "boolean" }
+                },
+                "required": ["project"]
             }
         }),
         json!({
