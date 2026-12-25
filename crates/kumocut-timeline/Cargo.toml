@@ -1,0 +1,16 @@
+[package]
+name = "kumocut-timeline"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Declarative Timeline IR, edit operations, validation, undo/redo history, and ASS subtitle generator for kumocut."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

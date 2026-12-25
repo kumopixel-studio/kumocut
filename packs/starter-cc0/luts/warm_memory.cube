@@ -1,0 +1,14 @@
+# Original CC0 1.0 3D LUT created for kumocut (warm flashback tone)
+TITLE "KumoCut Warm Memory"
+LUT_3D_SIZE 2
+DOMAIN_MIN 0.0 0.0 0.0
+DOMAIN_MAX 1.0 1.0 1.0
+
+0.03 0.01 0.00
+1.00 0.90 0.78
+0.05 0.96 0.80
+1.00 0.98 0.84
+0.04 0.02 0.88
+0.98 0.88 0.88
+0.08 0.94 0.92
+1.00 0.96 0.86

@@ -1,0 +1,11 @@
+/target
+*.mp4
+*.mov
+*.mkv
+*.jpg
+*.png
+*.history.json
+*.ass
+local-packs/
+.DS_Store
+Thumbs.db

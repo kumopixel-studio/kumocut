@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kumocut-timeline",
+    "crates/kumocut-assets",
+    "crates/kumocut-render",
+    "crates/kumocut-mcp",
+    "crates/kumocut-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["KumoPixel Studio <kumopixel@proton.me>"]
+repository = "https://github.com/kumopixel-studio/kumocut"
+description = "AI-Native video editor written in Rust — CLI, MCP, declarative timeline, and CC0 asset hub built for AI agents."
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+anyhow = "1"
+hound = "3.5"
+toml = "0.8"
+walkdir = "2"
+tempfile = "3"
+
+kumocut-timeline = { path = "crates/kumocut-timeline" }
+kumocut-assets = { path = "crates/kumocut-assets" }
+kumocut-render = { path = "crates/kumocut-render" }
+kumocut-mcp = { path = "crates/kumocut-mcp" }

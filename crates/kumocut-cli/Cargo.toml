@@ -1,0 +1,22 @@
+[package]
+name = "kumocut-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "CLI frontend and MCP entrypoint for kumocut, the AI-Native Rust video editor."
+
+[[bin]]
+name = "kumocut"
+path = "src/main.rs"
+
+[dependencies]
+kumocut-timeline.workspace = true
+kumocut-assets.workspace = true
+kumocut-render.workspace = true
+kumocut-mcp.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true

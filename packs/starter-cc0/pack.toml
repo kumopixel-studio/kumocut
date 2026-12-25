@@ -1,0 +1,15 @@
+id = "starter-cc0"
+name = "kumocut Starter CC0 Pack"
+version = "0.1.0"
+license = "cc0"
+redistribute_allowed = true
+ai_train_allowed = true
+description = "Original CC0 starter assets bundled with kumocut (warm memory 3D LUT)."
+
+[[assets]]
+path = "luts/warm_memory.cube"
+asset_type = "lut"
+tier = "core"
+tags = ["warm", "memory", "flashback", "vintage", "drama"]
+mood = ["nostalgic", "warm"]
+summary_zh = "暖调回忆滤镜 LUT，适合短剧闪回、梦境与温暖情绪片段"
