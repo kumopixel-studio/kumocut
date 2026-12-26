@@ -1037,3 +1037,65 @@ fn cli_concurrent_add_marker_and_seek_preserves_all_markers() {
     let pv = load_preview_state(&proj_path).unwrap().unwrap();
     assert_eq!(pv.revision, (WORKER_COUNT + 2) as u64);
 }
+
+#[test]
+fn v2074_cli_cold_open_hook_and_audit_mix() {
+    let dir = TempDir::new().unwrap();
+    let clip = dir.path().join("src12.mp4");
+    let bgm = dir.path().join("bgm.wav");
+    synth_mp4_with_tone(&clip, "0x1d2633", "320x180", 12.0, 440);
+    write_pcm16_wav(&bgm, 16000, &vec![3000_i16; 16000 * 6]);
+
+    let proj_path = dir.path().join("v2074_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2074_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &clip.to_string_lossy(),
+        "--in",
+        "0",
+        "--out",
+        "6",
+        "--volume",
+        "1.0",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-bgm",
+        &proj,
+        "--source",
+        &bgm.to_string_lossy(),
+        "--volume-db",
+        "-8.0",
+    ]);
+
+    let hook = run_cli_json(&[
+        "timeline",
+        "cold-open-hook",
+        &proj,
+        "--hook-sec",
+        "2.0",
+        "--teaser-text",
+        "HOOK",
+    ]);
+    assert_eq!(hook["applied"], true, "{hook}");
+    let hook2 = run_cli_json(&["timeline", "cold-open-hook", &proj, "--hook-sec", "2.0"]);
+    assert_eq!(hook2["already_has_hook"], true, "{hook2}");
+
+    let mix = run_cli_json(&["audit", "mix", &proj, "--genre", "explainer"]);
+    assert!(
+        mix["mix_score_0_100"].as_u64().unwrap() < 90,
+        "expected unducked BGM warning: {mix}"
+    );
+    assert_eq!(mix["bgm_ducked"], false, "{mix}");
+}

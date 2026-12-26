@@ -23,9 +23,10 @@ use kumocut_render::{
     align_cuts_to_speech, analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
     apply_brand_kit, apply_edge_safe_blur_fill, apply_genre_cinema_look,
     apply_smart_transitions_with_l_cut, apply_text_edits, apply_transcript_to_project, audit_audio,
-    audit_cut_continuity, audit_documentary, audit_retention_pacing, audit_subtitle_readability,
-    auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters, auto_grade_project,
-    auto_punch_in_project, auto_reframe_project, auto_sfx_project, build_editable_transcript,
+    audit_audio_mix_balance, audit_cut_continuity, audit_documentary, audit_retention_pacing,
+    audit_subtitle_readability, auto_cut_into_project, auto_fix_quality_gate,
+    auto_generate_chapters, auto_grade_project, auto_punch_in_project, auto_reframe_project,
+    auto_sfx_project, build_cold_open_hook, build_editable_transcript,
     build_editable_transcript_from_subtitles, build_short_project_from_candidate,
     compare_media_shots, detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
     detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
@@ -1931,6 +1932,28 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 Ok(inject_pattern_interrupts(p, genre, max_hold_sec))
             })?;
             Ok(serde_json::to_value(report)?)
+        }
+        "timeline_build_cold_open_hook" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let hook_sec = opt_f64(args, "hook_sec").unwrap_or(2.0);
+            let sfx_dir = opt_str(args, "sfx_dir").map(Path::new);
+            let teaser_text = opt_str(args, "teaser_text");
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(build_cold_open_hook(p, hook_sec, sfx_dir, teaser_text)?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "audit_audio_mix_balance" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let proj = load_project(proj_path)?;
+            let video = opt_str(args, "video").map(Path::new);
+            let genre = match opt_str(args, "genre") {
+                Some(g) => Some(g.parse::<DirectorGenre>().map_err(|e| anyhow!(e))?),
+                None => None,
+            };
+            Ok(serde_json::to_value(audit_audio_mix_balance(
+                &proj, video, genre,
+            )?)?)
         }
         "timeline_apply_look" => {
             let proj_path = Path::new(req_str(args, "project")?);
@@ -3899,6 +3922,33 @@ fn tool_definitions() -> Value {
                     "project": { "type": "string" },
                     "genre": { "type": "string" },
                     "max_hold_sec": { "type": "number" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_build_cold_open_hook",
+            "description": "Prepend a 1.2s-3.0s climax cold-open hook clip with ZoomPunchIn + FlashCut, avoiding source-window overlap and shifting timeline-anchored subtitles, overlays, effects, SFX, markers, and audio beds cleanly.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "hook_sec": { "type": "number" },
+                    "sfx_dir": { "type": "string" },
+                    "teaser_text": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "audit_audio_mix_balance",
+            "description": "Audit speech/BGM/SFX gain staging, sidechain ducking, voice polish, ambience attenuation, and optional rendered-file EBU R128 integrated LUFS and true peak (dBTP).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "video": { "type": "string" },
+                    "genre": { "type": "string" }
                 },
                 "required": ["project"]
             }

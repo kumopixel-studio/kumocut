@@ -26,10 +26,10 @@ use kumocut_render::{
     WhisperCliBackend, align_cuts_to_speech, analyze_audio_energy_with_spacing,
     analyze_media_library, analyze_video, apply_brand_kit, apply_edge_safe_blur_fill,
     apply_genre_cinema_look, apply_smart_transitions_with_l_cut, apply_text_edits,
-    apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
-    audit_retention_pacing, audit_subtitle_readability, auto_cut_into_project,
+    apply_transcript_to_project, audit_audio, audit_audio_mix_balance, audit_cut_continuity,
+    audit_documentary, audit_retention_pacing, audit_subtitle_readability, auto_cut_into_project,
     auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project,
+    auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project, build_cold_open_hook,
     build_editable_transcript, build_editable_transcript_from_subtitles,
     build_short_project_from_candidate, compare_media_shots, detect_available_hw_encoders,
     detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
@@ -950,6 +950,16 @@ enum TimelineCommands {
         genre: String,
         #[arg(long)]
         max_hold: Option<f64>,
+    },
+    /// Prepend a 1.2s-3.0s climax cold-open hook clip with ZoomPunchIn + FlashCut and shift anchored tracks.
+    ColdOpenHook {
+        project: PathBuf,
+        #[arg(long, default_value_t = 2.0)]
+        hook_sec: f64,
+        #[arg(long)]
+        sfx_dir: Option<PathBuf>,
+        #[arg(long)]
+        teaser_text: Option<String>,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -2068,6 +2078,14 @@ enum AuditCommands {
         project: PathBuf,
         #[arg(long, default_value_t = 4.5)]
         max_hold: f64,
+    },
+    /// Audit speech/BGM/SFX gain staging, sidechain ducking, voice polish & optional EBU R128 LUFS/true peak.
+    Mix {
+        project: PathBuf,
+        #[arg(long)]
+        video: Option<PathBuf>,
+        #[arg(long)]
+        genre: Option<String>,
     },
 }
 
@@ -3401,6 +3419,35 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                 ),
             )
         }
+        TimelineCommands::ColdOpenHook {
+            project,
+            hook_sec,
+            sfx_dir,
+            teaser_text,
+        } => {
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(build_cold_open_hook(
+                    p,
+                    hook_sec,
+                    sfx_dir.as_deref(),
+                    teaser_text.as_deref(),
+                )?)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Cold-open hook: applied={} already_has={} clip={:?} hook_dur={:.2}s shift={:.2}s transition={:?} sfx={:?}",
+                    report.applied,
+                    report.already_has_hook,
+                    report.hook_clip_id,
+                    report.hook_duration_sec,
+                    report.timeline_shift_sec,
+                    report.transition_id,
+                    report.sfx_id
+                ),
+            )
+        }
         TimelineCommands::AddSplitScreen {
             project,
             left_source,
@@ -4729,6 +4776,30 @@ fn handle_audit(json_mode: bool, action: AuditCommands) -> Result<()> {
                 report.dynamic_clip_ratio * 100.0,
                 report.sfx_coverage_ratio * 100.0,
                 report.jl_cut_ratio * 100.0
+            );
+            emit(json_mode, &report, &msg)
+        }
+        AuditCommands::Mix {
+            project,
+            video,
+            genre,
+        } => {
+            let proj = load_project(&project)?;
+            let parsed_genre = match genre.as_deref() {
+                Some(g) => Some(g.parse::<DirectorGenre>().map_err(|e| anyhow!(e))?),
+                None => None,
+            };
+            let report = audit_audio_mix_balance(&proj, video.as_deref(), parsed_genre)?;
+            let msg = format!(
+                "{} | mix score={}/100 target={:.1}LUFS bgm_ducked={} orig_ducked={} lufs={:?} tp={:?} warnings={}",
+                project.display(),
+                report.mix_score_0_100,
+                report.target_lufs,
+                report.bgm_ducked,
+                report.original_audio_ducked,
+                report.integrated_lufs,
+                report.true_peak_dbtp,
+                report.warnings.len()
             );
             emit(json_mode, &report, &msg)
         }
