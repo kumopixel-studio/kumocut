@@ -4846,3 +4846,104 @@ fn v2014_gradient_project_thumbnail_and_highlight_selector() {
     assert_eq!((rep.width, rep.height), (1280, 720));
     assert!(rep.best_candidate.time_sec >= 1.8);
 }
+
+#[test]
+fn v2018_hw_probe_proxy_generator_and_viral_shorts_extractor() {
+    use kumocut_render::{
+        AsrSegment, AsrTranscript, HwEncoderKind, build_short_project_from_candidate,
+        detect_available_hw_encoders, extract_viral_shorts, generate_project_proxies,
+    };
+
+    // 1. Hardware encoder probe always reports libx264 software fallback as available
+    let encoders = detect_available_hw_encoders();
+    assert!(
+        encoders
+            .iter()
+            .any(|e| e.kind == HwEncoderKind::SoftwareX264 && e.available)
+    );
+
+    let dir = TempDir::new().unwrap();
+    let wide_vid = dir.path().join("wide_1280.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=10.0:size=1280x720:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=10.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        wide_vid.to_str().unwrap(),
+    ]);
+
+    // 2. Proxy generator rewrites cloned project without mutating original
+    let mut proj = TimelineProject::new_with_preset("v2018_proxy", ProjectPreset::Landscape16x9);
+    proj.add_video_clip(
+        wide_vid.to_string_lossy().to_string(),
+        0.0,
+        4.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let proxy_dir = dir.path().join("proxies");
+    let (proxied, prep) = generate_project_proxies(&proj, &proxy_dir, 640).unwrap();
+    assert_eq!(prep.clips_rewritten, 1);
+    assert_eq!(proj.video_track[0].source, wide_vid.to_string_lossy());
+    assert_ne!(proxied.video_track[0].source, wide_vid.to_string_lossy());
+    let pinfo = probe_media(Path::new(&proxied.video_track[0].source)).unwrap();
+    assert_eq!(pinfo.width, Some(640));
+
+    // Second call reuses cache
+    let (_p2, prep2) = generate_project_proxies(&proj, &proxy_dir, 640).unwrap();
+    assert!(prep2.items[0].cache_hit);
+
+    // 3. Viral shorts extractor scores hook triggers & builds 9:16 project
+    let tr = AsrTranscript {
+        backend: "mock".into(),
+        language: Some("zh".into()),
+        duration_sec: 10.0,
+        segments: vec![
+            AsrSegment {
+                id: 0,
+                start_sec: 0.0,
+                end_sec: 4.0,
+                text: "今天我们只是简单介绍一下流程。".into(),
+                words: vec![],
+            },
+            AsrSegment {
+                id: 1,
+                start_sec: 4.2,
+                end_sec: 9.5,
+                text: "为什么其实很多人忽略了最关键的真相？".into(),
+                words: vec![],
+            },
+        ],
+    };
+    let srep = extract_viral_shorts(&wide_vid, Some(&tr), 3.0, 6.0, 2).unwrap();
+    assert!(!srep.candidates.is_empty());
+    assert!(
+        srep.candidates[0].excerpt.contains("为什么"),
+        "expected hook trigger segment ranked first, got {:?}",
+        srep.candidates
+    );
+    let short_proj =
+        build_short_project_from_candidate("s1", &wide_vid, &srep.candidates[0], Some(&tr))
+            .unwrap();
+    assert_eq!(
+        (short_proj.canvas.width, short_proj.canvas.height),
+        (1080, 1920)
+    );
+    assert!(!short_proj.subtitle_track.is_empty());
+}

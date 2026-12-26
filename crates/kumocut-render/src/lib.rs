@@ -8,6 +8,7 @@ pub mod face;
 pub mod ffmpeg;
 pub mod grade;
 pub mod highlight;
+pub mod hw;
 pub mod ingest;
 pub mod music_remix;
 pub mod preview;
@@ -15,6 +16,7 @@ pub mod probe;
 pub mod providers;
 pub mod reframe;
 pub mod render;
+pub mod shorts;
 pub mod storyboard;
 pub mod text_edit;
 pub mod thumbnail;
@@ -62,6 +64,10 @@ pub use ffmpeg::{
 };
 pub use grade::{AutoGradeClipResult, AutoGradeReport, auto_grade_project};
 pub use highlight::{HighlightSelectionReport, HighlightWindow, select_best_clip_segment};
+pub use hw::{
+    HwEncoderInfo, HwEncoderKind, ProxyClipItem, ProxyGenerationReport,
+    detect_available_hw_encoders, generate_project_proxies, preferred_hw_h264_codec,
+};
 pub use ingest::{IngestOptions, IngestResult, ingest_media};
 pub use music_remix::{
     BgmRemixReport, EnhanceSpeechReport, enhance_speech_file, remix_bgm_to_duration,
@@ -79,6 +85,9 @@ pub use reframe::{
     probe_subject_trajectory, probe_subject_trajectory_with_mode,
 };
 pub use render::{RenderBackend, RenderOptions, RenderResult, render_frame_rgba, render_project};
+pub use shorts::{
+    ShortCandidate, ShortsExtractReport, build_short_project_from_candidate, extract_viral_shorts,
+};
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};
 pub use text_edit::{
     EditableTranscript, TextEditOptions, TextEditReport, TokenKind, TranscriptToken,

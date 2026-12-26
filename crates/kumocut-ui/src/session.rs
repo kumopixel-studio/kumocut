@@ -2176,6 +2176,7 @@ impl SessionCore {
                 font_name: None,
                 backend: kumocut_render::RenderBackend::Auto,
                 target_lufs,
+                hw_accel: false,
             },
         )?;
         Ok(serde_json::to_value(rep)?)

@@ -18,24 +18,25 @@ use kumocut_assets::{
 };
 use kumocut_mcp::run_stdio_server;
 use kumocut_render::{
-    AccountAuthMode, AccountProfile, AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode,
-    BrollBeatQuery, BrollCandidate, ContactSheetOptions, DirectorAutoEditOptions, DirectorGenre,
-    FfmpegWhisperBackend, IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend,
+    AccountAuthMode, AccountProfile, AnalyzeOptions, AsrBackend, AsrOptions, AsrTranscript,
+    AutoCutMode, BrollBeatQuery, BrollCandidate, ContactSheetOptions, DirectorAutoEditOptions,
+    DirectorGenre, FfmpegWhisperBackend, IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend,
     ProviderRegistry, ReframeMode, RenderBackend, RenderOptions, TextEditOptions,
     TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
     apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
     auto_cut_into_project, auto_grade_project, auto_reframe_project,
     auto_reframe_project_with_mode, build_editable_transcript,
-    build_editable_transcript_from_subtitles, detect_faces_in_clip, detect_scene_cuts,
-    detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
-    download_face_model, download_whisper_model, enhance_speech_file, ensure_ffmpeg,
-    export_documentary_bundle, export_multi_aspect, generate_contact_sheet, ingest_media,
-    match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
-    probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    render_project_thumbnail_poster, render_thumbnail_poster, select_best_clip_segment,
-    snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover,
-    transcribe_media, whisper_model_path,
+    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
+    detect_available_hw_encoders, detect_faces_in_clip, detect_scene_cuts, detect_silence_gaps,
+    director_auto_edit, director_polish, director_review_pack, download_face_model,
+    download_whisper_model, enhance_speech_file, ensure_ffmpeg, export_documentary_bundle,
+    export_multi_aspect, extract_viral_shorts, generate_contact_sheet, generate_project_proxies,
+    ingest_media, match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats,
+    probe_media, probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration,
+    render_project, render_project_thumbnail_poster, render_thumbnail_poster,
+    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -733,6 +734,8 @@ struct RenderArgs {
     backend: CliRenderBackend,
     #[arg(long, allow_hyphen_values = true)]
     target_lufs: Option<f64>,
+    #[arg(long)]
+    hw_accel: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1034,6 +1037,8 @@ struct RenderBatchArgs {
     target_lufs: Option<f64>,
     #[arg(long)]
     no_lufs: bool,
+    #[arg(long)]
+    hw_accel: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1818,6 +1823,18 @@ enum MediaCommands {
         windows: usize,
         #[arg(long)]
         no_face_bonus: bool,
+    },
+    /// Probe hardware H.264 encoders (NVENC/QSV/AMF/VideoToolbox) via 1-frame smoke tests.
+    ProbeHw,
+    /// Generate cached proxy MP4s for clips wider than `--max-width` without mutating the master project.
+    MakeProxies {
+        project: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long)]
+        out_project: PathBuf,
+        #[arg(long, default_value_t = 960)]
+        max_width: u32,
     },
 }
 
@@ -4275,6 +4292,39 @@ fn handle_media(json_mode: bool, action: MediaCommands) -> Result<()> {
                 ),
             )
         }
+        MediaCommands::ProbeHw => {
+            let encoders = detect_available_hw_encoders();
+            let avail: Vec<&str> = encoders
+                .iter()
+                .filter(|e| e.available)
+                .map(|e| e.codec_name.as_str())
+                .collect();
+            emit(
+                json_mode,
+                &json!({ "encoders": encoders }),
+                &format!("Available H.264 encoders: {}", avail.join(", ")),
+            )
+        }
+        MediaCommands::MakeProxies {
+            project,
+            out_dir,
+            out_project,
+            max_width,
+        } => {
+            let p = load_project(&project)?;
+            let (proxy_proj, rep) = generate_project_proxies(&p, &out_dir, max_width)?;
+            save_project(&out_project, &proxy_proj)?;
+            emit(
+                json_mode,
+                &rep,
+                &format!(
+                    "Generated proxies for {} clip(s) (max_width={}) -> {}",
+                    rep.clips_rewritten,
+                    rep.max_width,
+                    out_project.display()
+                ),
+            )
+        }
     }
 }
 
@@ -4351,6 +4401,20 @@ enum DirectorCommands {
         candidates_json: PathBuf,
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Auto-extract viral short-form clip candidates (and optional 9:16 timeline projects) from a long video.
+    ExtractShorts {
+        media: PathBuf,
+        #[arg(long)]
+        asr_json: Option<PathBuf>,
+        #[arg(long, default_value_t = 12.0)]
+        min_dur: f64,
+        #[arg(long, default_value_t = 35.0)]
+        max_dur: f64,
+        #[arg(long, default_value_t = 3)]
+        max_clips: usize,
+        #[arg(long)]
+        build_project_dir: Option<PathBuf>,
     },
 }
 
@@ -4514,6 +4578,53 @@ fn handle_director(json_mode: bool, action: DirectorCommands) -> Result<()> {
                     "Matched {} beat(s) across {} B-roll candidate(s)",
                     assignments.len(),
                     candidates.len()
+                ),
+            )
+        }
+        DirectorCommands::ExtractShorts {
+            media,
+            asr_json,
+            min_dur,
+            max_dur,
+            max_clips,
+            build_project_dir,
+        } => {
+            let transcript: Option<AsrTranscript> = match asr_json {
+                Some(p) => Some(
+                    serde_json::from_str(&fs::read_to_string(&p)?)
+                        .with_context(|| format!("failed to parse ASR JSON {}", p.display()))?,
+                ),
+                None => None,
+            };
+            let report =
+                extract_viral_shorts(&media, transcript.as_ref(), min_dur, max_dur, max_clips)?;
+            let mut built_projects = Vec::new();
+            if let Some(dir) = build_project_dir {
+                fs::create_dir_all(&dir)?;
+                for cand in &report.candidates {
+                    let pname = format!("short_{}", cand.rank);
+                    let sp = build_short_project_from_candidate(
+                        &pname,
+                        &media,
+                        cand,
+                        transcript.as_ref(),
+                    )?;
+                    let out_json = dir.join(format!("{pname}.timeline.json"));
+                    save_project(&out_json, &sp)?;
+                    built_projects.push(out_json.to_string_lossy().to_string());
+                }
+            }
+            let payload = json!({
+                "report": report,
+                "built_projects": built_projects
+            });
+            emit(
+                json_mode,
+                &payload,
+                &format!(
+                    "Extracted {} short candidate(s) from {}",
+                    report.candidates.len(),
+                    media.display()
                 ),
             )
         }
@@ -5008,6 +5119,7 @@ fn handle_docu(json_mode: bool, action: DocuCommands) -> Result<()> {
                     font_name: None,
                     backend: RenderBackend::Auto,
                     target_lufs,
+                    hw_accel: false,
                 },
             )?;
             emit(
@@ -5437,6 +5549,7 @@ fn handle_render_batch(json_mode: bool, args: RenderBatchArgs) -> Result<()> {
         backend,
         target_lufs,
         no_lufs,
+        hw_accel,
     } = args;
     let p = load_project(&project)?;
     let parsed_presets = parse_aspect_presets(&presets)?;
@@ -5451,6 +5564,7 @@ fn handle_render_batch(json_mode: bool, args: RenderBatchArgs) -> Result<()> {
         } else {
             Some(target_lufs.unwrap_or(-16.0))
         },
+        hw_accel,
     };
     let report = export_multi_aspect(&p, &out_dir, &parsed_presets, &base_opts)?;
     emit(
@@ -5497,6 +5611,7 @@ fn handle_render(json_mode: bool, args: RenderArgs) -> Result<()> {
         font_name,
         backend,
         target_lufs,
+        hw_accel,
     } = args;
     let p = load_project(&project)?;
     let res = render_project(
@@ -5508,6 +5623,7 @@ fn handle_render(json_mode: bool, args: RenderArgs) -> Result<()> {
             font_name,
             backend: backend.into(),
             target_lufs,
+            hw_accel,
         },
     )?;
     emit(

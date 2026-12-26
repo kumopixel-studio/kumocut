@@ -1,0 +1,301 @@
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use kumocut_timeline::{
+    FitMode, ProjectPreset, SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimelineProject,
+    VectorOverlayKind,
+};
+
+use crate::asr::AsrTranscript;
+use crate::audit::analyze_audio_energy_with_spacing;
+use crate::ffmpeg::RenderError;
+use crate::probe::probe_media;
+use crate::reframe::auto_reframe_project;
+
+const HOOK_KEYWORDS: &[&str] = &[
+    "?",
+    "？",
+    "为什么",
+    "其实",
+    "但是",
+    "然而",
+    "真相",
+    "秘密",
+    "原来",
+    "关键",
+    "千万",
+    "how",
+    "why",
+    "secret",
+    "never",
+    "truth",
+    "actually",
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShortCandidate {
+    pub rank: usize,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub duration_sec: f64,
+    pub hook_score: f64,
+    pub speech_density: f64,
+    pub energy_score: f64,
+    pub suggested_title: String,
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShortsExtractReport {
+    pub source: String,
+    pub media_duration_sec: f64,
+    pub candidates: Vec<ShortCandidate>,
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn iou_1d(a: (f64, f64), b: (f64, f64)) -> f64 {
+    let inter = (a.1.min(b.1) - a.0.max(b.0)).max(0.0);
+    let uni = (a.1.max(b.1) - a.0.min(b.0)).max(1e-6);
+    inter / uni
+}
+
+fn score_hook_text(text: &str) -> f64 {
+    let low = text.to_ascii_lowercase();
+    let hits = HOOK_KEYWORDS
+        .iter()
+        .filter(|kw| low.contains(**kw) || text.contains(**kw))
+        .count();
+    (hits as f64 * 0.35).min(1.0)
+}
+
+fn make_short_title(excerpt: &str, rank: usize) -> String {
+    let trimmed = excerpt.trim().replace(['\r', '\n'], " ");
+    let first_clause = trimmed
+        .split(['。', '！', '？', '!', '?', '.', '，', ','])
+        .map(str::trim)
+        .find(|s| !s.is_empty())
+        .unwrap_or(&trimmed);
+    let chars: Vec<char> = first_clause.chars().collect();
+    if chars.is_empty() {
+        format!("高光切片 #{rank}")
+    } else if chars.len() <= 14 {
+        first_clause.to_string()
+    } else {
+        let mut s: String = chars.into_iter().take(13).collect();
+        s.push('…');
+        s
+    }
+}
+
+/// Extracts top non-overlapping short-form clip candidates using optional transcript hook scoring + audio RMS energy.
+pub fn extract_viral_shorts(
+    media: &Path,
+    transcript: Option<&AsrTranscript>,
+    min_dur: f64,
+    max_dur: f64,
+    max_clips: usize,
+) -> Result<ShortsExtractReport, RenderError> {
+    if !media.exists() {
+        return Err(RenderError::Probe(format!(
+            "media file does not exist: {}",
+            media.display()
+        )));
+    }
+    let info = probe_media(media)?;
+    let dur = info.duration_sec.max(0.5);
+    let lo = min_dur.max(2.0).min(dur);
+    let hi = max_dur.max(lo).min(dur);
+    let limit = max_clips.clamp(1, 10);
+
+    let energy_rep = if info.has_audio {
+        analyze_audio_energy_with_spacing(media, 0.5, 12, 2.0).ok()
+    } else {
+        None
+    };
+
+    let peak_energy_in = |start: f64, end: f64| -> f64 {
+        energy_rep
+            .as_ref()
+            .and_then(|r| {
+                r.curve
+                    .iter()
+                    .filter(|pt| pt.time_sec >= start && pt.time_sec <= end)
+                    .map(|pt| pt.rms_db)
+                    .fold(None, |acc: Option<f64>, v| {
+                        Some(acc.map_or(v, |m| m.max(v)))
+                    })
+            })
+            .map(|db| ((db + 45.0) / 35.0).clamp(0.0, 1.0))
+            .unwrap_or(0.5)
+    };
+
+    let mut raw: Vec<(f64, ShortCandidate)> = Vec::new();
+    if let Some(tr) = transcript
+        && !tr.segments.is_empty()
+    {
+        for i in 0..tr.segments.len() {
+            let st = tr.segments[i].start_sec.max(0.0);
+            let mut text_buf = String::new();
+            for j in i..tr.segments.len() {
+                let en = tr.segments[j].end_sec.min(dur);
+                if !text_buf.is_empty() {
+                    text_buf.push(' ');
+                }
+                text_buf.push_str(tr.segments[j].text.trim());
+                let span = en - st;
+                if span > hi {
+                    break;
+                }
+                if span >= lo {
+                    let chars = text_buf.chars().count() as f64;
+                    let speech_density = (chars / span.max(0.5) / 6.0).clamp(0.0, 1.0);
+                    let hook_score = score_hook_text(&text_buf);
+                    let energy_score = peak_energy_in(st, en);
+                    let total = hook_score * 0.45 + speech_density * 0.25 + energy_score * 0.30;
+                    raw.push((
+                        total,
+                        ShortCandidate {
+                            rank: 0,
+                            start_sec: round2(st),
+                            end_sec: round2(en),
+                            duration_sec: round2(span),
+                            hook_score: round3(hook_score),
+                            speech_density: round3(speech_density),
+                            energy_score: round3(energy_score),
+                            suggested_title: String::new(),
+                            excerpt: text_buf.clone(),
+                        },
+                    ));
+                }
+            }
+        }
+    }
+
+    if raw.is_empty() {
+        let win_len = ((lo + hi) * 0.5).clamp(lo, hi).min(dur);
+        let peaks: Vec<f64> = energy_rep
+            .as_ref()
+            .map(|r| r.peaks_sec.clone())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| {
+                let step = (dur - win_len).max(0.0) / limit.max(1) as f64;
+                (0..limit)
+                    .map(|k| (k as f64 * step + win_len * 0.5).min(dur))
+                    .collect()
+            });
+        for peak_t in peaks {
+            let mut st = (peak_t - lo * 0.35).max(0.0);
+            let mut en = (st + win_len).min(dur);
+            if en - st < win_len {
+                st = (en - win_len).max(0.0);
+            }
+            if en <= st + 0.5 {
+                en = dur;
+            }
+            let energy_score = peak_energy_in(st, en);
+            raw.push((
+                energy_score,
+                ShortCandidate {
+                    rank: 0,
+                    start_sec: round2(st),
+                    end_sec: round2(en),
+                    duration_sec: round2(en - st),
+                    hook_score: 0.0,
+                    speech_density: 0.0,
+                    energy_score: round3(energy_score),
+                    suggested_title: String::new(),
+                    excerpt: String::new(),
+                },
+            ));
+        }
+    }
+
+    raw.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut picked: Vec<ShortCandidate> = Vec::new();
+    for (_score, mut cand) in raw {
+        let overlaps = picked
+            .iter()
+            .any(|p| iou_1d((p.start_sec, p.end_sec), (cand.start_sec, cand.end_sec)) > 0.35);
+        if overlaps {
+            continue;
+        }
+        cand.rank = picked.len() + 1;
+        cand.suggested_title = make_short_title(&cand.excerpt, cand.rank);
+        picked.push(cand);
+        if picked.len() >= limit {
+            break;
+        }
+    }
+
+    Ok(ShortsExtractReport {
+        source: media.to_string_lossy().to_string(),
+        media_duration_sec: round2(dur),
+        candidates: picked,
+    })
+}
+
+/// Builds a 9:16 vertical short-form `TimelineProject` from a `ShortCandidate`.
+pub fn build_short_project_from_candidate(
+    name: &str,
+    media: &Path,
+    candidate: &ShortCandidate,
+    transcript: Option<&AsrTranscript>,
+) -> Result<TimelineProject, RenderError> {
+    let mut proj = TimelineProject::new_with_preset(name, ProjectPreset::ShortDrama9x16);
+    proj.add_video_clip(
+        media.to_string_lossy().to_string(),
+        candidate.start_sec,
+        candidate.end_sec,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .map_err(|e| RenderError::Timeline(e.to_string()))?;
+
+    let hook_end = 2.6_f64.min(candidate.duration_sec * 0.6).max(0.8);
+    let _ = proj.add_vector_overlay(
+        0.15,
+        hook_end,
+        0.5,
+        0.18,
+        VectorOverlayKind::HookTitleCard {
+            headline: candidate.suggested_title.clone(),
+            subheadline: String::new(),
+            badge: "HIGHLIGHT".to_string(),
+            accent_color: "#F59E0B".to_string(),
+        },
+    );
+
+    if let Some(tr) = transcript {
+        for seg in &tr.segments {
+            if seg.end_sec <= candidate.start_sec || seg.start_sec >= candidate.end_sec {
+                continue;
+            }
+            let st = (seg.start_sec - candidate.start_sec).max(0.0);
+            let en = (seg.end_sec - candidate.start_sec).min(candidate.duration_sec);
+            if en > st + 0.25 {
+                let _ = proj.add_subtitle(
+                    round2(st),
+                    round2(en),
+                    seg.text.trim().to_string(),
+                    SubtitleStyle::Punch,
+                    SubtitlePosition::Bottom,
+                );
+                if let Some(last) = proj.subtitle_track.last_mut() {
+                    last.animation = SubtitleAnimation::KaraokePop;
+                }
+            }
+        }
+    }
+
+    let _ = auto_reframe_project(&mut proj, 2.0, false);
+    Ok(proj)
+}

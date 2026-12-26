@@ -250,6 +250,7 @@ pub fn export_multi_aspect(
             font_name: base_opts.font_name.clone(),
             backend: base_opts.backend,
             target_lufs: base_opts.target_lufs,
+            hw_accel: base_opts.hw_accel,
         };
         let res = render_project(&cloned, &opts)?;
         exports.push(AspectExportItem {

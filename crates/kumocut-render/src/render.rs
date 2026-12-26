@@ -36,6 +36,8 @@ pub struct RenderOptions {
     pub backend: RenderBackend,
     /// Optional master loudness normalization target (e.g. `-14.0` LUFS for short video).
     pub target_lufs: Option<f64>,
+    /// Attempt hardware H.264 encoder (NVENC/QSV/AMF/VideoToolbox) with transparent fallback to `libx264`.
+    pub hw_accel: bool,
 }
 
 impl Default for RenderOptions {
@@ -47,6 +49,7 @@ impl Default for RenderOptions {
             font_name: None,
             backend: RenderBackend::Auto,
             target_lufs: None,
+            hw_accel: false,
         }
     }
 }
@@ -1117,7 +1120,38 @@ fn render_project_ffmpeg(
     ]);
 
     let exec_args = maybe_externalize_filter_complex(&args, temp_dir.path(), "filter_complex.txt")?;
-    run_command("ffmpeg", &exec_args)?;
+    let mut backend_used = "ffmpeg".to_string();
+    if opts.hw_accel
+        && let Some(hw_codec) = crate::hw::preferred_hw_h264_codec()
+    {
+        let mut hw_args = exec_args.clone();
+        if let Some(pos) = hw_args
+            .windows(2)
+            .position(|w| w[0] == "-c:v" && w[1] == "libx264")
+        {
+            hw_args[pos + 1] = hw_codec.clone();
+            // Remove x264-only -preset/-crf flags when switching to hardware codec, replacing with balanced bitrate.
+            if let Some(p_idx) = hw_args.iter().position(|a| a == "-preset") {
+                hw_args.drain(p_idx..=(p_idx + 1).min(hw_args.len() - 1));
+            }
+            if let Some(c_idx) = hw_args.iter().position(|a| a == "-crf") {
+                let mut end_idx = (c_idx + 1).min(hw_args.len() - 1);
+                if end_idx >= hw_args.len() {
+                    end_idx = c_idx;
+                }
+                hw_args.splice(c_idx..=end_idx, ["-b:v".to_string(), "8M".to_string()]);
+            }
+            if run_command("ffmpeg", &hw_args).is_ok() {
+                backend_used = format!("ffmpeg+{hw_codec}");
+            } else {
+                run_command("ffmpeg", &exec_args)?;
+            }
+        } else {
+            run_command("ffmpeg", &exec_args)?;
+        }
+    } else {
+        run_command("ffmpeg", &exec_args)?;
+    }
 
     Ok(RenderResult {
         output_path: opts.output_path.to_string_lossy().to_string(),
@@ -1129,7 +1163,7 @@ fn render_project_ffmpeg(
         overlays_rendered: project.overlay_track.len(),
         transitions_rendered,
         vector_overlays_rendered: project.vector_overlays.len(),
-        backend_used: "ffmpeg".to_string(),
+        backend_used,
         ffmpeg_args: args,
     })
 }

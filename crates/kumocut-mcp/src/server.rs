@@ -15,22 +15,23 @@ use kumocut_assets::{
     synthesize_cinema_sfx,
 };
 use kumocut_render::{
-    AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, BrollBeatQuery, BrollCandidate,
-    ContactSheetOptions, DirectorAutoEditOptions, DirectorGenre, FfmpegWhisperBackend,
-    IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, ProviderRegistry, RenderBackend,
-    RenderOptions, TextEditOptions, TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
-    analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
-    apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
-    auto_cut_into_project, auto_grade_project, auto_reframe_project, build_editable_transcript,
-    build_editable_transcript_from_subtitles, detect_faces_in_clip, detect_scene_cuts,
-    detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
-    download_face_model, download_whisper_model, enhance_speech_file, ensure_ffmpeg,
-    export_documentary_bundle, export_multi_aspect, generate_contact_sheet, ingest_media,
-    match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
-    probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    render_project_thumbnail_poster, render_thumbnail_poster, select_best_clip_segment,
-    snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover,
-    transcribe_media, whisper_model_path,
+    AnalyzeOptions, AsrBackend, AsrOptions, AsrTranscript, AutoCutMode, BrollBeatQuery,
+    BrollCandidate, ContactSheetOptions, DirectorAutoEditOptions, DirectorGenre,
+    FfmpegWhisperBackend, IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend,
+    ProviderRegistry, RenderBackend, RenderOptions, TextEditOptions, TranscriptImportBackend,
+    VoiceSynthOptions, WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_media_library,
+    analyze_video, apply_text_edits, apply_transcript_to_project, audit_audio,
+    audit_cut_continuity, audit_documentary, auto_cut_into_project, auto_grade_project,
+    auto_reframe_project, build_editable_transcript, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, detect_available_hw_encoders, detect_faces_in_clip,
+    detect_scene_cuts, detect_silence_gaps, director_auto_edit, director_polish,
+    director_review_pack, download_face_model, download_whisper_model, enhance_speech_file,
+    ensure_ffmpeg, export_documentary_bundle, export_multi_aspect, extract_viral_shorts,
+    generate_contact_sheet, ingest_media, match_broll_to_script, plan_documentary_gaps,
+    probe_clip_color_stats, probe_media, probe_provider_account, probe_subject_trajectory,
+    remix_bgm_to_duration, render_project, render_project_thumbnail_poster,
+    render_thumbnail_poster, select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats,
+    synth_narration_segment, synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -2245,6 +2246,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                     font_name: None,
                     backend: RenderBackend::Auto,
                     target_lufs,
+                    hw_accel: false,
                 },
             )?;
             Ok(serde_json::to_value(report)?)
@@ -2349,6 +2351,37 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 )?
             };
             Ok(serde_json::to_value(report)?)
+        }
+        "media_probe_hw" => Ok(json!({ "encoders": detect_available_hw_encoders() })),
+        "director_extract_shorts" => {
+            let media = Path::new(req_str(args, "media")?);
+            let transcript: Option<AsrTranscript> = match opt_str(args, "asr_json") {
+                Some(p) => Some(serde_json::from_str(&std::fs::read_to_string(p)?)?),
+                None => None,
+            };
+            let min_dur = opt_f64(args, "min_dur_sec").unwrap_or(12.0);
+            let max_dur = opt_f64(args, "max_dur_sec").unwrap_or(35.0);
+            let max_clips = opt_f64(args, "max_clips").unwrap_or(3.0).clamp(1.0, 10.0) as usize;
+            let report =
+                extract_viral_shorts(media, transcript.as_ref(), min_dur, max_dur, max_clips)?;
+            let mut built_projects = Vec::new();
+            if let Some(dir_str) = opt_str(args, "build_project_dir") {
+                let dir = Path::new(dir_str);
+                std::fs::create_dir_all(dir)?;
+                for cand in &report.candidates {
+                    let pname = format!("short_{}", cand.rank);
+                    let sp = build_short_project_from_candidate(
+                        &pname,
+                        media,
+                        cand,
+                        transcript.as_ref(),
+                    )?;
+                    let out_json = dir.join(format!("{pname}.timeline.json"));
+                    save_project(&out_json, &sp)?;
+                    built_projects.push(out_json.to_string_lossy().to_string());
+                }
+            }
+            Ok(json!({ "report": report, "built_projects": built_projects }))
         }
         "media_select_highlight" => {
             let media = Path::new(req_str(args, "media")?);
@@ -3853,6 +3886,27 @@ fn tool_definitions() -> Value {
                     "samples": { "type": "integer" }
                 },
                 "required": ["out", "headline"]
+            }
+        }),
+        json!({
+            "name": "media_probe_hw",
+            "description": "Probe available FFmpeg hardware H.264 encoders (NVENC/QSV/AMF/VideoToolbox) via 1-frame smoke tests, always including libx264 fallback.",
+            "inputSchema": { "type": "object", "properties": {} }
+        }),
+        json!({
+            "name": "director_extract_shorts",
+            "description": "Extract top non-overlapping short-form clip candidates from a long video using optional transcript hook triggers and audio RMS energy, optionally building 9:16 timeline projects.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "string" },
+                    "asr_json": { "type": "string" },
+                    "min_dur_sec": { "type": "number" },
+                    "max_dur_sec": { "type": "number" },
+                    "max_clips": { "type": "integer" },
+                    "build_project_dir": { "type": "string" }
+                },
+                "required": ["media"]
             }
         }),
         json!({
