@@ -21,20 +21,21 @@ use kumocut_render::{
     apply_text_edits, apply_transcript_to_project, audit_audio_mix_balance, audit_cut_continuity,
     audit_documentary, audit_publish_readiness, audit_retention_pacing, audit_subtitle_readability,
     auto_balance_audio_mix, auto_fix_quality_gate, auto_generate_chapters, auto_grade_project,
-    auto_punch_in_project, auto_reframe_project, auto_sfx_project, build_cold_open_hook,
-    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    build_social_delivery_pack, detect_available_hw_encoders, detect_framing_bars,
-    detect_media_baked_text, director_auto_edit, director_master_finish, director_polish,
-    duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords, enhance_speech_file,
-    evaluate_quality_gate, export_animated_preview, export_documentary_bundle, export_multi_aspect,
-    export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
+    auto_punch_in_project, auto_reframe_project, auto_sfx_project, build_chapter_cards,
+    build_cold_open_hook, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, build_social_delivery_pack, detect_available_hw_encoders,
+    detect_framing_bars, detect_media_baked_text, director_auto_edit, director_master_finish,
+    director_polish, duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords,
+    enhance_speech_file, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
+    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
     generate_project_proxies, inject_climax_stings, inject_music_breath_dropouts,
-    inject_pattern_interrupts, inject_riser_impact_combos, plan_documentary_gaps, polish_subtitles,
-    probe_media, probe_provider_account, remix_bgm_to_duration, render_frame_rgba, render_project,
+    inject_pattern_interrupts, inject_riser_impact_combos, parse_chapter_list,
+    plan_documentary_gaps, polish_subtitles, probe_media, probe_provider_account,
+    remix_bgm_to_duration, render_frame_rgba, render_project,
     render_project_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
     shape_pacing_curve, smooth_cut_luminance_seams, snap_dialogue_cuts_to_silence,
-    snap_overlays_to_cuts, snap_timeline_to_beats, spot_vector_sfx, synth_narration_segment,
-    transcribe_media, try_auto_transcribe_for_shorts,
+    snap_overlays_to_cuts, snap_timeline_to_beats, spot_vector_sfx, sync_broll_to_vo,
+    synth_narration_segment, transcribe_media, try_auto_transcribe_for_shorts,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
@@ -1896,7 +1897,11 @@ impl SessionCore {
             bgm_source_in_sec: 0.0,
             title: req.title,
             subtitle_author: req.subtitle_author,
-            chapters: req.chapters,
+            chapters: req
+                .chapters
+                .iter()
+                .flat_map(|s| parse_chapter_list(s))
+                .collect(),
             quote_highlight: req.quote_highlight,
             target_duration_sec: None,
             work_dir,
@@ -4339,6 +4344,125 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                     ),
                                 }
                             }
+                        }
+                    }
+                    (Method::Post, "/director/sync-broll") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let media_paths: Vec<PathBuf> = v
+                            .get("media")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|i| i.as_str().map(PathBuf::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let descriptions: Vec<String> = v
+                            .get("media_descriptions")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|i| i.as_str().map(ToString::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut rep_res: Option<Result<_, String>> = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                rep_res = Some(
+                                    sync_broll_to_vo(project, &media_paths, &descriptions)
+                                        .map_err(|e| e.to_string()),
+                                );
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match rep_res {
+                                Some(Ok(rep)) => match core.reload_metadata_only(true) {
+                                    Ok(snapshot) => json_response(
+                                        200,
+                                        &serde_json::json!({
+                                            "ok": true,
+                                            "report": rep,
+                                            "snapshot": snapshot
+                                        }),
+                                    ),
+                                    Err(err) => json_response(
+                                        500,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                },
+                                Some(Err(msg)) => json_response(
+                                    400,
+                                    &serde_json::json!({ "ok": false, "error": msg }),
+                                ),
+                                None => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": "missing report" }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/chapter-cards") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let chapters_raw = v.get("chapters").and_then(|x| x.as_str());
+                        let progress_bar = v
+                            .get("progress_bar")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(true);
+                        let accent = v.get("accent_color").and_then(|x| x.as_str());
+                        let mut rep_res: Option<Result<_, String>> = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                rep_res = Some(
+                                    build_chapter_cards(
+                                        project,
+                                        chapters_raw,
+                                        progress_bar,
+                                        accent,
+                                    )
+                                    .map_err(|e| e.to_string()),
+                                );
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match rep_res {
+                                Some(Ok(rep)) => match core.reload_metadata_only(true) {
+                                    Ok(snapshot) => json_response(
+                                        200,
+                                        &serde_json::json!({
+                                            "ok": true,
+                                            "report": rep,
+                                            "snapshot": snapshot
+                                        }),
+                                    ),
+                                    Err(err) => json_response(
+                                        500,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                },
+                                Some(Err(msg)) => json_response(
+                                    400,
+                                    &serde_json::json!({ "ok": false, "error": msg }),
+                                ),
+                                None => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": "missing report" }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
                         }
                     }
                     (Method::Post, "/director/delivery-pack") => {

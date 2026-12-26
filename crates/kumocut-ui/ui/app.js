@@ -65,6 +65,8 @@
     btnPolishSubtitles: document.getElementById("btn-polish-subtitles"),
     btnSmoothSeams: document.getElementById("btn-smooth-seams"),
     btnDeliveryPack: document.getElementById("btn-delivery-pack"),
+    btnSyncBroll: document.getElementById("btn-sync-broll"),
+    btnChapterCards: document.getElementById("btn-chapter-cards"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -1743,7 +1745,7 @@
       els.btnDirAutoEdit.disabled = true;
       showToast(`AI 导演正在按 [${selectedGenre}] 一键编排与配音…`);
       try {
-        const chapters = (els.dirChapters?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+        const chapters = (els.dirChapters?.value || "").split(/[,，\n\r;；|]+/).map((s) => s.trim()).filter(Boolean);
         const payload = {
           genre: selectedGenre,
           voice_text: els.dirVoiceText?.value?.trim() || null,
@@ -2354,6 +2356,46 @@
         showToast(msg, r.publish_grade === "S" ? "ok" : "warn");
       } catch (err) { showToast(`一键成片发布包失败：${err}`, "error"); }
       finally { els.btnDeliveryPack.disabled = false; }
+    });
+
+    els.btnSyncBroll?.addEventListener("click", async () => {
+      els.btnSyncBroll.disabled = true;
+      showToast("正在按口播/字幕语义重排画面素材…");
+      try {
+        const res = await rpc("sync_broll", "POST", "/director/sync-broll", {});
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `语义重排画面：分析 ${r.clauses_analyzed ?? 0} 句 · 调整 ${r.clips_realigned ?? 0} 段 · 素材源 ${r.distinct_sources_used ?? 0} 个`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.clips_realigned ?? 0) > 0 ? "ok" : "info");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`口播语义重排失败：${err}`, "error"); }
+      finally { els.btnSyncBroll.disabled = false; }
+    });
+
+    els.btnChapterCards?.addEventListener("click", async () => {
+      els.btnChapterCards.disabled = true;
+      showToast("正在生成多幕章节条与底部进度轨…");
+      try {
+        const chaptersRaw = els.dirChapters?.value?.trim() || "";
+        const res = await rpc("chapter_cards", "POST", "/director/chapter-cards", {
+          chapters: chaptersRaw || null,
+          progress_bar: true,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `多幕章节条：${(r.chapters || []).length} 幕 · 章节条 ${r.chapter_bars_written ?? 0} · 进度轨 ${r.progress_bar_added ? "已添加" : "跳过"}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.chapter_bars_written ?? 0) > 0 ? "ok" : "info");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`多幕章节条失败：${err}`, "error"); }
+      finally { els.btnChapterCards.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

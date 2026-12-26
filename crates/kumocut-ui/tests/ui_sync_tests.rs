@@ -3326,3 +3326,108 @@ fn v2107_http_smooth_seams_and_delivery_pack() {
         "{drep}"
     );
 }
+
+#[test]
+fn v2111_http_sync_broll_and_chapter_cards() {
+    let dir = TempDir::new().unwrap();
+    let train = dir.path().join("tokyo_yamanote.mp4");
+    let ocean = dir.path().join("ocean_waves.mp4");
+    let crowd = dir.path().join("carnival_crowd.mp4");
+    for (p, col) in [
+        (&train, "0x336699"),
+        (&ocean, "0x114466"),
+        (&crowd, "0x993333"),
+    ] {
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=320x180:r=24:d=4.0"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let project_path = dir.path().join("v2111_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2111_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    for p in [&ocean, &crowd, &train] {
+        project
+            .add_video_clip(
+                p.to_string_lossy().to_string(),
+                0.0,
+                3.0,
+                0.0,
+                true,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    project
+        .add_subtitle(
+            0.0,
+            3.0,
+            "清晨抵达东京山手线",
+            kumocut_timeline::SubtitleStyle::Cinema,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    project
+        .add_subtitle(
+            3.0,
+            6.0,
+            "午后听着海岸线涨潮",
+            kumocut_timeline::SubtitleStyle::Cinema,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    project
+        .add_subtitle(
+            6.0,
+            9.0,
+            "最后在人群与鼓点里收尾",
+            kumocut_timeline::SubtitleStyle::Cinema,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (bc1, brep1) = http_request(&base, "POST", "/director/sync-broll", Some("{}"));
+    assert_eq!(bc1, 200, "sync-broll failed: {brep1}");
+    assert!(
+        brep1["report"]["clips_realigned"].as_u64().unwrap() >= 2,
+        "{brep1}"
+    );
+    let (bc2, brep2) = http_request(&base, "POST", "/director/sync-broll", Some("{}"));
+    assert_eq!(bc2, 200);
+    assert_eq!(brep2["report"]["clips_realigned"], 0, "{brep2}");
+
+    let (cc, crep) = http_request(
+        &base,
+        "POST",
+        "/director/chapter-cards",
+        Some(
+            &json!({ "chapters": "抵达东京\n海岸停留；狂欢落幕", "progress_bar": true })
+                .to_string(),
+        ),
+    );
+    assert_eq!(cc, 200, "chapter-cards failed: {crep}");
+    assert_eq!(crep["report"]["chapter_bars_written"], 3, "{crep}");
+    assert_eq!(crep["report"]["progress_bar_added"], true, "{crep}");
+}
