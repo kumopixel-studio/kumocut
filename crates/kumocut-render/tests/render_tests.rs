@@ -11561,3 +11561,225 @@ fn v2145_color_consistency_audit_and_shot_match() {
     let m2 = match_shot_color_consistency(&mut proj, 0.65).unwrap();
     assert_eq!(m2.clips_adjusted, 0, "{m2:?}");
 }
+
+#[test]
+fn v2149_baked_text_clean_night_grade_and_face_closing() {
+    use kumocut_render::{
+        BrollBeatQuery, BrollCandidate, audit_baked_text_collisions, auto_grade_project,
+        clean_baked_text_windows, find_default_font, match_broll_to_script,
+    };
+    use kumocut_timeline::{FitMode, ProjectPreset, TimelineProject, VectorOverlayKind};
+
+    let dir = TempDir::new().unwrap();
+    let baked = dir.path().join("baked_intro.mp4");
+    let font = find_default_font().expect("system font required for drawtext test");
+    let font_esc = escape_ffmpeg_filter_path(&font);
+    let vf = format!(
+        "[0:v]drawtext=fontfile='{font_esc}':text='2026 TOTAL SOLAR ECLIPSE LIVE':fontsize=24:fontcolor=white:x=24:y=h-62[s0];\
+         [1:v]drawbox=x=100:y=40:w=120:h=80:color=0xE8B84A:t=fill[s1];\
+         [s0][s1]concat=n=2:v=1:a=0[v]"
+    );
+    let status = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x0b0d12:size=640x360:rate=24:duration=2.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x305878:size=640x360:rate=24:duration=3.5",
+            "-filter_complex",
+            &vf,
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&baked)
+        .output()
+        .unwrap();
+    assert!(
+        status.status.success(),
+        "baked video failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+
+    let mut proj = TimelineProject::new_with_preset("v2149_bt", ProjectPreset::Landscape16x9);
+    proj.add_video_clip(
+        baked.to_string_lossy().to_string(),
+        0.0,
+        2.2,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_vector_overlay(
+        0.1,
+        2.1,
+        0.22,
+        0.74,
+        VectorOverlayKind::LowerThird {
+            title: "Test Lower Third".to_string(),
+            subtitle: String::new(),
+            accent_color: "#F59E0B".to_string(),
+            align: NameplateAlign::Left,
+        },
+    )
+    .unwrap();
+
+    let bad = audit_baked_text_collisions(&proj, 3).unwrap();
+    assert_eq!(bad.baked_text_clips, 1, "{bad:?}");
+    assert_eq!(bad.overlay_collisions, 1, "{bad:?}");
+    assert_eq!(bad.baked_text_score_0_100, 75, "{bad:?}");
+
+    let clean1 = clean_baked_text_windows(&mut proj, 3).unwrap();
+    assert_eq!(clean1.clips_cleaned, 1, "{clean1:?}");
+    assert_eq!(clean1.after_score_0_100, 100, "{clean1:?}");
+    assert!(
+        ((proj.video_track[0].out_sec - proj.video_track[0].in_sec) - 2.2).abs() < 0.02,
+        "{:?}",
+        proj.video_track[0]
+    );
+    assert!(
+        proj.video_track[0].in_sec >= 2.3,
+        "{:?}",
+        proj.video_track[0]
+    );
+
+    let clean2 = clean_baked_text_windows(&mut proj, 3).unwrap();
+    assert_eq!(clean2.clips_cleaned, 0, "{clean2:?}");
+
+    // 2. Night-sky high-contrast grade guard
+    let night = dir.path().join("night_fireworks.mp4");
+    let day = dir.path().join("day_scene.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x050608:size=320x180:rate=24:duration=2.0",
+                "-vf",
+                "drawbox=x=120:y=50:w=60:h=60:color=white:t=fill",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&night)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x9098A0:size=320x180:rate=24:duration=2.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&day)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut gproj = TimelineProject::new_with_preset("v2149_grade", ProjectPreset::Landscape16x9);
+    for p in [&night, &day] {
+        gproj
+            .add_video_clip(
+                p.to_string_lossy().to_string(),
+                0.0,
+                2.0,
+                0.0,
+                true,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    let gr = auto_grade_project(&mut gproj, None, false).unwrap();
+    assert!(
+        gproj.video_track[0].brightness <= 0.021,
+        "night sky must not be lifted to charcoal gray: {gr:?}"
+    );
+
+    // 3. Bilingual concept split + neutral-beat lookahead reservation
+    let cands = vec![
+        BrollCandidate {
+            id: "eclipse".into(),
+            path: "eclipse_totality_2026.mp4".into(),
+            description: String::new(),
+            tags: Vec::new(),
+            duration_sec: 30.0,
+        },
+        BrollCandidate {
+            id: "tokyo".into(),
+            path: "tokyo_meiji_cc0.mp4".into(),
+            description: String::new(),
+            tags: Vec::new(),
+            duration_sec: 5.0,
+        },
+        BrollCandidate {
+            id: "fireworks".into(),
+            path: "fireworks_jul2026.mp4".into(),
+            description: String::new(),
+            tags: Vec::new(),
+            duration_sec: 30.0,
+        },
+    ];
+    let beats = vec![
+        BrollBeatQuery {
+            beat_id: "b0".into(),
+            text: "日全食沉入夜色".into(),
+            start_sec: 0.0,
+            end_sec: 3.0,
+        },
+        BrollBeatQuery {
+            beat_id: "b1".into(),
+            text: "光线变化考验镜头".into(),
+            start_sec: 3.0,
+            end_sec: 6.0,
+        },
+        BrollBeatQuery {
+            beat_id: "b2".into(),
+            text: "穿过东京神社树影".into(),
+            start_sec: 6.0,
+            end_sec: 9.0,
+        },
+        BrollBeatQuery {
+            beat_id: "b3".into(),
+            text: "夜空绽放烟火".into(),
+            start_sec: 9.0,
+            end_sec: 12.0,
+        },
+    ];
+    let matched = match_broll_to_script(&beats, &cands);
+    assert_eq!(matched[0].candidate_id, "eclipse", "{matched:?}");
+    assert_ne!(matched[1].candidate_id, "tokyo", "{matched:?}");
+    assert_eq!(matched[2].candidate_id, "tokyo", "{matched:?}");
+    assert_eq!(matched[3].candidate_id, "fireworks", "{matched:?}");
+}

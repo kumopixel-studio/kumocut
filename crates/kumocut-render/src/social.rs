@@ -6217,6 +6217,32 @@ pub fn upgrade_closing_hero_shot(
         });
     }
 
+    if !old_intr
+        && old_score >= 6.0
+        && crate::face::default_face_model_path().exists()
+        && Path::new(&old_source).exists()
+        && !crate::render::is_still_image_path(&old_source)
+        && crate::face::detect_faces_in_clip(Path::new(&old_source), old_in, old_out, 1.0, None)
+            .map(|frames| frames.iter().any(|fr| !fr.faces.is_empty()))
+            .unwrap_or(false)
+    {
+        let fade_out_added = ensure_closing_fade_out(project);
+        return Ok(ClosingHeroShotReport {
+            upgraded: false,
+            clip_id,
+            old_source: old_source.clone(),
+            new_source: old_source,
+            old_in_sec: r2(old_in),
+            old_out_sec: r2(old_out),
+            new_in_sec: r2(old_in),
+            new_out_sec: r2(old_out),
+            old_score: r2(old_score),
+            new_score: r2(old_score),
+            fade_out_added,
+            reason: "dramatic_face_closeup".to_string(),
+        });
+    }
+
     // Story-coherence lock: if overlapping subtitle matches the current closing clip's source
     // terms via bilingual extraction, stay on the same source so story_score stays 100/100.
     let stem = Path::new(&old_source)
@@ -7061,6 +7087,191 @@ pub fn match_shot_color_consistency(
         clips_adjusted,
         target_luma,
         target_saturation,
+        before_score_0_100,
+        after_score_0_100,
+        items,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BakedTextCleanItem {
+    pub clip_id: String,
+    pub zone: String,
+    pub old_in_sec: f64,
+    pub old_out_sec: f64,
+    pub new_in_sec: f64,
+    pub new_out_sec: f64,
+    pub portrait_recentered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BakedTextCleanReport {
+    pub clips_scanned: usize,
+    pub clips_cleaned: usize,
+    pub portrait_recentered: usize,
+    pub before_score_0_100: u32,
+    pub after_score_0_100: u32,
+    pub items: Vec<BakedTextCleanItem>,
+}
+
+/// Zero-drift idempotent cleaner that slips clips containing burned-in subtitles or lower-third
+/// chyrons to the highest-energy clean window within the same source without overlapping siblings.
+pub fn clean_baked_text_windows(
+    project: &mut TimelineProject,
+    samples_per_clip: usize,
+) -> Result<BakedTextCleanReport, RenderError> {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let n = samples_per_clip.clamp(1, 5);
+    let before = crate::audit::audit_baked_text_collisions(project, n)?;
+    let before_score_0_100 = before.baked_text_score_0_100;
+    if before.issues.is_empty() {
+        return Ok(BakedTextCleanReport {
+            clips_scanned: before.clips_checked,
+            clips_cleaned: 0,
+            portrait_recentered: 0,
+            before_score_0_100,
+            after_score_0_100: before_score_0_100,
+            items: Vec::new(),
+        });
+    }
+
+    let flagged: HashMap<String, String> = before
+        .issues
+        .iter()
+        .map(|i| (i.clip_id.clone(), i.zone.clone()))
+        .collect();
+    let can_ar = (project.canvas.width.max(1) as f64) / (project.canvas.height.max(1) as f64);
+
+    let is_window_clean = |sp: &Path, cand_in: f64, cand_out: f64| -> bool {
+        let dur = cand_out - cand_in;
+        let ts: Vec<f64> = if n == 1 {
+            vec![cand_in + 0.5 * dur]
+        } else {
+            (0..n)
+                .map(|k| cand_in + dur * (0.20 + 0.60 * (k as f64) / ((n - 1) as f64)))
+                .collect()
+        };
+        for t in ts {
+            let Ok(rgba) = crate::storyboard::extract_scaled_rgba_frame(sp, t, 480, 270) else {
+                return false;
+            };
+            let (hit, _, _) = crate::storyboard::detect_baked_text_zone(&rgba, 480, 270);
+            if hit {
+                return false;
+            }
+        }
+        true
+    };
+
+    let mut clips_cleaned = 0_usize;
+    let mut portrait_recentered = 0_usize;
+    let mut items = Vec::new();
+
+    for idx in 0..project.video_track.len() {
+        let clip_id = project.video_track[idx].id.clone();
+        let Some(zone) = flagged.get(&clip_id).cloned() else {
+            continue;
+        };
+        let src = project.video_track[idx].source.clone();
+        let old_in = project.video_track[idx].in_sec;
+        let old_out = project.video_track[idx].out_sec;
+        let dur = (old_out - old_in).max(0.1);
+        let sp = Path::new(&src);
+        if crate::render::is_still_image_path(&src) || !sp.exists() {
+            continue;
+        }
+        let Ok(info) = probe_media(sp) else {
+            continue;
+        };
+        let media_dur = info.duration_sec;
+        if media_dur < dur + 0.35 {
+            continue;
+        }
+        let other_windows: Vec<(f64, f64)> = project
+            .video_track
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| *i != idx && c.source == src)
+            .map(|(_, c)| (c.in_sec, c.out_sec))
+            .collect();
+
+        let mut cand_starts: Vec<f64> = Vec::new();
+        if let Ok(hl) = crate::highlight::select_best_clip_segment(sp, dur, 10, false) {
+            for w in hl.windows {
+                if cand_starts.iter().all(|&s| (s - w.start_sec).abs() >= 0.5) {
+                    cand_starts.push(w.start_sec);
+                }
+            }
+        }
+        let max_start = (media_dur - dur - 0.05).max(0.0);
+        let lo = max_start * 0.08;
+        let hi = max_start * 0.90;
+        if hi > lo + 0.2 {
+            for k in 0..10 {
+                let s = lo + (hi - lo) * (k as f64) / 9.0;
+                if cand_starts.iter().all(|&prev| (prev - s).abs() >= 0.5) {
+                    cand_starts.push(s);
+                }
+            }
+        }
+
+        let mut best: Option<(f64, f64)> = None; // (start_sec, rank_score)
+        for raw_start in cand_starts {
+            let cs = r2(raw_start.clamp(0.0, max_start));
+            let ce = r2((cs + dur).min(media_dur - 0.05));
+            if (ce - cs) < dur - 0.05 {
+                continue;
+            }
+            if (cs - old_in).abs() < 0.4 {
+                continue;
+            }
+            if other_windows
+                .iter()
+                .any(|&(os, oe)| !(ce + 0.25 <= os || cs >= oe + 0.25))
+            {
+                continue;
+            }
+            if !is_window_clean(sp, cs, ce) {
+                continue;
+            }
+            let rank = match crate::highlight::probe_clip_edge_intrusion(sp, cs, ce) {
+                Some((intr, e_val, cc, cm)) => {
+                    e_val + cc * 60.0 + cm.min(18.0) * 1.2 - if intr { 25.0 } else { 0.0 }
+                }
+                None => 0.0,
+            };
+            if best.is_none_or(|(_, bs)| rank > bs) {
+                best = Some((cs, rank));
+            }
+        }
+
+        if let Some((new_in, _)) = best {
+            let new_out = r2((new_in + dur).min(media_dur));
+            project.video_track[idx].in_sec = new_in;
+            project.video_track[idx].out_sec = new_out;
+            let recentered = recenter_portrait_cover_clip(&mut project.video_track[idx], can_ar);
+            if recentered {
+                portrait_recentered += 1;
+            }
+            clips_cleaned += 1;
+            items.push(BakedTextCleanItem {
+                clip_id,
+                zone,
+                old_in_sec: r2(old_in),
+                old_out_sec: r2(old_out),
+                new_in_sec: new_in,
+                new_out_sec: new_out,
+                portrait_recentered: recentered,
+            });
+        }
+    }
+
+    let after_score_0_100 =
+        crate::audit::audit_baked_text_collisions(project, n)?.baked_text_score_0_100;
+    Ok(BakedTextCleanReport {
+        clips_scanned: before.clips_checked,
+        clips_cleaned,
+        portrait_recentered,
         before_score_0_100,
         after_score_0_100,
         items,

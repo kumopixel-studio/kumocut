@@ -81,7 +81,17 @@ pub fn auto_grade_project(
     let mut graded_ys = Vec::with_capacity(project.video_track.len());
     for (clip, stats_opt) in project.video_track.iter_mut().zip(raw_stats.iter()) {
         if let Some(st) = stats_opt {
-            let b = (((target_y - st.y_avg) / 255.0) * 0.72).clamp(-0.18, 0.18) as f32;
+            let max_lift = if st.y_avg < 45.0 && st.y_max >= 180.0 {
+                // High-contrast night scenes (fireworks, solar eclipse, stars, candles):
+                // prevent lifting true black skies into milky charcoal gray.
+                0.02
+            } else if st.y_avg < 55.0 && st.y_min < 25.0 {
+                // Intentional low-key / noir / moody suspense footage: preserve deep shadows.
+                0.035
+            } else {
+                0.18
+            };
+            let b = (((target_y - st.y_avg) / 255.0) * 0.72).clamp(-0.18, max_lift) as f32;
             let b_rounded = (b * 1000.0).round() / 1000.0;
             let range = (st.y_max - st.y_min).max(1.0);
             let c = if range < 150.0 {

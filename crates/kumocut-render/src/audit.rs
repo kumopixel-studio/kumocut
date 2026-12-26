@@ -2572,10 +2572,24 @@ pub fn audit_clip_framing(
             });
         let static_thr = if has_cam_motion { 1.25 } else { 2.2 };
         let static_drop = last_motion < static_thr && avg_prev_motion >= 6.0;
-        if last_energy < 14.0
+        let raw_weak_closing = last_energy < 14.0
             || (last_energy < 24.0 && avg_prev > 1.0 && last_energy < avg_prev * 0.62)
-            || static_drop
-        {
+            || static_drop;
+        let dramatic_face_closeup = raw_weak_closing
+            && last_energy >= 6.0
+            && crate::face::default_face_model_path().exists()
+            && Path::new(&last_clip.source).exists()
+            && !crate::render::is_still_image_path(&last_clip.source)
+            && crate::face::detect_faces_in_clip(
+                Path::new(&last_clip.source),
+                last_clip.in_sec,
+                last_clip.out_sec,
+                1.0,
+                None,
+            )
+            .map(|frames| frames.iter().any(|fr| !fr.faces.is_empty()))
+            .unwrap_or(false);
+        if raw_weak_closing && !dramatic_face_closeup {
             weak_closing_shot = true;
             let ts = insp_clips
                 .get(last_idx)
@@ -3237,6 +3251,132 @@ pub fn audit_color_consistency(
         saturation_clashes,
         ungraded_multi_camera,
         color_score_0_100,
+        issues,
+        suggestions,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BakedTextAuditIssue {
+    pub clip_id: String,
+    pub code: String,
+    pub time_sec: f64,
+    pub source_sec: f64,
+    pub zone: String,
+    pub score: f32,
+    pub collides_with_overlay: bool,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BakedTextAuditReport {
+    pub clips_checked: usize,
+    pub baked_text_clips: usize,
+    pub overlay_collisions: usize,
+    pub baked_text_score_0_100: u32,
+    pub issues: Vec<BakedTextAuditIssue>,
+    pub suggestions: Vec<String>,
+}
+
+/// Samples interior frames of every video clip for burned-in subtitles or lower-third chyrons
+/// and flags collisions with timeline subtitles or lower-half vector overlays (`y >= 0.55`).
+pub fn audit_baked_text_collisions(
+    project: &TimelineProject,
+    samples_per_clip: usize,
+) -> Result<BakedTextAuditReport, RenderError> {
+    let n = samples_per_clip.clamp(1, 5);
+    let insp = project.inspect().video_clips;
+    let mut clips_checked = 0_usize;
+    let mut baked_text_clips = 0_usize;
+    let mut overlay_collisions = 0_usize;
+    let mut issues = Vec::new();
+    let mut suggestions = Vec::new();
+
+    for (idx, clip) in project.video_track.iter().enumerate() {
+        let dur = clip.out_sec - clip.in_sec;
+        let path = Path::new(&clip.source);
+        if crate::render::is_still_image_path(&clip.source) || !path.exists() || dur < 0.4 {
+            continue;
+        }
+        clips_checked += 1;
+        let (ts, te) = insp
+            .get(idx)
+            .map(|c| (c.timeline_start_sec, c.timeline_end_sec))
+            .unwrap_or((0.0, dur));
+        let sample_ts: Vec<f64> = if n == 1 {
+            vec![clip.in_sec + 0.5 * dur]
+        } else {
+            (0..n)
+                .map(|k| clip.in_sec + dur * (0.20 + 0.60 * (k as f64) / ((n - 1) as f64)))
+                .collect()
+        };
+
+        let mut best_hit: Option<(f32, &'static str, f64)> = None;
+        for t in sample_ts {
+            if let Ok(rgba) = crate::storyboard::extract_scaled_rgba_frame(path, t, 480, 270) {
+                let (hit, score, zone) = crate::storyboard::detect_baked_text_zone(&rgba, 480, 270);
+                if hit && best_hit.is_none_or(|(bs, _, _)| score > bs) {
+                    best_hit = Some((score, zone, t));
+                }
+            }
+        }
+
+        if let Some((score, zone, source_sec)) = best_hit {
+            baked_text_clips += 1;
+            let sub_overlap = project
+                .subtitle_track
+                .iter()
+                .any(|s| s.end_sec > ts + 0.05 && s.start_sec < te - 0.05);
+            let vec_overlap = project
+                .vector_overlays
+                .iter()
+                .any(|v| v.end_sec > ts + 0.05 && v.start_sec < te - 0.05 && v.y >= 0.55);
+            let collides_with_overlay = sub_overlap || vec_overlap;
+            if collides_with_overlay {
+                overlay_collisions += 1;
+            }
+            let code = if collides_with_overlay {
+                "baked_text_overlay_collision"
+            } else {
+                "baked_text_in_window"
+            };
+            issues.push(BakedTextAuditIssue {
+                clip_id: clip.id.clone(),
+                code: code.to_string(),
+                time_sec: round2(ts),
+                source_sec: round2(source_sec),
+                zone: zone.to_string(),
+                score: (score * 100.0).round() / 100.0,
+                collides_with_overlay,
+                message: if collides_with_overlay {
+                    format!(
+                        "Clip '{}' has baked-in text ({zone}, score={score:.2}) at {source_sec:.2}s colliding with subtitle/overlay",
+                        clip.id
+                    )
+                } else {
+                    format!(
+                        "Clip '{}' has baked-in text ({zone}, score={score:.2}) at {source_sec:.2}s",
+                        clip.id
+                    )
+                },
+            });
+        }
+    }
+
+    let baked_text_score_0_100 =
+        100u32.saturating_sub((baked_text_clips as u32) * 15 + (overlay_collisions as u32) * 10);
+    if baked_text_score_0_100 < 100 {
+        suggestions.push(
+            "Run `timeline clean-baked-text` to slip affected clips to clean non-text windows within the same source."
+                .to_string(),
+        );
+    }
+
+    Ok(BakedTextAuditReport {
+        clips_checked,
+        baked_text_clips,
+        overlay_collisions,
+        baked_text_score_0_100,
         issues,
         suggestions,
     })

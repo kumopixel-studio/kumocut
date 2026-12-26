@@ -2858,12 +2858,49 @@ pub fn director_master_finish(
     // 3.25. Upgrade weak/intruded closing shot gently (zero drift, story-locked, idempotent)
     if matches!(
         genre,
-        DirectorGenre::PodcastClip | DirectorGenre::ExploreVlog | DirectorGenre::Documentary
+        DirectorGenre::PodcastClip
+            | DirectorGenre::ExploreVlog
+            | DirectorGenre::Documentary
+            | DirectorGenre::Explainer
+            | DirectorGenre::KnowledgeTalk
     ) && project.video_track.len() >= 2
         && let Ok(hero) = crate::social::upgrade_closing_hero_shot(project, 1.8)
         && hero.upgraded
     {
         steps_applied.push("upgraded closing hero shot".to_string());
+    }
+
+    // 3.28. Slip clip handles off burned-in subtitles / lower-third chyrons (zero drift, gate-monotonic)
+    if matches!(
+        genre,
+        DirectorGenre::Documentary
+            | DirectorGenre::Vlog
+            | DirectorGenre::ExploreVlog
+            | DirectorGenre::Explainer
+            | DirectorGenre::KnowledgeTalk
+            | DirectorGenre::PodcastClip
+            | DirectorGenre::ShortDrama
+    ) && !project.video_track.is_empty()
+    {
+        let saved_track = project.video_track.clone();
+        let pre_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+            .map(|g| g.score_0_100)
+            .unwrap_or(100);
+        if let Ok(bt) = crate::social::clean_baked_text_windows(project, 3)
+            && bt.clips_cleaned > 0
+        {
+            let post_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+                .map(|g| g.score_0_100)
+                .unwrap_or(pre_gate);
+            if post_gate >= pre_gate {
+                steps_applied.push(format!(
+                    "cleaned {} baked-text clip window(s) ({}->{})",
+                    bt.clips_cleaned, bt.before_score_0_100, bt.after_score_0_100
+                ));
+            } else {
+                project.video_track = saved_track;
+            }
+        }
     }
 
     // 3.30. Slip clip handles past internal flash heads/tails (zero drift, portrait dynamic recenter, gate-monotonic)

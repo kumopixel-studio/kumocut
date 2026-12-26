@@ -110,6 +110,7 @@ const BILINGUAL_CONCEPTS: &[(&str, &[&str])] = &[
             "urban",
             "traffic",
             "downtown",
+            "shrine",
             "城市",
             "东京",
             "街头",
@@ -118,6 +119,9 @@ const BILINGUAL_CONCEPTS: &[(&str, &[&str])] = &[
             "高楼",
             "清晨",
             "街景",
+            "神社",
+            "银座",
+            "涩谷",
         ],
     ),
     (
@@ -144,26 +148,41 @@ const BILINGUAL_CONCEPTS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "concept_eclipse",
+        &[
+            "eclipse",
+            "totality",
+            "solar",
+            "corona",
+            "日食",
+            "日全食",
+            "日环食",
+            "日冕",
+        ],
+    ),
+    (
+        "concept_fireworks",
+        &[
+            "fireworks",
+            "firework",
+            "pyro",
+            "烟花",
+            "烟火",
+            "花火",
+            "焰火",
+        ],
+    ),
+    (
         "concept_night",
         &[
-            "night",
-            "fireworks",
-            "aurora",
-            "eclipse",
-            "solar",
-            "sky",
-            "烟花",
-            "极光",
-            "日食",
-            "夜空",
-            "晴空",
-            "星空",
+            "night", "aurora", "sky", "极光", "夜空", "夜色", "晴空", "星空",
         ],
     ),
     (
         "concept_nature",
         &[
-            "forest", "mountain", "river", "tree", "park", "nature", "森林", "山峰", "自然", "河流",
+            "forest", "mountain", "river", "tree", "park", "nature", "森林", "山峰", "自然",
+            "河流", "树影",
         ],
     ),
     (
@@ -261,7 +280,35 @@ pub fn extract_bilingual_terms(text: &str) -> BTreeSet<String> {
     terms
 }
 
-/// Matches script beats to B-roll candidates using bilingual term overlap + diversity penalty.
+type RawBeatMatch = (f64, Vec<String>);
+
+fn beat_raw_scores(
+    beat_terms: &BTreeSet<String>,
+    cand_terms: &[(BTreeSet<String>, BTreeSet<String>)],
+) -> Vec<RawBeatMatch> {
+    cand_terms
+        .iter()
+        .map(|(tag_set, desc_set)| {
+            let mut matched = BTreeSet::new();
+            let mut raw = 0.0_f64;
+            for term in beat_terms {
+                let in_tag = tag_set.contains(term);
+                let in_desc = desc_set.contains(term);
+                if in_tag {
+                    raw += 1.5;
+                    matched.insert(term.clone());
+                } else if in_desc {
+                    raw += 1.0;
+                    matched.insert(term.clone());
+                }
+            }
+            (raw, matched.into_iter().collect())
+        })
+        .collect()
+}
+
+/// Matches script beats to B-roll candidates using bilingual term overlap + diversity penalty
+/// and a neutral-beat lookahead reservation to avoid stealing clips needed by the next cue.
 pub fn match_broll_to_script(
     beats: &[BrollBeatQuery],
     candidates: &[BrollCandidate],
@@ -287,35 +334,41 @@ pub fn match_broll_to_script(
         })
         .collect();
 
+    let beat_norms_and_raws: Vec<(f64, Vec<RawBeatMatch>)> = beats
+        .iter()
+        .map(|beat| {
+            let beat_terms = extract_bilingual_terms(&beat.text);
+            let norm = (beat_terms.len().max(1) as f64).sqrt();
+            (norm, beat_raw_scores(&beat_terms, &cand_terms))
+        })
+        .collect();
+
     let mut assignments = Vec::with_capacity(beats.len());
     let mut prev_id: Option<String> = None;
     let mut use_counts: HashMap<String, usize> = HashMap::new();
 
-    for beat in beats {
-        let beat_terms = extract_bilingual_terms(&beat.text);
-        let norm = (beat_terms.len().max(1) as f64).sqrt();
+    for (bi, beat) in beats.iter().enumerate() {
+        let (norm, ref raw_scores) = beat_norms_and_raws[bi];
+        let max_raw = raw_scores.iter().map(|x| x.0).fold(0.0_f64, f64::max);
+        let lookahead_reserved: Vec<bool> = if max_raw == 0.0
+            && let Some((_, next_raws)) = beat_norms_and_raws.get(bi + 1)
+        {
+            let next_max = next_raws.iter().map(|x| x.0).fold(0.0_f64, f64::max);
+            if next_max > 0.0 {
+                next_raws.iter().map(|x| x.0 >= next_max - 1e-9).collect()
+            } else {
+                vec![false; candidates.len()]
+            }
+        } else {
+            vec![false; candidates.len()]
+        };
 
         let mut best_idx = 0_usize;
         let mut best_score = f64::NEG_INFINITY;
         let mut best_terms = Vec::new();
 
         for (ci, cand) in candidates.iter().enumerate() {
-            let (tag_set, desc_set) = &cand_terms[ci];
-            let mut matched = BTreeSet::new();
-            let mut raw = 0.0_f64;
-
-            for term in &beat_terms {
-                let in_tag = tag_set.contains(term);
-                let in_desc = desc_set.contains(term);
-                if in_tag {
-                    raw += 1.5;
-                    matched.insert(term.clone());
-                } else if in_desc {
-                    raw += 1.0;
-                    matched.insert(term.clone());
-                }
-            }
-
+            let (raw, ref matched) = raw_scores[ci];
             let mut score = raw / norm;
             if prev_id.as_deref() == Some(cand.id.as_str()) {
                 score -= 0.35;
@@ -323,11 +376,14 @@ pub fn match_broll_to_script(
             if let Some(&cnt) = use_counts.get(&cand.id) {
                 score -= 0.15 * cnt as f64;
             }
+            if lookahead_reserved.get(ci).copied().unwrap_or(false) {
+                score -= 0.25;
+            }
 
             if score > best_score + 1e-9 {
                 best_score = score;
                 best_idx = ci;
-                best_terms = matched.into_iter().collect();
+                best_terms = matched.clone();
             }
         }
 
