@@ -1203,21 +1203,52 @@ pub fn director_auto_edit(
                 accent_color: accent.to_string(),
             },
         );
-        let quest_acts = ["抵达", "初印象", "探寻", "困境", "落点"];
-        if opts.chapters.is_empty() && total_dur >= 12.0 {
-            let act_dur = ((total_dur - 1.2).max(4.0)) / quest_acts.len() as f64;
-            for (ci, act) in quest_acts.iter().enumerate() {
-                let s = (0.2 + ci as f64 * act_dur).min(total_dur - 0.5);
-                let e = (0.2 + (ci + 1) as f64 * act_dur).min(total_dur - 0.4);
-                if e > s + 0.4 {
-                    let _ = project.add_marker(
-                        s,
-                        format!("第{}幕 · {act}", ci + 1),
-                        Some("#D6A35D".to_string()),
-                        "ai",
-                        Some("探索纪实 5 幕推进结构".to_string()),
-                    );
+        if opts.chapters.is_empty() && total_dur >= 6.0 {
+            let insp = project.inspect();
+            let mut act_starts: Vec<f64> = Vec::new();
+            let mut prev_src: Option<&str> = None;
+            for clip in &insp.video_clips {
+                if prev_src != Some(clip.source.as_str()) {
+                    act_starts.push(clip.timeline_start_sec);
+                    prev_src = Some(clip.source.as_str());
                 }
+            }
+            let (labels, times): (Vec<&'static str>, Vec<f64>) = match act_starts.len() {
+                2 => (vec!["抵达", "落点"], act_starts),
+                3 => (vec!["抵达", "探寻", "落点"], act_starts),
+                4 => (vec!["抵达", "初印象", "探寻", "落点"], act_starts),
+                n if n >= 5 => {
+                    let base = ["抵达", "初印象", "探寻", "困境", "落点"];
+                    let lbs: Vec<&'static str> = (0..n)
+                        .map(|i| {
+                            if i == n - 1 {
+                                "落点"
+                            } else {
+                                base[i.min(base.len() - 2)]
+                            }
+                        })
+                        .collect();
+                    (lbs, act_starts)
+                }
+                _ if total_dur >= 12.0 => {
+                    let base = vec!["抵达", "初印象", "探寻", "困境", "落点"];
+                    let act_dur = ((total_dur - 1.2).max(4.0)) / base.len() as f64;
+                    let ts = (0..base.len())
+                        .map(|ci| (0.2 + ci as f64 * act_dur).min(total_dur - 0.5))
+                        .collect();
+                    (base, ts)
+                }
+                _ => (Vec::new(), Vec::new()),
+            };
+            for (ci, (act, s)) in labels.into_iter().zip(times).enumerate() {
+                let mt = s.max(0.2).min((total_dur - 0.5).max(0.2));
+                let _ = project.add_marker(
+                    mt,
+                    format!("第{}幕 · {act}", ci + 1),
+                    Some("#D6A35D".to_string()),
+                    "ai",
+                    Some("探索纪实推进结构".to_string()),
+                );
             }
         }
     } else if let Some(title) = opts.title.as_deref().filter(|s| !s.trim().is_empty()) {

@@ -6915,3 +6915,129 @@ fn v2058_ambience_ducking_keyframes_and_idempotency() {
     render_project(&proj, &ropts).unwrap();
     assert!(out_mp4.exists());
 }
+
+#[test]
+fn v2061_handle_dissolves_act_chapters_and_baked_text() {
+    use kumocut_render::{
+        DirectorAutoEditOptions, DirectorGenre, apply_smart_transitions, auto_generate_chapters,
+        detect_media_baked_text, director_auto_edit, evaluate_quality_gate,
+    };
+    use kumocut_timeline::{FitMode, ProjectPreset, TimelineProject};
+
+    let tmp = TempDir::new().unwrap();
+    let c1 = tmp.path().join("act1.mp4");
+    let c2 = tmp.path().join("act2.mp4");
+    let c3 = tmp.path().join("act3.mp4");
+    let c4 = tmp.path().join("act4.mp4");
+    for (p, col) in [
+        (&c1, "0x1d2633"),
+        (&c2, "0x243140"),
+        (&c3, "0x1a2a38"),
+        (&c4, "0x283645"),
+    ] {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={col}:size=480x270:rate=24:duration=8.0"),
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=8.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    }
+
+    // 1. Handle-based dissolves preserve total timeline duration when handle headroom exists.
+    let mut tr_proj = TimelineProject::new_with_preset("handles_t", ProjectPreset::Landscape16x9);
+    for p in [&c1, &c2, &c3] {
+        tr_proj
+            .add_video_clip(
+                p.to_string_lossy().to_string(),
+                1.0,
+                4.5,
+                0.5,
+                false,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    let tr_rep =
+        apply_smart_transitions(&mut tr_proj, DirectorGenre::ExploreVlog, 4, true).unwrap();
+    assert!(tr_rep.handles_extended >= 2, "tr_rep={tr_rep:?}");
+    assert!(
+        (tr_proj.total_duration_sec() - 10.5).abs() <= 0.05,
+        "expected ~10.5s total after handle-based dissolves, got {:.3}s ({tr_rep:?})",
+        tr_proj.total_duration_sec()
+    );
+    let gate = evaluate_quality_gate(&tr_proj, None, 0).unwrap();
+    assert_eq!(gate.score_0_100, 100, "gate={gate:?}");
+
+    // 2. 4-clip ExploreVlog markers & auto-chapters end on "落点", never generic "困境".
+    let opts = DirectorAutoEditOptions {
+        project_name: "v2061_acts".to_string(),
+        genre: DirectorGenre::ExploreVlog,
+        media_paths: vec![c1.clone(), c2, c3, c4],
+        media_descriptions: Vec::new(),
+        voice_text: None,
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: Some("四幕测试".to_string()),
+        subtitle_author: Some("KumoCut".to_string()),
+        chapters: Vec::new(),
+        quote_highlight: None,
+        target_duration_sec: None,
+        allow_offline_tts: false,
+        work_dir: tmp.path().to_path_buf(),
+    };
+    let (mut dir_proj, _) = director_auto_edit(&opts).unwrap();
+    let last_marker = dir_proj
+        .markers
+        .last()
+        .map(|m| m.label.as_str())
+        .unwrap_or("");
+    assert!(
+        last_marker.contains("落点"),
+        "expected 4-act closing marker '落点', got markers={:?}",
+        dir_proj.markers
+    );
+    let ch_rep = auto_generate_chapters(&mut dir_proj, true, 4).unwrap();
+    assert!(
+        !ch_rep.chapters_text.contains("困境"),
+        "unexpected '困境' in 4-act chapters: {}",
+        ch_rep.chapters_text
+    );
+
+    // 3. Baked-text detector: clean dark clip vs clip with high-contrast lower-left glyph stripes.
+    let baked = tmp.path().join("baked_chyron.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x101820:size=480x270:rate=24:duration=3.0,geq=lum='if(between(X,30,210)*between(Y,185,220)*lt(mod(X,8),4),245,lum(X,Y))':cb='128':cr='128'",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        baked.to_str().unwrap(),
+    ]);
+    let clean_rep = detect_media_baked_text(&c1, 3).unwrap();
+    assert!(!clean_rep.likely_has_baked_text, "clean_rep={clean_rep:?}");
+    let baked_rep = detect_media_baked_text(&baked, 3).unwrap();
+    assert!(baked_rep.likely_has_baked_text, "baked_rep={baked_rep:?}");
+    assert_eq!(baked_rep.dominant_zone.as_deref(), Some("lower_left"));
+}

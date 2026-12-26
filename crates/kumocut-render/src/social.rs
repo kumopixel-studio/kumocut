@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -166,8 +167,96 @@ pub struct VisualProfileReport {
     pub lighting_mood: String,
     pub camera_style: String,
     pub face_detected: bool,
+    #[serde(default)]
+    pub has_baked_text: bool,
+    #[serde(default)]
+    pub baked_text_zone: Option<String>,
     pub recommended_fit: String,
     pub recommended_look: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BakedTextReport {
+    pub path: String,
+    pub samples_checked: usize,
+    pub hit_count: usize,
+    pub likely_has_baked_text: bool,
+    pub confidence: f64,
+    pub dominant_zone: Option<String>,
+    pub sample_hits_sec: Vec<f64>,
+    pub recommendation: String,
+}
+
+/// Samples frames across `15%..85%` of a video to flag burned-in subtitles or lower-third chyrons
+/// in `lower_left`, `lower_center`, or `lower_right` before editing.
+pub fn detect_media_baked_text(
+    media: &Path,
+    samples: usize,
+) -> Result<BakedTextReport, RenderError> {
+    if !media.exists() {
+        return Err(RenderError::Probe(format!(
+            "media file does not exist: {}",
+            media.display()
+        )));
+    }
+    ensure_ffmpeg()?;
+    let info = probe_media(media)?;
+    let dur = info.duration_sec.max(0.2);
+    let n = samples.clamp(2, 8);
+    let mut checked = 0_usize;
+    let mut hit_count = 0_usize;
+    let mut max_score = 0.0_f32;
+    let mut sample_hits_sec = Vec::new();
+    let mut zone_counts: HashMap<&'static str, usize> = HashMap::new();
+
+    for i in 0..n {
+        let frac = 0.15 + (0.70 * i as f64) / (n.saturating_sub(1).max(1) as f64);
+        let t = (dur * frac).min((dur - 0.05).max(0.0));
+        if let Ok(rgba) = crate::storyboard::extract_scaled_rgba_frame(media, t, 480, 270) {
+            checked += 1;
+            let (hit, score, zone) = crate::storyboard::detect_baked_text_zone(&rgba, 480, 270);
+            if hit {
+                hit_count += 1;
+                sample_hits_sec.push((t * 100.0).round() / 100.0);
+                *zone_counts.entry(zone).or_insert(0) += 1;
+                if score > max_score {
+                    max_score = score;
+                }
+            } else if score > max_score && hit_count == 0 {
+                max_score = score;
+            }
+        }
+    }
+
+    let dominant_zone = zone_counts
+        .into_iter()
+        .max_by_key(|&(_, cnt)| cnt)
+        .map(|(z, _)| z.to_string());
+    let likely_has_baked_text = hit_count >= 1 && (hit_count * 2 >= checked || max_score >= 0.45);
+    let confidence = if checked == 0 {
+        0.0
+    } else if likely_has_baked_text {
+        ((max_score as f64).max(hit_count as f64 / checked as f64)).clamp(0.0, 1.0)
+    } else {
+        (max_score as f64 * 0.4).clamp(0.0, 1.0)
+    };
+    let recommendation = if likely_has_baked_text {
+        "Trim clean non-text segment, crop out lower-third chyron, or substitute a clean clip before editing."
+            .to_string()
+    } else {
+        "No baked subtitles or lower-third chyrons detected.".to_string()
+    };
+
+    Ok(BakedTextReport {
+        path: media.to_string_lossy().to_string(),
+        samples_checked: checked,
+        hit_count,
+        likely_has_baked_text,
+        confidence: (confidence * 100.0).round() / 100.0,
+        dominant_zone,
+        sample_hits_sec,
+        recommendation,
+    })
 }
 
 fn humanize_stem(source: &str) -> String {
@@ -514,9 +603,14 @@ pub fn auto_generate_chapters(
                     .take(12)
                     .collect::<String>()
             });
-        let title = marker_title
-            .or(sub_title)
+        let raw_title = marker_title
+            .or(sub_title.clone())
             .unwrap_or_else(|| humanize_stem(src));
+        let title = if idx == acts.len() - 1 && raw_title == "第4幕 · 困境" {
+            sub_title.unwrap_or_else(|| "第4幕 · 落点".to_string())
+        } else {
+            raw_title
+        };
         let source_name = Path::new(src)
             .file_name()
             .and_then(|n| n.to_str())
@@ -698,6 +792,13 @@ pub fn probe_media_visual_profile(media: &Path) -> Result<VisualProfileReport, R
         "cinematic_warm"
     };
 
+    let baked_rep = detect_media_baked_text(media, 3).ok();
+    let has_baked_text = baked_rep.as_ref().is_some_and(|b| b.likely_has_baked_text);
+    let baked_text_zone = baked_rep
+        .as_ref()
+        .filter(|b| b.likely_has_baked_text)
+        .and_then(|b| b.dominant_zone.clone());
+
     Ok(VisualProfileReport {
         path: media.to_string_lossy().to_string(),
         width: w,
@@ -713,6 +814,8 @@ pub fn probe_media_visual_profile(media: &Path) -> Result<VisualProfileReport, R
         lighting_mood: lighting_mood.to_string(),
         camera_style: camera_style.to_string(),
         face_detected,
+        has_baked_text,
+        baked_text_zone,
         recommended_fit: recommended_fit.to_string(),
         recommended_look: recommended_look.to_string(),
     })
@@ -1012,6 +1115,10 @@ pub struct SmartTransitionReport {
     pub transitions_added: usize,
     pub l_cuts_applied: usize,
     pub skipped_existing: usize,
+    #[serde(default)]
+    pub handles_extended: usize,
+    #[serde(default)]
+    pub timeline_delta_sec: f64,
     pub placements: Vec<SmartTransitionPlacement>,
 }
 
@@ -1032,6 +1139,7 @@ pub fn apply_smart_transitions(
     max_transitions: usize,
     enable_l_cuts: bool,
 ) -> Result<SmartTransitionReport, RenderError> {
+    let before_total = project.total_duration_sec();
     let insp = project.inspect();
     if insp.video_clips.len() < 2 {
         return Ok(SmartTransitionReport {
@@ -1039,8 +1147,29 @@ pub fn apply_smart_transitions(
             transitions_added: 0,
             l_cuts_applied: 0,
             skipped_existing: 0,
+            handles_extended: 0,
+            timeline_delta_sec: 0.0,
             placements: Vec::new(),
         });
+    }
+
+    let mut src_durs: HashMap<String, f64> = HashMap::new();
+    for clip in &project.video_track {
+        if !src_durs.contains_key(&clip.source) {
+            let ext = Path::new(&clip.source)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let d = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp") {
+                0.0
+            } else {
+                probe_media(Path::new(&clip.source))
+                    .map(|info| info.duration_sec)
+                    .unwrap_or(0.0)
+            };
+            src_durs.insert(clip.source.clone(), d);
+        }
     }
 
     let (base_dur, min_spacing, is_docu, is_hype) = match genre {
@@ -1064,6 +1193,7 @@ pub fn apply_smart_transitions(
     let mut placements = Vec::new();
     let mut skipped_existing = 0_usize;
     let mut l_cuts_applied = 0_usize;
+    let mut handles_extended = 0_usize;
 
     for after_idx in source_changes {
         if placements.len() >= cap {
@@ -1105,6 +1235,67 @@ pub fn apply_smart_transitions(
         let tr_id = project
             .add_transition(after_idx, kind, base_dur)
             .map_err(|e| RenderError::Timeline(e.to_string()))?;
+
+        // NLE handle-based dissolve: extend clip A's tail and pull clip B's head symmetrically
+        // where source headroom allows (without overlapping siblings) so total duration stays locked.
+        if after_idx + 1 < project.video_track.len() {
+            let src_a = project.video_track[after_idx].source.clone();
+            let out_a = project.video_track[after_idx].out_sec;
+            let src_b = project.video_track[after_idx + 1].source.clone();
+            let in_b = project.video_track[after_idx + 1].in_sec;
+            let dur_a_src = src_durs.get(&src_a).copied().unwrap_or(0.0);
+            let dur_b_src = src_durs.get(&src_b).copied().unwrap_or(0.0);
+
+            let max_add_a = if dur_a_src <= 0.25 {
+                base_dur
+            } else {
+                let mut lim = (dur_a_src - 0.05).max(out_a);
+                for (k, sib) in project.video_track.iter().enumerate() {
+                    if k != after_idx && sib.source == src_a && sib.in_sec >= out_a - 0.01 {
+                        lim = lim.min((sib.in_sec - 0.25).max(out_a));
+                    }
+                }
+                (lim - out_a).max(0.0)
+            };
+            let max_pull_b = if dur_b_src <= 0.25 {
+                0.0
+            } else {
+                let mut lim = 0.0_f64;
+                for (k, sib) in project.video_track.iter().enumerate() {
+                    if k != after_idx + 1 && sib.source == src_b && sib.out_sec <= in_b + 0.01 {
+                        lim = lim.max((sib.out_sec + 0.25).min(in_b));
+                    }
+                }
+                (in_b - lim).max(0.0)
+            };
+
+            let half = (base_dur * 0.5).max(0.0);
+            let mut add_a = half.min(max_add_a);
+            let mut pull_b = half.min(max_pull_b);
+            let rem = (base_dur - add_a - pull_b).max(0.0);
+            if rem > 0.005 {
+                let extra_a = rem.min((max_add_a - add_a).max(0.0));
+                add_a += extra_a;
+                let extra_b = (rem - extra_a).min((max_pull_b - pull_b).max(0.0));
+                pull_b += extra_b;
+            }
+            if add_a > 0.005 {
+                let new_out = ((out_a + add_a) * 100.0).round() / 100.0;
+                project.video_track[after_idx].out_sec = new_out;
+            }
+            if pull_b > 0.005 {
+                let new_in = ((in_b - pull_b).max(0.0) * 100.0).round() / 100.0;
+                let applied_pull = (in_b - new_in).max(0.0);
+                project.video_track[after_idx + 1].in_sec = new_in;
+                for kf in &mut project.video_track[after_idx + 1].keyframes {
+                    kf.time_sec = ((kf.time_sec + applied_pull) * 1000.0).round() / 1000.0;
+                }
+            }
+            if add_a + pull_b > 0.01 {
+                handles_extended += 1;
+            }
+        }
+
         selected_times.push(cut_t);
         placements.push(SmartTransitionPlacement {
             transition_id: tr_id,
@@ -1134,12 +1325,16 @@ pub fn apply_smart_transitions(
     if !placements.is_empty() {
         crate::grade::clamp_tracks_to_timeline_duration(project);
     }
+    let timeline_delta_sec =
+        ((project.total_duration_sec() - before_total) * 100.0).round() / 100.0;
 
     Ok(SmartTransitionReport {
         genre: genre.as_str().to_string(),
         transitions_added: placements.len(),
         l_cuts_applied,
         skipped_existing,
+        handles_extended,
+        timeline_delta_sec,
         placements,
     })
 }

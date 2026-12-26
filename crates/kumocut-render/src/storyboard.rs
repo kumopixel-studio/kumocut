@@ -353,7 +353,7 @@ pub fn analyze_video(
     Ok(dossier)
 }
 
-fn extract_scaled_rgba_frame(
+pub(crate) fn extract_scaled_rgba_frame(
     source: &Path,
     time_sec: f64,
     w: u32,
@@ -387,7 +387,7 @@ fn extract_scaled_rgba_frame(
 
 /// Heuristic: checks if the bottom third center band contains high horizontal luminance
 /// edges plus very bright glyph pixels typical of burned-in short-drama subtitles.
-fn detect_bottom_subtitle_band(rgba: &[u8], w: u32, h: u32) -> bool {
+pub(crate) fn detect_bottom_subtitle_band(rgba: &[u8], w: u32, h: u32) -> bool {
     let y_start = ((h as f32) * 0.62) as u32;
     let y_end = ((h as f32) * 0.94) as u32;
     let x_start = ((w as f32) * 0.12) as u32;
@@ -420,6 +420,79 @@ fn detect_bottom_subtitle_band(rgba: &[u8], w: u32, h: u32) -> bool {
     let bright_ratio = bright_px as f32 / total_px as f32;
     let edge_ratio = sharp_edges as f32 / total_px as f32;
     bright_ratio >= 0.008 && edge_ratio >= 0.010
+}
+
+/// Scans 3 lower-third zones (`lower_left`, `lower_center`, `lower_right`) for high-contrast
+/// bright or vivid-red/orange chyron text typical of burned-in subtitles or location badges.
+pub(crate) fn detect_baked_text_zone(rgba: &[u8], w: u32, h: u32) -> (bool, f32, &'static str) {
+    let zones: [(&'static str, f32, f32); 3] = [
+        ("lower_left", 0.04, 0.46),
+        ("lower_center", 0.14, 0.86),
+        ("lower_right", 0.54, 0.96),
+    ];
+    let y_start = ((h as f32) * 0.60) as u32;
+    let y_end = ((h as f32) * 0.94).ceil() as u32;
+    let y_end = y_end.min(h);
+
+    let px_rgb = |x: u32, y: u32| -> (i32, i32, i32, f32) {
+        let off = ((y * w + x) * 4) as usize;
+        let r = rgba[off] as i32;
+        let g = rgba[off + 1] as i32;
+        let b = rgba[off + 2] as i32;
+        let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+        (r, g, b, luma)
+    };
+
+    let mut any_hit = false;
+    let mut best_score = 0.0_f32;
+    let mut best_zone = "";
+    for (name, xf0, xf1) in zones {
+        let x0 = ((w as f32) * xf0) as u32;
+        let x1 = ((w as f32) * xf1) as u32;
+        let x_end = x1.saturating_sub(1).min(w.saturating_sub(1));
+        if x0 >= x_end || y_start >= y_end {
+            continue;
+        }
+        let mut bright_px = 0_u32;
+        let mut dark_px = 0_u32;
+        let mut sharp_edges = 0_u32;
+        let mut total_px = 0_u32;
+        for y in y_start..y_end {
+            for x in x0..x_end {
+                let (r, g, b, l0) = px_rgb(x, y);
+                let (_, _, _, l1) = px_rgb(x + 1, y);
+                total_px += 1;
+                if l0 > 205.0 || (r > 180 && r > g + 55 && r > b + 55) {
+                    bright_px += 1;
+                }
+                if l0 < 115.0 {
+                    dark_px += 1;
+                }
+                if (l0 - l1).abs() > 75.0 {
+                    sharp_edges += 1;
+                }
+            }
+        }
+        if total_px == 0 {
+            continue;
+        }
+        let bright_ratio = bright_px as f32 / total_px as f32;
+        let dark_ratio = dark_px as f32 / total_px as f32;
+        let edge_ratio = sharp_edges as f32 / total_px as f32;
+        let hit = bright_ratio >= 0.008
+            && edge_ratio >= 0.012
+            && (dark_ratio >= 0.15 || edge_ratio >= 0.025);
+        let score = (bright_ratio * 25.0 + edge_ratio * 20.0).clamp(0.0, 1.0);
+        if hit && (!any_hit || score > best_score) {
+            any_hit = true;
+            best_score = score;
+            best_zone = name;
+        } else if !any_hit && score > best_score {
+            best_score = score;
+            best_zone = name;
+        }
+    }
+    (any_hit, best_score, best_zone)
 }
 
 fn round3(v: f64) -> f64 {
