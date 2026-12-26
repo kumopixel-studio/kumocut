@@ -7,7 +7,9 @@ use kumocut_timeline::{
     VectorOverlayKind,
 };
 
-use crate::asr::AsrTranscript;
+use crate::asr::{
+    AsrOptions, AsrTranscript, FfmpegWhisperBackend, transcribe_media, whisper_model_path,
+};
 use crate::audit::analyze_audio_energy_with_spacing;
 use crate::ffmpeg::RenderError;
 use crate::probe::probe_media;
@@ -95,7 +97,32 @@ fn make_short_title(excerpt: &str, rank: usize) -> String {
     }
 }
 
-/// Extracts top non-overlapping short-form clip candidates using optional transcript hook scoring + audio RMS energy.
+/// Attempts local FFmpeg Whisper transcription for Shorts hook scoring.
+/// Returns `None` gracefully when the model is missing or transcription fails.
+pub fn try_auto_transcribe_for_shorts(
+    media: &Path,
+    model_name: &str,
+    language: &str,
+) -> Option<AsrTranscript> {
+    let mp = whisper_model_path(model_name);
+    if !mp.is_file() {
+        return None;
+    }
+    let backend = FfmpegWhisperBackend::new(mp, true);
+    let opts = AsrOptions {
+        language: if language.trim().is_empty() {
+            None
+        } else {
+            Some(language.trim().to_string())
+        },
+        model: Some(model_name.trim().to_string()),
+        word_timestamps: false,
+        ..Default::default()
+    };
+    transcribe_media(media, &backend, &opts).ok()
+}
+
+/// Extracts top non-overlapping short-form clip candidates using optional transcript hook scoring + calibrated RMS energy.
 pub fn extract_viral_shorts(
     media: &Path,
     transcript: Option<&AsrTranscript>,
@@ -121,19 +148,47 @@ pub fn extract_viral_shorts(
         None
     };
 
+    // Percentile-relative calibration (p10..p95) avoids saturating loud videos at 1.0.
+    let (lo_db, span_db) = energy_rep
+        .as_ref()
+        .map(|r| {
+            let mut vals: Vec<f64> = r
+                .curve
+                .iter()
+                .map(|pt| pt.rms_db)
+                .filter(|v| v.is_finite())
+                .collect();
+            if vals.len() >= 4 {
+                vals.sort_by(f64::total_cmp);
+                let p10 = vals[((vals.len() - 1) as f64 * 0.10).round() as usize];
+                let p95 = vals[((vals.len() - 1) as f64 * 0.95).round() as usize];
+                let span = (p95 - p10).max(6.0);
+                (p95 - span, span)
+            } else {
+                (-45.0, 35.0)
+            }
+        })
+        .unwrap_or((-45.0, 35.0));
+
     let peak_energy_in = |start: f64, end: f64| -> f64 {
         energy_rep
             .as_ref()
             .and_then(|r| {
-                r.curve
+                let vals: Vec<f64> = r
+                    .curve
                     .iter()
-                    .filter(|pt| pt.time_sec >= start && pt.time_sec <= end)
-                    .map(|pt| pt.rms_db)
-                    .fold(None, |acc: Option<f64>, v| {
-                        Some(acc.map_or(v, |m| m.max(v)))
+                    .filter(|pt| {
+                        pt.time_sec >= start && pt.time_sec <= end && pt.rms_db.is_finite()
                     })
+                    .map(|pt| pt.rms_db)
+                    .collect();
+                if vals.is_empty() {
+                    return None;
+                }
+                // Window mean RMS rewards sustained energy and avoids boundary-spike saturation.
+                Some(vals.iter().sum::<f64>() / vals.len() as f64)
             })
-            .map(|db| ((db + 45.0) / 35.0).clamp(0.0, 1.0))
+            .map(|db| ((db - lo_db) / span_db).clamp(0.05, 1.0))
             .unwrap_or(0.5)
     };
 

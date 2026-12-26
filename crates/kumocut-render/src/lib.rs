@@ -87,6 +87,7 @@ pub use reframe::{
 pub use render::{RenderBackend, RenderOptions, RenderResult, render_frame_rgba, render_project};
 pub use shorts::{
     ShortCandidate, ShortsExtractReport, build_short_project_from_candidate, extract_viral_shorts,
+    try_auto_transcribe_for_shorts,
 };
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};
 pub use text_edit::{
@@ -95,8 +96,10 @@ pub use text_edit::{
     is_filler_word,
 };
 pub use thumbnail::{
-    ThumbnailCandidate, ThumbnailPosterReport, apply_bottom_gradient_scrim,
-    extract_best_thumbnail_candidates, render_project_thumbnail_poster, render_thumbnail_poster,
+    ThumbnailCandidate, ThumbnailLayout, ThumbnailPosterReport, apply_bottom_gradient_scrim,
+    extract_best_thumbnail_candidates, render_project_thumbnail_poster,
+    render_project_thumbnail_poster_with_layout, render_thumbnail_poster,
+    render_thumbnail_poster_with_layout,
 };
 pub use voice::{
     VoiceSegment, VoiceSynthOptions, VoiceSynthResult, group_words_into_segments,

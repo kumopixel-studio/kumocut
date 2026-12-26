@@ -5065,3 +5065,80 @@ fn v2021_director_no_tail_wrap_tail_fade_and_master_fadeout() {
         );
     }
 }
+
+#[test]
+fn v2022_shorts_relative_energy_and_thumbnail_layouts() {
+    use kumocut_render::{
+        ThumbnailLayout, extract_viral_shorts, render_thumbnail_poster_with_layout,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let dyn_vid = dir.path().join("quiet_then_loud.mp4");
+    // 0..5s very quiet (-30 dB), 5..10s loud (0 dB) so percentile calibration separates them cleanly
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=10.0:size=640x360:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=5.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=5.0",
+        "-filter_complex",
+        "[1:a]volume=0.03[a0];[2:a]volume=0.85[a1];[a0][a1]concat=n=2:v=0:a=1[a]",
+        "-map",
+        "0:v",
+        "-map",
+        "[a]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        dyn_vid.to_str().unwrap(),
+    ]);
+
+    let srep = extract_viral_shorts(&dyn_vid, None, 3.0, 4.0, 2).unwrap();
+    assert!(!srep.candidates.is_empty());
+    let loud = &srep.candidates[0];
+    assert!(
+        loud.start_sec >= 3.5,
+        "expected loud section ranked first, got {:?}",
+        srep.candidates
+    );
+    if srep.candidates.len() >= 2 {
+        let quiet = &srep.candidates[1];
+        assert!(
+            quiet.energy_score < loud.energy_score && quiet.energy_score < 0.9,
+            "expected non-saturated relative energy separation, got {:?}",
+            srep.candidates
+        );
+    }
+
+    let poster = dir.path().join("thumb_left.png");
+    let trep = render_thumbnail_poster_with_layout(
+        &dyn_vid,
+        &poster,
+        "城市**之光**",
+        "Editorial bottom-left",
+        "4K",
+        "#F59E0B",
+        Some(2.0),
+        1280,
+        720,
+        4,
+        ThumbnailLayout::BottomLeft,
+    )
+    .unwrap();
+    assert!(poster.is_file());
+    assert_eq!((trep.width, trep.height), (1280, 720));
+}

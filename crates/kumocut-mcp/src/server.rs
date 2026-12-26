@@ -18,20 +18,22 @@ use kumocut_render::{
     AnalyzeOptions, AsrBackend, AsrOptions, AsrTranscript, AutoCutMode, BrollBeatQuery,
     BrollCandidate, ContactSheetOptions, DirectorAutoEditOptions, DirectorGenre,
     FfmpegWhisperBackend, IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend,
-    ProviderRegistry, RenderBackend, RenderOptions, TextEditOptions, TranscriptImportBackend,
-    VoiceSynthOptions, WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_media_library,
-    analyze_video, apply_text_edits, apply_transcript_to_project, audit_audio,
-    audit_cut_continuity, audit_documentary, auto_cut_into_project, auto_grade_project,
-    auto_reframe_project, build_editable_transcript, build_editable_transcript_from_subtitles,
-    build_short_project_from_candidate, detect_available_hw_encoders, detect_faces_in_clip,
-    detect_scene_cuts, detect_silence_gaps, director_auto_edit, director_polish,
-    director_review_pack, download_face_model, download_whisper_model, enhance_speech_file,
-    ensure_ffmpeg, export_documentary_bundle, export_multi_aspect, extract_viral_shorts,
-    generate_contact_sheet, ingest_media, match_broll_to_script, plan_documentary_gaps,
-    probe_clip_color_stats, probe_media, probe_provider_account, probe_subject_trajectory,
-    remix_bgm_to_duration, render_project, render_project_thumbnail_poster,
-    render_thumbnail_poster, select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats,
-    synth_narration_segment, synthesize_voiceover, transcribe_media, whisper_model_path,
+    ProviderRegistry, RenderBackend, RenderOptions, TextEditOptions, ThumbnailLayout,
+    TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
+    analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
+    apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
+    auto_cut_into_project, auto_grade_project, auto_reframe_project, build_editable_transcript,
+    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
+    detect_available_hw_encoders, detect_faces_in_clip, detect_scene_cuts, detect_silence_gaps,
+    director_auto_edit, director_polish, director_review_pack, download_face_model,
+    download_whisper_model, enhance_speech_file, ensure_ffmpeg, export_documentary_bundle,
+    export_multi_aspect, extract_viral_shorts, generate_contact_sheet, generate_project_proxies,
+    ingest_media, match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats,
+    probe_media, probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration,
+    render_project, render_project_thumbnail_poster_with_layout,
+    render_thumbnail_poster_with_layout, select_best_clip_segment, snap_range_to_cuts,
+    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
+    try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -2322,9 +2324,10 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let width = opt_f64(args, "width").unwrap_or(1280.0).max(320.0) as u32;
             let height = opt_f64(args, "height").unwrap_or(720.0).max(180.0) as u32;
             let samples = opt_f64(args, "samples").unwrap_or(8.0).clamp(3.0, 16.0) as usize;
+            let layout = ThumbnailLayout::from_str_opt(opt_str(args, "layout"));
             let report = if let Some(proj_str) = opt_str(args, "project") {
                 let p = load_project(Path::new(proj_str))?;
-                render_project_thumbnail_poster(
+                render_project_thumbnail_poster_with_layout(
                     &p,
                     out,
                     headline,
@@ -2334,10 +2337,11 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                     width,
                     height,
                     samples.clamp(2, 6),
+                    layout,
                 )?
             } else {
                 let media = Path::new(req_str(args, "media")?);
-                render_thumbnail_poster(
+                render_thumbnail_poster_with_layout(
                     media,
                     out,
                     headline,
@@ -2348,15 +2352,35 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                     width,
                     height,
                     samples,
+                    layout,
                 )?
             };
             Ok(serde_json::to_value(report)?)
         }
         "media_probe_hw" => Ok(json!({ "encoders": detect_available_hw_encoders() })),
+        "media_make_proxies" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let out_dir = Path::new(req_str(args, "out_dir")?);
+            let max_width = opt_f64(args, "max_width").unwrap_or(960.0).max(160.0) as u32;
+            let p = load_project(project_path)?;
+            let (proxied, report) = generate_project_proxies(&p, out_dir, max_width)?;
+            let out_proj = opt_str(args, "out_project").map(PathBuf::from);
+            if let Some(ref op) = out_proj {
+                save_project(op, &proxied)?;
+            }
+            Ok(json!({
+                "report": report,
+                "out_project": out_proj.map(|x| x.to_string_lossy().to_string())
+            }))
+        }
         "director_extract_shorts" => {
             let media = Path::new(req_str(args, "media")?);
+            let auto_asr = opt_bool(args, "auto_asr", false);
+            let asr_model = opt_str(args, "asr_model").unwrap_or("base");
+            let language = opt_str(args, "language").unwrap_or("zh");
             let transcript: Option<AsrTranscript> = match opt_str(args, "asr_json") {
                 Some(p) => Some(serde_json::from_str(&std::fs::read_to_string(p)?)?),
+                None if auto_asr => try_auto_transcribe_for_shorts(media, asr_model, language),
                 None => None,
             };
             let min_dur = opt_f64(args, "min_dur_sec").unwrap_or(12.0);
@@ -3883,7 +3907,8 @@ fn tool_definitions() -> Value {
                     "time_sec": { "type": "number" },
                     "width": { "type": "integer" },
                     "height": { "type": "integer" },
-                    "samples": { "type": "integer" }
+                    "samples": { "type": "integer" },
+                    "layout": { "type": "string", "enum": ["bottom_center", "bottom_left", "center"] }
                 },
                 "required": ["out", "headline"]
             }
@@ -3894,13 +3919,30 @@ fn tool_definitions() -> Value {
             "inputSchema": { "type": "object", "properties": {} }
         }),
         json!({
+            "name": "media_make_proxies",
+            "description": "Generate cached low-resolution editing proxies for all video clips in a timeline project without mutating the source project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "out_dir": { "type": "string" },
+                    "max_width": { "type": "integer" },
+                    "out_project": { "type": "string" }
+                },
+                "required": ["project", "out_dir"]
+            }
+        }),
+        json!({
             "name": "director_extract_shorts",
-            "description": "Extract top non-overlapping short-form clip candidates from a long video using optional transcript hook triggers and audio RMS energy, optionally building 9:16 timeline projects.",
+            "description": "Extract top non-overlapping short-form clip candidates from a long video using optional transcript hook triggers (or local Whisper auto_asr) and calibrated RMS energy, optionally building 9:16 timeline projects.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "media": { "type": "string" },
                     "asr_json": { "type": "string" },
+                    "auto_asr": { "type": "boolean" },
+                    "asr_model": { "type": "string" },
+                    "language": { "type": "string" },
                     "min_dur_sec": { "type": "number" },
                     "max_dur_sec": { "type": "number" },
                     "max_clips": { "type": "integer" },

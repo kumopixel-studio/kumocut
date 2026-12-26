@@ -17,6 +17,39 @@ const SAMPLE_W: usize = 320;
 const SAMPLE_H: usize = 180;
 const YUNET_DIM: usize = 640;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThumbnailLayout {
+    #[default]
+    BottomCenter,
+    BottomLeft,
+    Center,
+}
+
+impl ThumbnailLayout {
+    pub fn card_anchor(self) -> (f64, f64) {
+        match self {
+            Self::BottomCenter => (0.50, 0.78),
+            Self::BottomLeft => (0.32, 0.78),
+            Self::Center => (0.50, 0.54),
+        }
+    }
+
+    pub fn from_str_opt(s: Option<&str>) -> Self {
+        match s
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+            .replace('-', "_")
+            .as_str()
+        {
+            "bottom_left" | "left" => Self::BottomLeft,
+            "center" | "middle" => Self::Center,
+            _ => Self::BottomCenter,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ThumbnailCandidate {
     pub time_sec: f64,
@@ -300,6 +333,7 @@ fn compose_poster_from_frame(
     accent_color: &str,
     width: u32,
     height: u32,
+    layout: ThumbnailLayout,
     candidates_evaluated: usize,
     best_candidate: ThumbnailCandidate,
 ) -> Result<ThumbnailPosterReport, RenderError> {
@@ -334,12 +368,13 @@ fn compose_poster_from_frame(
 
     apply_bottom_gradient_scrim(&mut base, 0.40, 0.72);
 
+    let (card_x, card_y) = layout.card_anchor();
     let card_item = VectorOverlayItem {
         id: "thumb_hook".to_string(),
         start_sec: 0.0,
         end_sec: 2.0,
-        x: 0.5,
-        y: 0.70,
+        x: card_x,
+        y: card_y,
         kind: VectorOverlayKind::HookTitleCard {
             headline: headline.to_string(),
             subheadline: subheadline.to_string(),
@@ -389,6 +424,36 @@ pub fn render_thumbnail_poster(
     height: u32,
     samples: usize,
 ) -> Result<ThumbnailPosterReport, RenderError> {
+    render_thumbnail_poster_with_layout(
+        media,
+        out_path,
+        headline,
+        subheadline,
+        badge,
+        accent_color,
+        time_sec,
+        width,
+        height,
+        samples,
+        ThumbnailLayout::BottomCenter,
+    )
+}
+
+/// Layout-aware variant of [`render_thumbnail_poster`] supporting `BottomCenter`, `BottomLeft`, and `Center`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_thumbnail_poster_with_layout(
+    media: &Path,
+    out_path: &Path,
+    headline: &str,
+    subheadline: &str,
+    badge: &str,
+    accent_color: &str,
+    time_sec: Option<f64>,
+    width: u32,
+    height: u32,
+    samples: usize,
+    layout: ThumbnailLayout,
+) -> Result<ThumbnailPosterReport, RenderError> {
     ensure_ffmpeg()?;
     let candidates = extract_best_thumbnail_candidates(media, samples, true)?;
     let candidates_evaluated = candidates.len();
@@ -409,6 +474,7 @@ pub fn render_thumbnail_poster(
         accent_color,
         width,
         height,
+        layout,
         candidates_evaluated,
         best_candidate,
     )
@@ -427,6 +493,34 @@ pub fn render_project_thumbnail_poster(
     width: u32,
     height: u32,
     samples_per_clip: usize,
+) -> Result<ThumbnailPosterReport, RenderError> {
+    render_project_thumbnail_poster_with_layout(
+        project,
+        out_path,
+        headline,
+        subheadline,
+        badge,
+        accent_color,
+        width,
+        height,
+        samples_per_clip,
+        ThumbnailLayout::BottomCenter,
+    )
+}
+
+/// Layout-aware variant of [`render_project_thumbnail_poster`] supporting `BottomCenter`, `BottomLeft`, and `Center`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_project_thumbnail_poster_with_layout(
+    project: &TimelineProject,
+    out_path: &Path,
+    headline: &str,
+    subheadline: &str,
+    badge: &str,
+    accent_color: &str,
+    width: u32,
+    height: u32,
+    samples_per_clip: usize,
+    layout: ThumbnailLayout,
 ) -> Result<ThumbnailPosterReport, RenderError> {
     ensure_ffmpeg()?;
     let mut seen = BTreeSet::new();
@@ -483,6 +577,7 @@ pub fn render_project_thumbnail_poster(
         accent_color,
         width,
         height,
+        layout,
         total_eval,
         best_candidate,
     )
