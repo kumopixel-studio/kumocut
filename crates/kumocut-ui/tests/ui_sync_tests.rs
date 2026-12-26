@@ -3028,3 +3028,100 @@ fn v2095_http_vector_sfx_and_pacing_curve() {
     assert_eq!(pc2, 200);
     assert_eq!(prep2["report"]["already_applied"], true, "{prep2}");
 }
+
+#[test]
+fn v2099_http_master_finish_and_publish_ready() {
+    let dir = TempDir::new().unwrap();
+    let clip = dir.path().join("src16.mp4");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x243447:size=320x180:r=24:d=16.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let project_path = dir.path().join("v2099_ui.timeline.json");
+
+    let mut project = TimelineProject::new_with_preset(
+        "v2099_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    for i in 0..4 {
+        project
+            .add_video_clip(
+                clip.to_string_lossy().to_string(),
+                (i * 4) as f64,
+                ((i + 1) * 4) as f64,
+                0.0,
+                true,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    project
+        .add_vector_overlay(
+            0.5,
+            3.5,
+            0.2,
+            0.2,
+            kumocut_timeline::VectorOverlayKind::LocationStamp {
+                location: "Tokyo".to_string(),
+                detail: "Act 1".to_string(),
+                coords_or_time: None,
+                accent_color: "#F59E0B".to_string(),
+            },
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (mc1, mrep1) = http_request(
+        &base,
+        "POST",
+        "/director/master-finish",
+        Some(&json!({ "genre": "hype_montage" }).to_string()),
+    );
+    assert_eq!(mc1, 200, "master-finish failed: {mrep1}");
+    assert_eq!(mrep1["report"]["after_gate_score"], 100, "{mrep1}");
+    assert_eq!(mrep1["report"]["after_mix_score"], 100, "{mrep1}");
+    assert!(
+        mrep1["report"]["vector_sfx_added"].as_u64().unwrap() >= 1,
+        "{mrep1}"
+    );
+
+    let (mc2, mrep2) = http_request(
+        &base,
+        "POST",
+        "/director/master-finish",
+        Some(&json!({ "genre": "hype_montage" }).to_string()),
+    );
+    assert_eq!(mc2, 200);
+    assert_eq!(mrep2["report"]["vector_sfx_added"], 0, "{mrep2}");
+    assert_eq!(mrep2["report"]["climax_stings_added"], 0, "{mrep2}");
+
+    let (pc, prep) = http_request(
+        &base,
+        "POST",
+        "/audit/publish-ready",
+        Some(&json!({ "genre": "hype_montage" }).to_string()),
+    );
+    assert_eq!(pc, 200, "publish-ready failed: {prep}");
+    assert_eq!(prep["report"]["grade"], "S", "{prep}");
+    assert_eq!(prep["report"]["publish_ready"], true, "{prep}");
+    assert_eq!(prep["report"]["overall_score_0_100"], 100, "{prep}");
+}

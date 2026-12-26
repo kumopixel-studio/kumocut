@@ -59,6 +59,8 @@
     btnSpeedRamps: document.getElementById("btn-speed-ramps"),
     btnSpotVectorSfx: document.getElementById("btn-spot-vector-sfx"),
     btnPacingCurve: document.getElementById("btn-pacing-curve"),
+    btnMasterFinish: document.getElementById("btn-master-finish"),
+    btnPublishReady: document.getElementById("btn-publish-ready"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2215,6 +2217,49 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`情绪呼吸曲线失败：${err}`, "error"); }
       finally { els.btnPacingCurve.disabled = false; }
+    });
+
+    els.btnMasterFinish?.addEventListener("click", async () => {
+      els.btnMasterFinish.disabled = true;
+      showToast(`正在按 [${selectedGenre}] 执行一键大师母带精修…`);
+      try {
+        const res = await rpc("master_finish", "POST", "/director/master-finish", {
+          genre: selectedGenre,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const pMsg = `大师精修 [${r.genre ?? selectedGenre}]：质检 ${r.before_gate_score ?? 0}→${r.after_gate_score ?? 0} · 节奏 ${r.after_pacing_score ?? 0} · 混音 ${r.after_mix_score ?? 0}`;
+        const mMsg = `精修完成：拟音+${r.vector_sfx_added ?? 0} · 高潮+${r.climax_stings_added ?? 0} · 变速+${r.speed_ramps_applied ?? 0} · 曲线${r.pacing_clips_adjusted ?? 0} · 目标 ${r.target_lufs ?? -16} LUFS`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = pMsg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        if (els.mixStatus) {
+          els.mixStatus.textContent = mMsg;
+          els.mixStatus.classList.remove("hidden");
+        }
+        showToast(pMsg, (r.after_gate_score ?? 0) >= 95 ? "ok" : "warn");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`一键大师母带精修失败：${err}`, "error"); }
+      finally { els.btnMasterFinish.disabled = false; }
+    });
+
+    els.btnPublishReady?.addEventListener("click", async () => {
+      els.btnPublishReady.disabled = true;
+      showToast("正在运行四维发片就绪体检（质检/节奏/混音/字幕）…");
+      try {
+        const res = await rpc("publish_ready", "POST", "/audit/publish-ready", {
+          genre: selectedGenre,
+        });
+        const r = res?.report || {};
+        const msg = `发片评级 ${r.grade ?? "?"} (${r.overall_score_0_100 ?? 0}/100 · ${r.publish_ready ? "可发布" : "需修复"}) | 质检 ${r.gate_score_0_100 ?? 0} · 节奏 ${r.pacing_score_0_100 ?? 0} · 混音 ${r.mix_score_0_100 ?? 0} · 字幕 ${r.readability_score_0_100 ?? 0}`;
+        if (els.mixStatus) {
+          els.mixStatus.textContent = msg;
+          els.mixStatus.classList.remove("hidden");
+        }
+        showToast(msg, r.grade === "S" ? "ok" : (r.publish_ready ? "warn" : "error"));
+      } catch (err) { showToast(`全维度发片体检失败：${err}`, "error"); }
+      finally { els.btnPublishReady.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {
