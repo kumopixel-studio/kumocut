@@ -11055,3 +11055,150 @@ fn v2133_transition_harmony_rebalance_and_static_closing_upgrade() {
     assert!(!f_good.weak_closing_shot, "{f_good:?}");
     assert_eq!(f_good.framing_score_0_100, 100, "{f_good:?}");
 }
+
+#[test]
+fn v2137_visual_pacing_outro_hold_and_upper_tint_clash() {
+    use kumocut_render::{
+        apply_outro_breathing_hold, audit_transition_harmony, audit_visual_pacing,
+    };
+    use kumocut_timeline::{
+        AudioBedKind, AudioBedParams, FitMode, ProjectPreset, TimelineProject, TransitionKind,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let crowd = dir.join("green_top_crowd.mp4");
+    let hero = dir.join("blue_top_hero.mp4");
+    let vo_wav = dir.join("vo.wav");
+    let bgm_wav = dir.join("bgm.wav");
+
+    let mk_vid = |path: &std::path::Path, base: &str, top: &str| {
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={base}:size=640x360:rate=24:duration=6.0"),
+                "-vf",
+                &format!("drawbox=x=0:y=0:w=640:h=180:color={top}:t=fill"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+    // Green forest top vs blue sky top with neutral gray bottom -> tests upper-half br_top >= 65 rule
+    mk_vid(&crowd, "0x404040", "0x1E5A22");
+    mk_vid(&hero, "0x404040", "0x1055D8");
+
+    for (p, freq, dur) in [(&vo_wav, 440, "6.0"), (&bgm_wav, 220, "8.0")] {
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency={freq}:sample_rate=48000:d={dur}"),
+                "-c:a",
+                "pcm_s16le",
+                "-y",
+            ])
+            .arg(p)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+
+    // 1. Upper-half sky tint clash caught by audit_transition_harmony
+    let mut tp = TimelineProject::new_with_preset("v2137_top", ProjectPreset::Landscape16x9);
+    tp.add_video_clip(
+        crowd.to_string_lossy().to_string(),
+        0.0,
+        3.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    tp.add_video_clip(
+        hero.to_string_lossy().to_string(),
+        0.0,
+        3.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    tp.add_transition(0, TransitionKind::Crossfade, 0.45)
+        .unwrap();
+    let tr = audit_transition_harmony(&tp).unwrap();
+    assert!(tr.color_clash_count >= 1, "{tr:?}");
+
+    // 2. Visual jump-cut + abrupt outro -> apply_outro_breathing_hold -> idempotent + 100/100 once fixed
+    let mut vp = TimelineProject::new_with_preset("v2137_vp", ProjectPreset::Landscape16x9);
+    vp.add_video_clip(
+        hero.to_string_lossy().to_string(),
+        0.0,
+        3.5,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    vp.add_video_clip(
+        hero.to_string_lossy().to_string(),
+        1.0,
+        4.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    vp.add_bgm(
+        bgm_wav.to_string_lossy().to_string(),
+        0.0,
+        Some(vp.total_duration_sec()),
+        -16.0,
+        false,
+        0.4,
+        0.4,
+        None,
+    )
+    .unwrap();
+    vp.add_audio_bed(AudioBedParams {
+        source: vo_wav.to_string_lossy().to_string(),
+        kind: AudioBedKind::Voiceover,
+        start_sec: 0.2,
+        end_sec: Some(6.0),
+        ..AudioBedParams::default()
+    })
+    .unwrap();
+
+    let bad = audit_visual_pacing(&vp).unwrap();
+    assert!(bad.jump_cut_count >= 1, "{bad:?}");
+    assert!(bad.abrupt_outro, "{bad:?}");
+    assert!(bad.visual_pacing_score_0_100 < 80, "{bad:?}");
+
+    let h1 = apply_outro_breathing_hold(&mut vp, 0.6, 1.0).unwrap();
+    assert!(h1.applied, "{h1:?}");
+    assert!(h1.new_total_sec > h1.old_total_sec + 0.4, "{h1:?}");
+    assert!(h1.bgm_extended, "{h1:?}");
+    let h2 = apply_outro_breathing_hold(&mut vp, 0.6, 1.0).unwrap();
+    assert!(!h2.applied, "{h2:?}");
+    assert_eq!(h2.reason, "already_applied", "{h2:?}");
+
+    vp.video_track[0].source = crowd.to_string_lossy().to_string();
+    let good = audit_visual_pacing(&vp).unwrap();
+    assert_eq!(good.visual_pacing_score_0_100, 100, "{good:?}");
+    assert!(good.issues.is_empty(), "{good:?}");
+}

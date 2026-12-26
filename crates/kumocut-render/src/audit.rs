@@ -2763,3 +2763,167 @@ pub fn audit_transition_harmony(
         suggestions,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisualPacingIssue {
+    pub clip_id: String,
+    pub code: String,
+    pub time_sec: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisualPacingAuditReport {
+    pub cuts_checked: usize,
+    pub jump_cut_count: usize,
+    pub flash_clip_count: usize,
+    pub abrupt_outro: bool,
+    pub avg_visual_change_0_255: f64,
+    pub visual_pacing_score_0_100: u32,
+    pub issues: Vec<VisualPacingIssue>,
+    pub suggestions: Vec<String>,
+}
+
+/// Pure read-only audit of visual cut pacing: detects sub-0.65s flash clips, same-source
+/// near-identical visual jump cuts (without transition), and abrupt VO-to-end cuts lacking
+/// breathing hold or closing `FadeOut`.
+pub fn audit_visual_pacing(
+    project: &TimelineProject,
+) -> Result<VisualPacingAuditReport, RenderError> {
+    let insp = project.inspect().video_clips;
+    let total_dur = project.total_duration_sec();
+    let mut cuts_checked = 0_usize;
+    let mut jump_cut_count = 0_usize;
+    let mut flash_clip_count = 0_usize;
+    let mut diff_sum = 0.0_f64;
+    let mut diff_cnt = 0_usize;
+    let mut issues = Vec::new();
+    let mut suggestions = Vec::new();
+
+    if project.video_track.len() <= 8 {
+        for (i, clip) in project.video_track.iter().enumerate() {
+            let eff_dur = (clip.out_sec - clip.in_sec) / clip.effective_speed().max(0.1);
+            if eff_dur < 0.65 {
+                let ts = insp.get(i).map(|c| c.timeline_start_sec).unwrap_or(0.0);
+                flash_clip_count += 1;
+                issues.push(VisualPacingIssue {
+                    clip_id: clip.id.clone(),
+                    code: "flash_clip".to_string(),
+                    time_sec: round2(ts),
+                    message: format!(
+                        "Clip '{}' duration ({eff_dur:.2}s < 0.65s) is too brief for visual comprehension",
+                        clip.id
+                    ),
+                });
+            }
+        }
+    }
+
+    for i in 0..project.video_track.len().saturating_sub(1) {
+        let a = &project.video_track[i];
+        let b = &project.video_track[i + 1];
+        let pa = Path::new(&a.source);
+        let pb = Path::new(&b.source);
+        if !pa.exists() || !pb.exists() {
+            continue;
+        }
+        cuts_checked += 1;
+        let ta = (a.out_sec - 0.12).max(a.in_sec);
+        let tb = (b.in_sec + 0.12).min(b.out_sec);
+        if let Ok(sim) = crate::highlight::compare_media_shots(pa, ta, pb, tb) {
+            diff_sum += sim.mean_rgb_diff;
+            diff_cnt += 1;
+            let has_tr = project.transitions.iter().any(|t| t.after_clip_index == i);
+            if sim.mean_rgb_diff < 14.0 && a.source == b.source && !has_tr {
+                let cut_t = insp.get(i).map(|c| c.timeline_end_sec).unwrap_or(0.0);
+                jump_cut_count += 1;
+                issues.push(VisualPacingIssue {
+                    clip_id: a.id.clone(),
+                    code: "visual_jump_cut".to_string(),
+                    time_sec: round2(cut_t),
+                    message: format!(
+                        "Same-source cut {} -> {} has low visual delta ({:.1} < 14.0) with no transition",
+                        a.id, b.id, sim.mean_rgb_diff
+                    ),
+                });
+            }
+        }
+    }
+
+    let mut abrupt_outro = false;
+    let has_vo = project
+        .audio_beds
+        .iter()
+        .any(|b| b.kind == AudioBedKind::Voiceover);
+    if project.video_track.len() >= 2 && total_dur >= 6.0 && has_vo {
+        let last_sub_end = project
+            .subtitle_track
+            .iter()
+            .map(|s| s.end_sec)
+            .fold(0.0_f64, f64::max);
+        let has_closing_fade = project.effects.iter().any(|fx| {
+            matches!(
+                fx.kind,
+                kumocut_timeline::EffectKind::FadeOut { duration_sec }
+                    if duration_sec >= 0.5 && fx.start_sec + duration_sec >= total_dur - 0.35
+            )
+        });
+        if (last_sub_end > 0.0 && total_dur - last_sub_end < 0.8) || !has_closing_fade {
+            abrupt_outro = true;
+            let last_id = project
+                .video_track
+                .last()
+                .map(|c| c.id.clone())
+                .unwrap_or_else(|| "end".to_string());
+            issues.push(VisualPacingIssue {
+                clip_id: last_id,
+                code: "abrupt_outro".to_string(),
+                time_sec: round2(total_dur),
+                message: format!(
+                    "Outro ends abruptly (tail_after_sub={:.2}s, closing_fade={has_closing_fade})",
+                    if last_sub_end > 0.0 {
+                        (total_dur - last_sub_end).max(0.0)
+                    } else {
+                        total_dur
+                    }
+                ),
+            });
+        }
+    }
+
+    let avg_visual_change_0_255 = if diff_cnt > 0 {
+        round2(diff_sum / diff_cnt as f64)
+    } else {
+        0.0
+    };
+    let penalty = (jump_cut_count as i32) * 20
+        + (flash_clip_count as i32) * 15
+        + if abrupt_outro { 15 } else { 0 };
+    if jump_cut_count > 0 {
+        suggestions.push(
+            "Add a punch-in crop, transition, or alternate B-roll angle across near-identical jump cuts."
+                .to_string(),
+        );
+    }
+    if flash_clip_count > 0 {
+        suggestions
+            .push("Extend or fold sub-0.65s flash clips into neighboring shots.".to_string());
+    }
+    if abrupt_outro {
+        suggestions.push(
+            "Run `timeline outro-hold` to append a breathing hold and smooth closing FadeOut."
+                .to_string(),
+        );
+    }
+
+    Ok(VisualPacingAuditReport {
+        cuts_checked,
+        jump_cut_count,
+        flash_clip_count,
+        abrupt_outro,
+        avg_visual_change_0_255,
+        visual_pacing_score_0_100: (100 - penalty).clamp(0, 100) as u32,
+        issues,
+        suggestions,
+    })
+}

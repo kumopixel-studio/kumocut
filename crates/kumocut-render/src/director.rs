@@ -2877,6 +2877,18 @@ pub fn director_master_finish(
         ));
     }
 
+    // 3.4. Add gentle velvet-black outro breathing hold on ExploreVlog (idempotent via marker)
+    if genre == DirectorGenre::ExploreVlog
+        && project.video_track.len() >= 2
+        && let Ok(hold) = crate::social::apply_outro_breathing_hold(project, 0.55, 1.1)
+        && hold.applied
+    {
+        steps_applied.push(format!(
+            "applied outro breathing hold (+{:.2}s)",
+            hold.hold_added_sec
+        ));
+    }
+
     // 3.5. Re-lock ChapterBars & editorial overlays to post-transition/post-curve shot cuts
     if !project.vector_overlays.is_empty() {
         let ch_info = project.vector_overlays.iter().find_map(|v| match &v.kind {

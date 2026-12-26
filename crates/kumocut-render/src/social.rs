@@ -1444,31 +1444,41 @@ pub(crate) fn is_chromatic_transition_clash(
     }
     let ta = (clip_a.out_sec - 0.15).max(clip_a.in_sec);
     let tb = (clip_b.in_sec + 0.15).min(clip_b.out_sec);
-    let mean_luma_br = |rgba: &[u8]| -> (f64, f64) {
+    let mean_luma_br = |rgba: &[u8]| -> (f64, f64, f64) {
         let mut l_sum = 0.0_f64;
         let mut br_sum = 0.0_f64;
+        let mut top_br_sum = 0.0_f64;
         let mut cnt = 0_usize;
+        let mut top_cnt = 0_usize;
+        let top_limit = 80 * 22;
         for px in rgba.as_chunks::<4>().0 {
             let r = px[0] as f64;
             let g = px[1] as f64;
             let b = px[2] as f64;
+            let br = b - r;
             l_sum += 0.299 * r + 0.587 * g + 0.114 * b;
-            br_sum += b - r;
+            br_sum += br;
+            if cnt < top_limit {
+                top_br_sum += br;
+                top_cnt += 1;
+            }
             cnt += 1;
         }
         let d = cnt.max(1) as f64;
-        (l_sum / d, br_sum / d)
+        let td = top_cnt.max(1) as f64;
+        (l_sum / d, br_sum / d, top_br_sum / td)
     };
     match (
         crate::storyboard::extract_scaled_rgba_frame(pa, ta, 80, 45),
         crate::storyboard::extract_scaled_rgba_frame(pb, tb, 80, 45),
     ) {
         (Ok(fa), Ok(fb)) => {
-            let (la, bra) = mean_luma_br(&fa);
-            let (lb, brb) = mean_luma_br(&fb);
+            let (la, bra, top_a) = mean_luma_br(&fa);
+            let (lb, brb, top_b) = mean_luma_br(&fb);
             let dbr = (bra - brb).abs();
+            let dbr_top = (top_a - top_b).abs();
             let dl = (la - lb).abs();
-            dbr >= 60.0 || (dl >= 42.0 && dbr >= 25.0)
+            dbr >= 60.0 || dbr_top >= 65.0 || (dl >= 42.0 && dbr >= 25.0)
         }
         _ => false,
     }
@@ -6328,6 +6338,7 @@ pub fn upgrade_closing_hero_shot(
     let new_in = r2(best_in);
     let new_out = r2(best_in + clip_dur);
     let is_portrait = project.canvas.height > project.canvas.width;
+    let can_ar = (project.canvas.width.max(1) as f64) / (project.canvas.height.max(1) as f64);
     let src_changed = best_src != old_source;
     let hold_thr = min_hold_sec.clamp(1.0, 6.0);
     {
@@ -6344,18 +6355,33 @@ pub fn upgrade_closing_hero_shot(
         if clip_dur >= hold_thr && !has_spatial {
             last.motion = ClipMotion::SlowZoomIn;
         }
-        if is_portrait
-            && last.fit_mode == FitMode::Cover
-            && src_changed
-            && let Ok(rgba) = crate::storyboard::extract_scaled_rgba_frame(
-                Path::new(&best_src),
-                (new_in + new_out) * 0.5,
-                160,
-                90,
-            )
-        {
-            let (fx, _) = estimate_focal_center(&rgba, 160, 90);
-            last.crop_x = ((fx - 0.5) * 1.1).clamp(-0.45, 0.45) as f32;
+        if is_portrait && last.fit_mode == FitMode::Cover && src_changed {
+            last.keyframes
+                .retain(|k| k.property != KeyframeProperty::CropX);
+            let p_best = Path::new(&best_src);
+            if let Ok(info) = probe_media(p_best) {
+                let t_mid = new_in + clip_dur * 0.40;
+                let t_late = new_in + clip_dur * 0.78;
+                let fx_mid = crate::storyboard::extract_scaled_rgba_frame(p_best, t_mid, 160, 90)
+                    .ok()
+                    .map(|rgba| estimate_focal_center(&rgba, 160, 90).0);
+                let fx_late = crate::storyboard::extract_scaled_rgba_frame(p_best, t_late, 160, 90)
+                    .ok()
+                    .map(|rgba| estimate_focal_center(&rgba, 160, 90).0);
+                let fx_opt = match (fx_mid, fx_late) {
+                    (Some(m), Some(l)) => Some(m * 0.35 + l * 0.65),
+                    (Some(m), None) => Some(m),
+                    (None, Some(l)) => Some(l),
+                    (None, None) => None,
+                };
+                if let Some(fx) = fx_opt {
+                    let src_ar = (info.width.unwrap_or(16).max(1) as f64)
+                        / (info.height.unwrap_or(9).max(1) as f64);
+                    let vis_frac = (can_ar / src_ar).clamp(0.10, 1.0);
+                    let half_pan = ((1.0 - vis_frac) * 0.5).max(0.18);
+                    last.crop_x = ((fx - 0.5) / half_pan).clamp(-0.85, 0.85) as f32;
+                }
+            }
         }
     }
 
@@ -6504,5 +6530,140 @@ pub fn rebalance_genre_transitions(
         before_score_0_100,
         after_score_0_100,
         notes,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OutroBreathingHoldReport {
+    pub applied: bool,
+    pub clip_id: String,
+    pub old_total_sec: f64,
+    pub new_total_sec: f64,
+    pub hold_added_sec: f64,
+    pub fade_out_sec: f64,
+    pub bgm_extended: bool,
+    pub reason: String,
+}
+
+/// Idempotently appends a gentle silent visual breathing hold to the final clip (within source
+/// headroom), extends trailing BGM/ChapterBar/ProgressTracker beds, shifts tail `VolumeDb`
+/// keyframes forward, and aligns a smooth closing `FadeOut` to pure cinema black.
+pub fn apply_outro_breathing_hold(
+    project: &mut TimelineProject,
+    extra_hold_sec: f64,
+    fade_sec: f64,
+) -> Result<OutroBreathingHoldReport, RenderError> {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    if project.video_track.is_empty() {
+        return Err(RenderError::Timeline(
+            "project has no video clips to extend".to_string(),
+        ));
+    }
+
+    let old_total = project.total_duration_sec();
+    let last_idx = project.video_track.len() - 1;
+    let clip_id = project.video_track[last_idx].id.clone();
+    if project.markers.iter().any(|m| m.author == "outro-hold") {
+        return Ok(OutroBreathingHoldReport {
+            applied: false,
+            clip_id,
+            old_total_sec: r2(old_total),
+            new_total_sec: r2(old_total),
+            hold_added_sec: 0.0,
+            fade_out_sec: 0.0,
+            bgm_extended: false,
+            reason: "already_applied".to_string(),
+        });
+    }
+
+    let req_hold = extra_hold_sec.clamp(0.25, 2.5);
+    let req_fade = fade_sec.clamp(0.5, 2.0);
+    let src_path = std::path::PathBuf::from(&project.video_track[last_idx].source);
+    let src_dur = probe_media(&src_path)
+        .map(|i| i.duration_sec)
+        .unwrap_or(0.0);
+    let speed = project.video_track[last_idx].effective_speed().max(0.1);
+    let old_out = project.video_track[last_idx].out_sec;
+    let old_clip_dur = project.video_track[last_idx].duration_sec();
+    let add_src = if src_dur <= 0.25 {
+        req_hold * speed
+    } else {
+        let headroom = (src_dur - 0.05 - old_out).max(0.0);
+        (req_hold * speed).min(headroom)
+    };
+
+    if add_src > 0.02 {
+        let last = &mut project.video_track[last_idx];
+        last.out_sec = r2(old_out + add_src);
+        let new_clip_dur = last.duration_sec();
+        let delta_clip_dur = (new_clip_dur - old_clip_dur).max(0.0);
+        if delta_clip_dur > 0.01 {
+            for kf in &mut last.keyframes {
+                if kf.property == KeyframeProperty::VolumeDb && kf.time_sec >= old_clip_dur - 1.6 {
+                    kf.time_sec = r2(kf.time_sec + delta_clip_dur);
+                }
+            }
+        }
+    }
+
+    let new_total = project.total_duration_sec();
+    let hold_added_sec = r2((new_total - old_total).max(0.0));
+    let mut bgm_extended = false;
+    for bgm in &mut project.bgm_track {
+        if bgm.end_sec.is_some_and(|e| e >= old_total - 0.5) {
+            bgm.end_sec = Some(r2(new_total));
+            bgm_extended = true;
+        }
+        bgm.fade_out_sec = bgm.fade_out_sec.max(req_fade);
+    }
+
+    for ov in &mut project.vector_overlays {
+        if matches!(
+            ov.kind,
+            VectorOverlayKind::ChapterBar { .. } | VectorOverlayKind::ProgressTracker { .. }
+        ) && ov.end_sec >= old_total - 0.6
+        {
+            ov.end_sec = r2((new_total - 0.30).max(ov.start_sec + 0.5));
+        }
+    }
+
+    let eff_fade = r2(req_fade.min(new_total * 0.25));
+    let new_fade_start = r2((new_total - eff_fade).max(0.0));
+    let mut updated_fade = false;
+    for fx in &mut project.effects {
+        if let EffectKind::FadeOut { duration_sec } = &mut fx.kind
+            && fx.start_sec >= old_total - 2.0
+        {
+            *duration_sec = eff_fade;
+            fx.start_sec = new_fade_start;
+            updated_fade = true;
+        }
+    }
+    if !updated_fade {
+        let _ = project.add_effect(
+            EffectKind::FadeOut {
+                duration_sec: eff_fade,
+            },
+            new_fade_start,
+        );
+    }
+
+    let _ = project.add_marker(
+        r2(old_total),
+        "Outro Breathing Hold".to_string(),
+        Some("#38BDF8".to_string()),
+        "outro-hold",
+        Some(format!("+{hold_added_sec:.2}s hold, {eff_fade:.2}s fade")),
+    );
+
+    Ok(OutroBreathingHoldReport {
+        applied: true,
+        clip_id,
+        old_total_sec: r2(old_total),
+        new_total_sec: r2(new_total),
+        hold_added_sec,
+        fade_out_sec: eff_fade,
+        bgm_extended,
+        reason: "applied_breathing_hold".to_string(),
     })
 }
