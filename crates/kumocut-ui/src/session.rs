@@ -26,11 +26,11 @@ use kumocut_render::{
     detect_media_baked_text, director_auto_edit, director_polish, duck_clip_ambience_for_voiceover,
     enhance_speech_file, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
     export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
-    generate_project_proxies, inject_pattern_interrupts, plan_documentary_gaps, probe_media,
-    probe_provider_account, remix_bgm_to_duration, render_frame_rgba, render_project,
-    render_project_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
-    snap_timeline_to_beats, synth_narration_segment, transcribe_media,
-    try_auto_transcribe_for_shorts,
+    generate_project_proxies, inject_music_breath_dropouts, inject_pattern_interrupts,
+    plan_documentary_gaps, probe_media, probe_provider_account, remix_bgm_to_duration,
+    render_frame_rgba, render_project, render_project_thumbnail_poster_with_layout,
+    resolve_vector_overlay_collisions, snap_dialogue_cuts_to_silence, snap_timeline_to_beats,
+    synth_narration_segment, transcribe_media, try_auto_transcribe_for_shorts,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
@@ -3603,6 +3603,96 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                     ),
                                 }
                             }
+                        }
+                    }
+                    (Method::Post, "/director/snap-dialogue-cuts") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let noise_db = v.get("noise_db").and_then(|x| x.as_f64()).unwrap_or(-34.0);
+                        let min_silence_sec = v
+                            .get("min_silence_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.18);
+                        let max_shift_sec = v
+                            .get("max_shift_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.90);
+                        let mut rep_opt = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                let rep = snap_dialogue_cuts_to_silence(
+                                    project,
+                                    noise_db,
+                                    min_silence_sec,
+                                    max_shift_sec,
+                                )
+                                .map_err(|e| TimelineError::InvalidParam(e.to_string()))?;
+                                rep_opt = Some(rep);
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match core.reload_metadata_only(true) {
+                                Ok(snapshot) => json_response(
+                                    200,
+                                    &serde_json::json!({
+                                        "ok": true,
+                                        "report": rep_opt,
+                                        "snapshot": snapshot
+                                    }),
+                                ),
+                                Err(err) => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/music-breath") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let breath_sec =
+                            v.get("breath_sec").and_then(|x| x.as_f64()).unwrap_or(0.45);
+                        let drop_db = v.get("drop_db").and_then(|x| x.as_f64()).unwrap_or(-26.0);
+                        let max_drops = v
+                            .get("max_drops")
+                            .and_then(|x| x.as_u64())
+                            .map(|x| x as usize)
+                            .unwrap_or(2);
+                        let mut rep_opt = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                rep_opt = Some(inject_music_breath_dropouts(
+                                    project, breath_sec, drop_db, max_drops,
+                                ));
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match core.reload_metadata_only(true) {
+                                Ok(snapshot) => json_response(
+                                    200,
+                                    &serde_json::json!({
+                                        "ok": true,
+                                        "report": rep_opt,
+                                        "snapshot": snapshot
+                                    }),
+                                ),
+                                Err(err) => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
                         }
                     }
                     (Method::Post, "/export/storyboard") => {

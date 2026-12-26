@@ -2585,3 +2585,129 @@ fn v2079_ui_auto_mix_and_dialogue_j_cuts() {
         "{prep}"
     );
 }
+
+#[test]
+fn v2083_http_snap_dialogue_cuts_and_music_breath() {
+    let tmp = TempDir::new().unwrap();
+    let talk = tmp.path().join("talk_bursts.mp4");
+    let bgm = tmp.path().join("bgm.wav");
+    let talk_st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x222831:size=320x180:r=24:d=10.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=10.0",
+            "-af",
+            "volume='if(between(t,0,1.5)+between(t,2.5,4.8)+between(t,5.8,8.5),0.8,0)':eval=frame",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-y",
+            talk.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(talk_st.success());
+    let bgm_st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:sample_rate=48000:duration=8.0",
+            "-y",
+            bgm.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(bgm_st.success());
+
+    let project_path = tmp.path().join("qa_v2083.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "qa_v2083",
+        kumocut_timeline::ProjectPreset::ShortDrama9x16,
+    );
+    project
+        .add_video_clip(
+            talk.to_string_lossy().to_string(),
+            2.7,
+            5.1,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            talk.to_string_lossy().to_string(),
+            5.6,
+            8.2,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_bgm(
+            bgm.to_string_lossy().as_ref(),
+            0.0,
+            Some(8.0),
+            -12.0,
+            true,
+            0.2,
+            0.3,
+            None,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (sc1, srep1) = http_request(
+        &base,
+        "POST",
+        "/director/snap-dialogue-cuts",
+        Some(
+            &json!({ "noise_db": -34.0, "min_silence_sec": 0.18, "max_shift_sec": 0.90 })
+                .to_string(),
+        ),
+    );
+    assert_eq!(sc1, 200, "snap-dialogue-cuts failed: {srep1}");
+    assert!(
+        srep1["report"]["clips_snapped"].as_u64().unwrap() >= 1,
+        "{srep1}"
+    );
+
+    let (sc2, srep2) = http_request(&base, "POST", "/director/snap-dialogue-cuts", Some("{}"));
+    assert_eq!(sc2, 200);
+    assert_eq!(srep2["report"]["clips_snapped"], 0, "{srep2}");
+
+    let (mc1, mrep1) = http_request(
+        &base,
+        "POST",
+        "/director/music-breath",
+        Some(&json!({ "breath_sec": 0.45, "drop_db": -26.0, "max_drops": 2 }).to_string()),
+    );
+    assert_eq!(mc1, 200, "music-breath failed: {mrep1}");
+    assert!(
+        mrep1["report"]["dropouts_added"].as_u64().unwrap() >= 1,
+        "{mrep1}"
+    );
+
+    let (mc2, mrep2) = http_request(&base, "POST", "/director/music-breath", Some("{}"));
+    assert_eq!(mc2, 200);
+    assert_eq!(mrep2["report"]["dropouts_added"], 0, "{mrep2}");
+}

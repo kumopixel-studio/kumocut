@@ -51,6 +51,8 @@
     mixStatus: document.getElementById("mix-status"),
     btnAutoMix: document.getElementById("btn-auto-mix"),
     btnApplyJCuts: document.getElementById("btn-apply-j-cuts"),
+    btnSnapDialogueCuts: document.getElementById("btn-snap-dialogue-cuts"),
+    btnMusicBreath: document.getElementById("btn-music-breath"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2037,6 +2039,50 @@
         showToast(msg, (r.j_cuts_applied ?? 0) > 0 ? "ok" : "info");
       } catch (err) { showToast(`J-Cut 应用失败：${err}`, "error"); }
       finally { els.btnApplyJCuts.disabled = false; }
+    });
+
+    els.btnSnapDialogueCuts?.addEventListener("click", async () => {
+      els.btnSnapDialogueCuts.disabled = true;
+      showToast("正在扫描对白静音气口（不切字对齐）…");
+      try {
+        const res = await rpc("snap_dialogue_cuts", "POST", "/director/snap-dialogue-cuts", {
+          noise_db: -34.0,
+          min_silence_sec: 0.18,
+          max_shift_sec: 0.90,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `气口对齐：调整 ${r.clips_snapped ?? 0}/${r.clips_scanned ?? 0} 段（边界 ${r.boundaries_snapped ?? 0} 处）`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.clips_snapped ?? 0) > 0 ? "ok" : "info");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`气口对齐失败：${err}`, "error"); }
+      finally { els.btnSnapDialogueCuts.disabled = false; }
+    });
+
+    els.btnMusicBreath?.addEventListener("click", async () => {
+      els.btnMusicBreath.disabled = true;
+      showToast("正在高能切点前注入音乐抽离留白…");
+      try {
+        const res = await rpc("music_breath", "POST", "/director/music-breath", {
+          breath_sec: 0.45,
+          drop_db: -26.0,
+          max_drops: 2,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `音乐抽离：注入 ${r.dropouts_added ?? 0} 处（${Number(r.breath_sec ?? 0.45).toFixed(2)}s / ${Number(r.drop_db ?? -26).toFixed(0)}dB）`;
+        if (els.mixStatus) {
+          els.mixStatus.textContent = msg;
+          els.mixStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.dropouts_added ?? 0) > 0 ? "ok" : "info");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`音乐抽离失败：${err}`, "error"); }
+      finally { els.btnMusicBreath.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {
