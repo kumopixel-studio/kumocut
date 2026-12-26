@@ -6542,3 +6542,69 @@ fn v2053_post_brand_transitions_stay_100_and_exhausted_source_switches() {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn v2054_auto_chapters_and_visual_profile() {
+    use kumocut_render::{
+        auto_generate_chapters, evaluate_quality_gate, probe_media_visual_profile,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let dark_static = dir.path().join("night_scene.mp4");
+    let c2 = dir.path().join("city_walk.mp4");
+    let c3 = dir.path().join("coast_tide.mp4");
+    for (col, p) in [
+        ("0x182028", &dark_static),
+        ("0x283440", &c2),
+        ("0x224466", &c3),
+    ] {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={col}:size=640x360:rate=24:duration=4.0"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    }
+
+    let prof = probe_media_visual_profile(&dark_static).unwrap();
+    assert_eq!(prof.lighting_mood, "low_key_night", "prof={prof:?}");
+    assert_eq!(prof.camera_style, "static_tripod", "prof={prof:?}");
+    assert_eq!(prof.aspect_label, "16:9", "prof={prof:?}");
+    assert_eq!(prof.recommended_look, "cool_night", "prof={prof:?}");
+
+    let mut proj = TimelineProject::new_with_preset("ch_test", ProjectPreset::Landscape16x9);
+    for p in [&dark_static, &c2, &c3] {
+        proj.add_video_clip(
+            p.to_string_lossy().to_string(),
+            0.0,
+            3.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    }
+    let ch1 = auto_generate_chapters(&mut proj, true, 6).unwrap();
+    assert_eq!(ch1.chapters_added, 3, "ch1={ch1:?}");
+    assert!(
+        ch1.chapters_text.starts_with("00:00"),
+        "{}",
+        ch1.chapters_text
+    );
+    assert_eq!(ch1.chapter_bars_added, 3, "ch1={ch1:?}");
+
+    let ch2 = auto_generate_chapters(&mut proj, true, 6).unwrap();
+    assert_eq!(ch2.markers_added, 0, "expected idempotent markers: {ch2:?}");
+    assert_eq!(ch2.chapter_bars_added, 0, "expected idempotent ChapterBar");
+
+    let gate = evaluate_quality_gate(&proj, None, 0).unwrap();
+    assert_eq!(gate.score_0_100, 100, "expected 100/100 gate: {gate:?}");
+}

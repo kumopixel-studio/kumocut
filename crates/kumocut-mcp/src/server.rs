@@ -23,8 +23,8 @@ use kumocut_render::{
     analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_brand_kit,
     apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions, apply_text_edits,
     apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
-    auto_cut_into_project, auto_fix_quality_gate, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_sfx_project, build_editable_transcript,
+    auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters, auto_grade_project,
+    auto_punch_in_project, auto_reframe_project, auto_sfx_project, build_editable_transcript,
     build_editable_transcript_from_subtitles, build_short_project_from_candidate,
     compare_media_shots, detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
     detect_scene_cuts, detect_silence_gaps, director_auto_edit, director_polish,
@@ -32,11 +32,11 @@ use kumocut_render::{
     ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
     export_multi_aspect, export_project_storyboard, extract_viral_shorts, generate_contact_sheet,
     generate_project_proxies, ingest_media, match_broll_to_script, plan_documentary_gaps,
-    probe_clip_color_stats, probe_media, probe_provider_account, probe_subject_trajectory,
-    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
-    render_thumbnail_poster_with_layout, select_best_clip_segment, snap_range_to_cuts,
-    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
-    try_auto_transcribe_for_shorts, whisper_model_path,
+    probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
+    probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
+    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1854,6 +1854,16 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 &proj, &out_dir, cols, tile_width,
             )?)?)
         }
+        "timeline_auto_chapters" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let chapter_bar = opt_bool(args, "chapter_bar", true);
+            let max_chapters =
+                opt_f64(args, "max_chapters").unwrap_or(6.0).clamp(2.0, 8.0) as usize;
+            let (report, _) = mutate_project(proj_path, |p| {
+                auto_generate_chapters(p, chapter_bar, max_chapters).map_err(Into::into)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
         "timeline_apply_look" => {
             let proj_path = Path::new(req_str(args, "project")?);
             let genre: DirectorGenre = opt_str(args, "genre")
@@ -2571,6 +2581,10 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             Ok(serde_json::to_value(compare_media_shots(
                 media_a, time_a, media_b, time_b,
             )?)?)
+        }
+        "media_probe_visual_profile" => {
+            let media = Path::new(req_str(args, "media")?);
+            Ok(serde_json::to_value(probe_media_visual_profile(media)?)?)
         }
         "director_extract_shorts" => {
             let media = Path::new(req_str(args, "media")?);
@@ -3717,6 +3731,19 @@ fn tool_definitions() -> Value {
             }
         }),
         json!({
+            "name": "timeline_auto_chapters",
+            "description": "Idempotently derive act chapters, timeline markers, and optional cut-aligned ChapterBar overlays from video source runs and subtitles.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "chapter_bar": { "type": "boolean" },
+                    "max_chapters": { "type": "integer" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
             "name": "timeline_apply_look",
             "description": "Apply a restrained genre-appropriate CinemaStyleConfig (and optional matching CC0 .cube LUT from lut_dir).",
             "inputSchema": {
@@ -4322,6 +4349,17 @@ fn tool_definitions() -> Value {
                     "time_b": { "type": "number" }
                 },
                 "required": ["media_a", "media_b"]
+            }
+        }),
+        json!({
+            "name": "media_probe_visual_profile",
+            "description": "One-shot visual pre-flight profile returning framing bars, aspect ratio, luma/lighting mood, camera stability, face presence, and recommended fit/look.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "string" }
+                },
+                "required": ["media"]
             }
         }),
         json!({

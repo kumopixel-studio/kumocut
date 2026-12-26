@@ -26,21 +26,21 @@ use kumocut_render::{
     WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
     apply_brand_kit, apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions,
     apply_text_edits, apply_transcript_to_project, audit_audio, audit_cut_continuity,
-    audit_documentary, auto_cut_into_project, auto_fix_quality_gate, auto_grade_project,
-    auto_punch_in_project, auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project,
-    build_editable_transcript, build_editable_transcript_from_subtitles,
-    build_short_project_from_candidate, compare_media_shots, detect_available_hw_encoders,
-    detect_faces_in_clip, detect_framing_bars, detect_scene_cuts, detect_silence_gaps,
-    director_auto_edit, director_polish, director_review_pack, download_face_model,
-    download_whisper_model, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
-    export_animated_preview, export_documentary_bundle, export_multi_aspect,
-    export_project_storyboard, extract_viral_shorts, generate_contact_sheet,
+    audit_documentary, auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters,
+    auto_grade_project, auto_punch_in_project, auto_reframe_project,
+    auto_reframe_project_with_mode, auto_sfx_project, build_editable_transcript,
+    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
+    compare_media_shots, detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
+    detect_scene_cuts, detect_silence_gaps, director_auto_edit, director_polish,
+    director_review_pack, download_face_model, download_whisper_model, enhance_speech_file,
+    ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
+    export_multi_aspect, export_project_storyboard, extract_viral_shorts, generate_contact_sheet,
     generate_project_proxies, ingest_media, match_broll_to_script, plan_documentary_gaps,
-    probe_clip_color_stats, probe_media, probe_provider_account, probe_subject_trajectory,
-    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
-    render_thumbnail_poster_with_layout, select_best_clip_segment, snap_range_to_cuts,
-    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
-    try_auto_transcribe_for_shorts, whisper_model_path,
+    probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
+    probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
+    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -906,6 +906,14 @@ enum TimelineCommands {
         cols: u32,
         #[arg(long, default_value_t = 320)]
         tile_width: u32,
+    },
+    /// Automatically derive act chapters, markers, and optional cut-aligned ChapterBar overlays.
+    AutoChapters {
+        project: PathBuf,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        chapter_bar: bool,
+        #[arg(long, default_value_t = 6)]
+        max_chapters: usize,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -1963,6 +1971,8 @@ enum MediaCommands {
         #[arg(long, default_value_t = 0.0)]
         time_b: f64,
     },
+    /// One-shot visual pre-flight profile (bars, lighting mood, camera stability, face check & look/fit recs).
+    VisualProfile { media: PathBuf },
 }
 
 #[derive(Debug, Subcommand)]
@@ -3226,6 +3236,23 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                     report.rows,
                     report.sheet_png_path,
                     report.markdown_path
+                ),
+            )
+        }
+        TimelineCommands::AutoChapters {
+            project,
+            chapter_bar,
+            max_chapters,
+        } => {
+            let (report, _) = mutate_and_save(&project, |p| {
+                auto_generate_chapters(p, chapter_bar, max_chapters).map_err(Into::into)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Auto-chapters: {} chapters, {} markers, {} ChapterBars",
+                    report.chapters_added, report.markers_added, report.chapter_bars_added
                 ),
             )
         }
@@ -4792,6 +4819,30 @@ fn handle_media(json_mode: bool, action: MediaCommands) -> Result<()> {
                 &format!(
                     "Shot compare: diff={:.2} sim={:.3} near_dup={}",
                     rep.mean_rgb_diff, rep.similarity_0_1, rep.is_near_duplicate
+                ),
+            )
+        }
+        MediaCommands::VisualProfile { media } => {
+            let rep = probe_media_visual_profile(&media)?;
+            emit(
+                json_mode,
+                &rep,
+                &format!(
+                    "Visual profile {}: {} {} mood={} cam={} face={} fit={} look={}",
+                    rep.path,
+                    rep.aspect_label,
+                    if rep.has_pillarbox {
+                        "pillarbox"
+                    } else if rep.has_letterbox {
+                        "letterbox"
+                    } else {
+                        "fullframe"
+                    },
+                    rep.lighting_mood,
+                    rep.camera_style,
+                    rep.face_detected,
+                    rep.recommended_fit,
+                    rep.recommended_look
                 ),
             )
         }

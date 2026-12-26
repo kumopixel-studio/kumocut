@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use image::{Rgba, RgbaImage};
 use kumocut_assets::{analyze_wav, synthesize_cinema_sfx};
-use kumocut_timeline::{TimelineProject, TransitionKind};
+use kumocut_timeline::{TimelineProject, TransitionKind, VectorOverlayKind, WeChatTheme};
 
 use crate::director::DirectorGenre;
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
@@ -129,12 +129,379 @@ fn draw_text_5x7(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoChapterItem {
+    pub index: usize,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub title: String,
+    pub source_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoChaptersReport {
+    pub chapters_added: usize,
+    pub markers_added: usize,
+    pub chapter_bars_added: usize,
+    pub chapters_text: String,
+    pub chapters: Vec<AutoChapterItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisualProfileReport {
+    pub path: String,
+    pub width: u32,
+    pub height: u32,
+    pub duration_sec: f64,
+    pub aspect_label: String,
+    pub has_pillarbox: bool,
+    pub has_letterbox: bool,
+    pub recommended_crop: Option<String>,
+    pub mean_luma: f64,
+    pub contrast: f64,
+    pub motion_score: f64,
+    pub lighting_mood: String,
+    pub camera_style: String,
+    pub face_detected: bool,
+    pub recommended_fit: String,
+    pub recommended_look: String,
+}
+
+fn humanize_stem(source: &str) -> String {
+    let stem = Path::new(source)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Scene");
+    let words: Vec<String> = stem
+        .split(['_', '-'])
+        .filter(|w| {
+            !w.is_empty()
+                && !w.eq_ignore_ascii_case("cc0")
+                && !w.eq_ignore_ascii_case("mp4")
+                && !w.eq_ignore_ascii_case("final")
+        })
+        .map(|w| {
+            let mut ch = w.chars();
+            match ch.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + ch.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect();
+    let joined = if words.is_empty() {
+        stem.to_string()
+    } else {
+        words.join(" ")
+    };
+    joined.chars().take(18).collect()
+}
+
+fn fmt_mmss(sec: f64) -> String {
+    let s = sec.max(0.0).floor() as u64;
+    format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+/// Automatically derives logical act chapters from consecutive same-source runs,
+/// adding idempotent timeline markers and optional cut-aligned `ChapterBar` overlays.
+pub fn auto_generate_chapters(
+    project: &mut TimelineProject,
+    add_chapter_bar: bool,
+    max_chapters: usize,
+) -> Result<AutoChaptersReport, RenderError> {
+    let insp = project.inspect();
+    let total_dur = project.total_duration_sec();
+    if insp.video_clips.is_empty() || total_dur <= 0.1 {
+        return Ok(AutoChaptersReport {
+            chapters_added: 0,
+            markers_added: 0,
+            chapter_bars_added: 0,
+            chapters_text: String::new(),
+            chapters: Vec::new(),
+        });
+    }
+
+    // Group consecutive clips sharing the same source into acts.
+    let mut acts: Vec<(f64, f64, String)> = Vec::new();
+    for clip in &insp.video_clips {
+        if let Some(last) = acts.last_mut()
+            && last.2 == clip.source
+        {
+            last.1 = clip.timeline_end_sec;
+        } else {
+            acts.push((
+                clip.timeline_start_sec,
+                clip.timeline_end_sec,
+                clip.source.clone(),
+            ));
+        }
+    }
+
+    // Single long source -> split evenly into 3 chapters if >= 9s.
+    if acts.len() == 1 && total_dur >= 9.0 {
+        let src = acts[0].2.clone();
+        acts.clear();
+        let step = total_dur / 3.0;
+        for i in 0..3 {
+            acts.push((i as f64 * step, (i + 1) as f64 * step, src.clone()));
+        }
+    }
+
+    // Merge tiny <2.2s acts into neighbor when multiple acts exist.
+    let mut i = 0_usize;
+    while acts.len() > 1 && i < acts.len() {
+        if acts[i].1 - acts[i].0 < 2.2 {
+            let removed = acts.remove(i);
+            if i == 0 {
+                acts[0].0 = removed.0;
+            } else {
+                acts[i - 1].1 = removed.1;
+                i = i.saturating_sub(1);
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    let cap = max_chapters.clamp(2, 8);
+    while acts.len() > cap {
+        let last = acts.pop().unwrap();
+        if let Some(prev) = acts.last_mut() {
+            prev.1 = last.1;
+        }
+    }
+
+    let mut chapters: Vec<AutoChapterItem> = Vec::with_capacity(acts.len());
+    for (idx, (s, e, src)) in acts.iter().enumerate() {
+        let marker_title = project
+            .markers
+            .iter()
+            .find(|m| (m.time_sec - s).abs() <= 1.5 && !m.label.trim().is_empty())
+            .map(|m| m.label.trim().to_string());
+        let sub_title = project
+            .subtitle_track
+            .iter()
+            .find(|sub| sub.start_sec < *e && sub.end_sec > *s && !sub.text.trim().is_empty())
+            .map(|sub| {
+                sub.text
+                    .trim()
+                    .trim_end_matches(['。', '！', '？', '，', '.', '!', '?', ','])
+                    .chars()
+                    .take(12)
+                    .collect::<String>()
+            });
+        let title = marker_title
+            .or(sub_title)
+            .unwrap_or_else(|| humanize_stem(src));
+        let source_name = Path::new(src)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(src)
+            .to_string();
+        let start_sec = if idx == 0 {
+            0.0
+        } else {
+            (*s * 100.0).round() / 100.0
+        };
+        let end_sec = (*e * 100.0).round() / 100.0;
+        chapters.push(AutoChapterItem {
+            index: idx + 1,
+            start_sec,
+            end_sec,
+            title,
+            source_name,
+        });
+    }
+
+    let mut markers_added = 0_usize;
+    for ch in &chapters {
+        let exists = project
+            .markers
+            .iter()
+            .any(|m| (m.time_sec - ch.start_sec).abs() <= 1.5);
+        if !exists {
+            let t = ch.start_sec.min((total_dur - 0.1).max(0.0));
+            if project
+                .add_marker(
+                    t,
+                    ch.title.clone(),
+                    Some("#D6A35D".to_string()),
+                    "ai",
+                    Some("auto-generated chapter marker".to_string()),
+                )
+                .is_ok()
+            {
+                markers_added += 1;
+            }
+        }
+    }
+
+    let has_ch_bar = project
+        .vector_overlays
+        .iter()
+        .any(|v| matches!(v.kind, VectorOverlayKind::ChapterBar { .. }));
+    let mut chapter_bars_added = 0_usize;
+    if add_chapter_bar && !has_ch_bar && chapters.len() >= 2 {
+        let ch_titles: Vec<String> = chapters.iter().map(|c| c.title.clone()).collect();
+        let ch_y = if project.canvas.height > project.canvas.width {
+            0.08
+        } else {
+            0.06
+        };
+        let max_end = (total_dur - 0.35).max(0.5);
+        for (ci, ch) in chapters.iter().enumerate() {
+            let s = ch.start_sec.max(0.15).min(max_end - 0.4);
+            let e = ch.end_sec.min(max_end);
+            if e > s + 0.4
+                && project
+                    .add_vector_overlay(
+                        s,
+                        e,
+                        0.5,
+                        ch_y,
+                        VectorOverlayKind::ChapterBar {
+                            chapters: ch_titles.clone(),
+                            active_index: ci,
+                            accent_color: "#D6A35D".to_string(),
+                            theme: WeChatTheme::Dark,
+                        },
+                    )
+                    .is_ok()
+            {
+                chapter_bars_added += 1;
+            }
+        }
+    }
+
+    let chapters_text = chapters
+        .iter()
+        .map(|c| format!("{} {}", fmt_mmss(c.start_sec), c.title))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    Ok(AutoChaptersReport {
+        chapters_added: chapters.len(),
+        markers_added,
+        chapter_bars_added,
+        chapters_text,
+        chapters,
+    })
+}
+
+/// One-shot pre-flight visual profile combining probe metadata, `cropdetect` framing bars,
+/// `signalstats` exposure, perceptual camera motion stability, and optional YuNet face check.
+pub fn probe_media_visual_profile(media: &Path) -> Result<VisualProfileReport, RenderError> {
+    if !media.exists() {
+        return Err(RenderError::Probe(format!(
+            "media file does not exist: {}",
+            media.display()
+        )));
+    }
+    let info = probe_media(media)?;
+    let w = info.width.unwrap_or(0);
+    let h = info.height.unwrap_or(0);
+    let dur = info.duration_sec.max(0.1);
+    let bars = detect_framing_bars(media, 2.5_f64.min(dur))?;
+    let color = crate::audit::probe_clip_color_stats(media, 0.0, dur.min(4.0)).ok();
+    let hl = crate::highlight::select_best_clip_segment(media, dur.clamp(0.5, 2.0), 3, true).ok();
+
+    let mean_luma = color.as_ref().map(|c| c.y_avg).unwrap_or(100.0);
+    let contrast = hl.as_ref().map(|r| r.best.contrast).unwrap_or(0.0);
+    let motion_score = hl.as_ref().map(|r| r.best.motion).unwrap_or(0.0);
+    let face_detected = hl
+        .as_ref()
+        .is_some_and(|r| r.windows.iter().any(|win| win.face_bonus > 0.0));
+
+    let mut max_sig_diff = 0.0_f64;
+    if let Some(rep) = hl.as_ref() {
+        for i in 0..rep.windows.len() {
+            for j in (i + 1)..rep.windows.len() {
+                let a = &rep.windows[i].frame_sig;
+                let b = &rep.windows[j].frame_sig;
+                if !a.is_empty() && a.len() == b.len() {
+                    let d = crate::highlight::shot_signature_distance(a, b);
+                    if d > max_sig_diff {
+                        max_sig_diff = d;
+                    }
+                }
+            }
+        }
+    }
+
+    let ratio = w as f64 / h.max(1) as f64;
+    let aspect_label = if (1.65..=1.90).contains(&ratio) {
+        "16:9".to_string()
+    } else if (0.50..=0.62).contains(&ratio) {
+        "9:16".to_string()
+    } else if (1.25..=1.42).contains(&ratio) {
+        "4:3".to_string()
+    } else if (0.92..=1.08).contains(&ratio) {
+        "1:1".to_string()
+    } else {
+        format!("{w}x{h}")
+    };
+
+    let lighting_mood = if mean_luma < 65.0 {
+        "low_key_night"
+    } else if mean_luma < 145.0 {
+        "balanced_cinematic"
+    } else {
+        "bright_daylight"
+    };
+    let camera_style = if max_sig_diff < 16.0 && motion_score < 3.0 {
+        "static_tripod"
+    } else {
+        "dynamic_motion"
+    };
+    let recommended_fit = if h > w || bars.has_pillarbox {
+        "blur_fill"
+    } else {
+        "cover"
+    };
+    let recommended_look = if mean_luma < 65.0 {
+        "cool_night"
+    } else if mean_luma >= 145.0 {
+        "filmic"
+    } else {
+        "cinematic_warm"
+    };
+
+    Ok(VisualProfileReport {
+        path: media.to_string_lossy().to_string(),
+        width: w,
+        height: h,
+        duration_sec: (dur * 100.0).round() / 100.0,
+        aspect_label,
+        has_pillarbox: bars.has_pillarbox,
+        has_letterbox: bars.has_letterbox,
+        recommended_crop: bars.recommended_crop,
+        mean_luma: (mean_luma * 100.0).round() / 100.0,
+        contrast: (contrast * 100.0).round() / 100.0,
+        motion_score: (motion_score * 100.0).round() / 100.0,
+        lighting_mood: lighting_mood.to_string(),
+        camera_style: camera_style.to_string(),
+        face_detected,
+        recommended_fit: recommended_fit.to_string(),
+        recommended_look: recommended_look.to_string(),
+    })
+}
+
 /// Exports a dark-studio multi-shot visual storyboard PNG contact sheet and a Markdown shot-list table.
 pub fn export_project_storyboard(
     project: &TimelineProject,
     out_dir: &Path,
     cols: u32,
     tile_width: u32,
+) -> Result<StoryboardSheetReport, RenderError> {
+    export_project_storyboard_with_cover(project, out_dir, cols, tile_width, false)
+}
+
+/// Same as [`export_project_storyboard`], with optional `fit_cover` full-bleed cropping per tile.
+pub fn export_project_storyboard_with_cover(
+    project: &TimelineProject,
+    out_dir: &Path,
+    cols: u32,
+    tile_width: u32,
+    fit_cover: bool,
 ) -> Result<StoryboardSheetReport, RenderError> {
     fs::create_dir_all(out_dir)?;
     ensure_ffmpeg()?;
@@ -257,6 +624,13 @@ pub fn export_project_storyboard(
         // Decode midpoint frame
         let mid = in_sec + (out_sec - in_sec).max(0.0) * 0.5;
         let src_path = Path::new(&clip.source);
+        let scale_vf = if fit_cover {
+            format!("scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}")
+        } else {
+            format!(
+                "scale={tw}:{th}:force_original_aspect_ratio=decrease,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:color=0x0D1119"
+            )
+        };
         if src_path.exists()
             && let Ok(out) = run_command(
                 "ffmpeg",
@@ -268,9 +642,7 @@ pub fn export_project_storyboard(
                     "-i".to_string(),
                     clip.source.clone(),
                     "-vf".to_string(),
-                    format!(
-                        "scale={tw}:{th}:force_original_aspect_ratio=decrease,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:color=0x0D1119"
-                    ),
+                    scale_vf,
                     "-frames:v".to_string(),
                     "1".to_string(),
                     "-f".to_string(),
