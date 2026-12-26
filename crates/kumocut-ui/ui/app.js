@@ -73,6 +73,8 @@
     btnAuditOverlays: document.getElementById("btn-audit-overlays"),
     btnDodgeSubjects: document.getElementById("btn-dodge-subjects"),
     btnFixPhrasing: document.getElementById("btn-fix-phrasing"),
+    btnFocalKenBurns: document.getElementById("btn-focal-ken-burns"),
+    btnAuditAudioContinuity: document.getElementById("btn-audit-audio-continuity"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2512,6 +2514,42 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`字幕智能断句精修失败：${err}`, "error"); }
       finally { els.btnFixPhrasing.disabled = false; }
+    });
+
+    els.btnFocalKenBurns?.addEventListener("click", async () => {
+      els.btnFocalKenBurns.disabled = true;
+      showToast("正在计算画面视觉焦点并生成电影推拉镜关键帧…");
+      try {
+        const res = await rpc("focal_ken_burns", "POST", "/director/focal-ken-burns", {
+          max_zoom_scale: 1.08,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `焦点推拉镜：扫描 ${r.clips_scanned ?? 0} 段 · 动画 ${r.clips_animated ?? 0} 段`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`焦点电影推拉镜失败：${err}`, "error"); }
+      finally { els.btnFocalKenBurns.disabled = false; }
+    });
+
+    els.btnAuditAudioContinuity?.addEventListener("click", async () => {
+      els.btnAuditAudioContinuity.disabled = true;
+      showToast("正在体检音轨跳变、BGM 淡入淡出与口播重叠…");
+      try {
+        const res = await rpc("audit_audio_continuity", "POST", "/audit/audio-continuity", {});
+        const r = res?.report || {};
+        const msg = `音轨衔接体检：${r.continuity_score_0_100 ?? 0}/100 · 跳变 ${r.clip_gain_jumps ?? 0} · BGM淡变 ${r.bgm_fade_issues ?? 0}`;
+        if (els.mixStatus) {
+          els.mixStatus.textContent = msg;
+          els.mixStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
+      } catch (err) { showToast(`音轨衔接呼吸体检失败：${err}`, "error"); }
+      finally { els.btnAuditAudioContinuity.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

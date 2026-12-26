@@ -3807,3 +3807,123 @@ fn v2123_ui_dodge_subjects_and_fix_phrasing_endpoints() {
     assert_eq!(pc2, 200, "{prep2}");
     assert_eq!(prep2["report"]["cues_rebalanced"], 0, "{prep2}");
 }
+
+#[test]
+fn v2127_ui_focal_ken_burns_and_audio_continuity_endpoints() {
+    let dir = TempDir::new().unwrap();
+    let right_mp4 = dir.path().join("right_subject.mp4");
+    let bgm_wav = dir.path().join("bgm.wav");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x0d1520:size=640x360:r=24:d=3.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x160:r=24:d=3.0",
+            "-filter_complex",
+            "[0:v][1:v]overlay=W-w-40:(H-h)/2[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            right_mp4.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let bst = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:sample_rate=48000:d=7.0",
+            "-c:a",
+            "pcm_s16le",
+            bgm_wav.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(bst.success());
+
+    let project_path = dir.path().join("v2127_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2127_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            right_mp4.to_string_lossy().to_string(),
+            0.0,
+            3.0,
+            0.2,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            right_mp4.to_string_lossy().to_string(),
+            0.0,
+            3.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_bgm(
+            bgm_wav.to_string_lossy().to_string(),
+            0.0,
+            Some(6.0),
+            -16.0,
+            false,
+            0.0,
+            0.0,
+            None,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (kc1, krep1) = http_request(
+        &base,
+        "POST",
+        "/director/focal-ken-burns",
+        Some(&json!({ "max_zoom_scale": 1.08 }).to_string()),
+    );
+    assert_eq!(kc1, 200, "{krep1}");
+    assert_eq!(krep1["report"]["clips_animated"], 2, "{krep1}");
+    let (kc2, krep2) = http_request(&base, "POST", "/director/focal-ken-burns", Some("{}"));
+    assert_eq!(kc2, 200, "{krep2}");
+    assert_eq!(krep2["report"]["clips_animated"], 0, "{krep2}");
+
+    let (ac, arep) = http_request(&base, "POST", "/audit/audio-continuity", Some("{}"));
+    assert_eq!(ac, 200, "{arep}");
+    assert!(
+        arep["report"]["clip_gain_jumps"].as_u64().unwrap() >= 1,
+        "{arep}"
+    );
+    assert!(
+        arep["report"]["bgm_fade_issues"].as_u64().unwrap() >= 1,
+        "{arep}"
+    );
+    assert!(
+        arep["report"]["continuity_score_0_100"].as_u64().unwrap() < 90,
+        "{arep}"
+    );
+}
