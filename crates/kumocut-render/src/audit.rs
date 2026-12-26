@@ -1012,6 +1012,35 @@ pub fn audit_cut_continuity(
         ));
     }
 
+    // Duplicate source-range detection across distinct non-still video clips.
+    for i in 0..clips.len() {
+        let a = &clips[i];
+        let ext = Path::new(&a.source)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp") {
+            continue;
+        }
+        for b in &clips[(i + 1)..] {
+            if a.source != b.source {
+                continue;
+            }
+            let ov = a.out_sec.min(b.out_sec) - a.in_sec.max(b.in_sec);
+            if ov > 0.50 {
+                let fname = Path::new(&a.source)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&a.source);
+                pacing_warnings.push(format!(
+                    "duplicate source range: {} & {} overlap by {:.2}s on {}",
+                    a.id, b.id, ov, fname
+                ));
+            }
+        }
+    }
+
     // Subtitle density & overlap checks.
     let is_vertical = project.canvas.height > project.canvas.width;
     let max_units = if is_vertical { 14.0 } else { 22.0 };

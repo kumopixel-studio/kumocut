@@ -539,7 +539,9 @@ pub fn director_auto_edit(
 
     let mut cur_t = 0.0_f64;
     let mut idx = 0_usize;
-    let mut last_src_cursor = vec![0.0_f64; probed.len()];
+    let mut used_windows: Vec<Vec<(f64, f64)>> = vec![Vec::new(); probed.len()];
+    let mut hl_cache: Vec<Option<crate::highlight::HighlightSelectionReport>> =
+        vec![None; probed.len()];
     while cur_t < target_dur - 0.15 {
         let slot_rem = target_dur - cur_t;
         if (slot_rem < 0.90 || (slot_rem <= 4.80 && idx >= probed.len()))
@@ -550,24 +552,68 @@ pub fn director_auto_edit(
                 .find(|(pp, _)| pp.to_string_lossy() == prev.source)
                 .map(|(_, info)| info.duration_sec)
                 .unwrap_or(prev.out_sec);
+            let prev_len = (prev.out_sec - prev.in_sec).max(0.0);
+            let ext_rem = if opts.genre == DirectorGenre::HypeMontage {
+                slot_rem.min((5.0 - prev_len).max(0.0))
+            } else {
+                slot_rem
+            };
             if max_d <= 0.25 {
-                prev.out_sec = ((prev.out_sec + slot_rem) * 100.0).round() / 100.0;
-                break;
-            }
-            let headroom = (max_d - prev.out_sec).max(0.0);
-            if headroom >= slot_rem {
-                prev.out_sec = ((prev.out_sec + slot_rem) * 100.0).round() / 100.0;
-                break;
-            }
-            let pull = (slot_rem - headroom).min(prev.in_sec.max(0.0));
-            if headroom + pull > 0.01 {
-                prev.in_sec = ((prev.in_sec - pull).max(0.0) * 100.0).round() / 100.0;
-                prev.out_sec = (max_d * 100.0).round() / 100.0;
-                if headroom + pull >= slot_rem - 0.15 {
+                prev.out_sec = ((prev.out_sec + ext_rem) * 100.0).round() / 100.0;
+                if opts.genre == DirectorGenre::HypeMontage && prev.out_sec - prev.in_sec > 3.5 {
+                    prev.motion = ClipMotion::SlowZoomIn;
+                }
+                if ext_rem >= slot_rem - 0.15 || (ext_rem <= 0.01 && slot_rem < 0.90) {
                     break;
                 }
-                cur_t += headroom + pull;
-                continue;
+                cur_t += ext_rem;
+            } else {
+                let src_idx_opt = probed
+                    .iter()
+                    .position(|(pp, _)| pp.to_string_lossy() == prev.source);
+                let mut safe_min_in = 0.0_f64;
+                let mut safe_max_out = max_d;
+                if let Some(si) = src_idx_opt
+                    && used_windows[si].len() > 1
+                {
+                    let prev_count = used_windows[si].len() - 1;
+                    for &(us, ue) in &used_windows[si][..prev_count] {
+                        if ue <= prev.in_sec + 0.01 {
+                            safe_min_in = safe_min_in.max((ue + 0.25).min(prev.in_sec));
+                        }
+                        if us >= prev.out_sec - 0.01 {
+                            safe_max_out = safe_max_out.min((us - 0.25).max(prev.out_sec));
+                        }
+                    }
+                }
+                let headroom = (safe_max_out - prev.out_sec).max(0.0);
+                let add_out = headroom.min(ext_rem);
+                let pull = (ext_rem - add_out)
+                    .max(0.0)
+                    .min((prev.in_sec - safe_min_in).max(0.0));
+                let added = add_out + pull;
+                if added > 0.01 {
+                    prev.in_sec = ((prev.in_sec - pull).max(safe_min_in) * 100.0).round() / 100.0;
+                    prev.out_sec =
+                        ((prev.out_sec + add_out).min(safe_max_out) * 100.0).round() / 100.0;
+                    if let Some(si) = src_idx_opt
+                        && let Some(last_w) = used_windows[si].last_mut()
+                    {
+                        *last_w = (prev.in_sec, prev.out_sec);
+                    }
+                    if opts.genre == DirectorGenre::HypeMontage && prev.out_sec - prev.in_sec > 3.5
+                    {
+                        prev.motion = ClipMotion::SlowZoomIn;
+                    }
+                    if added >= slot_rem - 0.15 {
+                        break;
+                    }
+                    cur_t += added;
+                    continue;
+                }
+                if slot_rem < 0.90 {
+                    break;
+                }
             }
         }
         let chosen_idx = semantic_plan
@@ -624,26 +670,75 @@ pub fn director_auto_edit(
             (0.0, shot_len.max(1.0))
         } else {
             let max_d = info.duration_sec.max(0.5);
-            let safe_start = last_src_cursor[chosen_idx];
-            let start = if safe_start + 1.2 < max_d {
-                safe_start
-            } else {
-                0.0
+            shot_len = shot_len.min(max_d);
+            if hl_cache[chosen_idx].is_none() && info.duration_sec > shot_len * 2.0 {
+                hl_cache[chosen_idx] =
+                    crate::highlight::select_best_clip_segment(p, shot_len, 8, false).ok();
+            }
+            let used = &used_windows[chosen_idx];
+            let min_sep = (max_d * 0.15).clamp(3.0, 18.0).min(max_d * 0.25);
+            let is_distinct = |cand_s: f64, require_sep: bool| -> bool {
+                let cand_e = (cand_s + shot_len).min(max_d);
+                used.iter().all(|&(us, ue)| {
+                    let pad = if require_sep { 0.5 } else { 0.25 };
+                    let no_overlap = cand_e + pad <= us || cand_s >= ue + pad;
+                    let far_enough = !require_sep || (cand_s - us).abs() >= min_sep;
+                    no_overlap && far_enough
+                })
             };
-            let picked_start = if start == 0.0
-                && info.duration_sec > shot_len * 2.5
-                && let Ok(hl) = crate::highlight::select_best_clip_segment(p, shot_len, 5, false)
-            {
-                hl.best.start_sec.min((max_d - shot_len).max(0.0))
+
+            let picked_start = if used.is_empty() {
+                hl_cache[chosen_idx]
+                    .as_ref()
+                    .map(|hl| hl.best.start_sec.min((max_d - shot_len).max(0.0)))
+                    .unwrap_or(0.0)
             } else {
-                start
+                let mut sorted_cands: Vec<&crate::highlight::HighlightWindow> = hl_cache
+                    [chosen_idx]
+                    .as_ref()
+                    .map(|hl| hl.windows.iter().collect())
+                    .unwrap_or_default();
+                sorted_cands.sort_by(|a, b| b.total_score.total_cmp(&a.total_score));
+
+                sorted_cands
+                    .iter()
+                    .map(|w| w.start_sec.min((max_d - shot_len).max(0.0)))
+                    .find(|&cs| is_distinct(cs, true))
+                    .or_else(|| {
+                        sorted_cands
+                            .iter()
+                            .map(|w| w.start_sec.min((max_d - shot_len).max(0.0)))
+                            .find(|&cs| is_distinct(cs, false))
+                    })
+                    .or_else(|| {
+                        let mut sorted_used = used.clone();
+                        sorted_used.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        let mut best_gap: Option<(f64, f64)> = None;
+                        let mut g_cursor = 0.0_f64;
+                        for &(us, ue) in &sorted_used {
+                            if us - g_cursor >= shot_len
+                                && best_gap.is_none_or(|(ba, bb)| us - g_cursor > bb - ba)
+                            {
+                                best_gap = Some((g_cursor, us));
+                            }
+                            g_cursor = g_cursor.max(ue);
+                        }
+                        if max_d - g_cursor >= shot_len
+                            && best_gap.is_none_or(|(ba, bb)| max_d - g_cursor > bb - ba)
+                        {
+                            best_gap = Some((g_cursor, max_d));
+                        }
+                        best_gap.map(|(a, b)| a + (b - a - shot_len) * 0.35)
+                    })
+                    .unwrap_or(0.0)
             };
-            shot_len = shot_len.min((max_d - picked_start).max(0.5));
-            last_src_cursor[chosen_idx] = picked_start + shot_len;
-            (picked_start, (picked_start + shot_len).min(max_d))
+            let picked_end = (picked_start + shot_len).min(max_d);
+            used_windows[chosen_idx].push((picked_start, picked_end));
+            (picked_start, picked_end)
         };
 
         let motion = match opts.genre {
+            DirectorGenre::HypeMontage if out_s - in_s > 3.5 => ClipMotion::SlowZoomIn,
             DirectorGenre::HypeMontage => ClipMotion::None,
             DirectorGenre::ShortDrama if idx.is_multiple_of(2) => ClipMotion::Handheld,
             _ if idx.is_multiple_of(2) => ClipMotion::SlowZoomIn,

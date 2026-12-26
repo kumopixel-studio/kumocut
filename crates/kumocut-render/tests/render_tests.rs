@@ -5936,3 +5936,112 @@ fn v2038_social_gif_webp_export_and_brand_kit() {
     let gate = evaluate_quality_gate(&proj, None, 0).unwrap();
     assert_eq!(gate.score_0_100, 100, "expected 100/100, got {:?}", gate);
 }
+
+#[test]
+fn v2041_director_multipass_distinct_windows_and_duplicate_audit() {
+    use kumocut_render::{
+        DirectorAutoEditOptions, DirectorGenre, audit_cut_continuity, director_auto_edit,
+        evaluate_quality_gate,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("long_diverse.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=24.0:size=640x360:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=24.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        src.to_str().unwrap(),
+    ]);
+
+    let opts = DirectorAutoEditOptions {
+        project_name: "diverse_hype".into(),
+        genre: DirectorGenre::HypeMontage,
+        media_paths: vec![src.clone()],
+        media_descriptions: vec![],
+        voice_text: None,
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: None,
+        subtitle_author: None,
+        chapters: vec![],
+        quote_highlight: None,
+        target_duration_sec: Some(14.0),
+        work_dir: dir.path().join("work"),
+        allow_offline_tts: true,
+    };
+    let (proj, _) = director_auto_edit(&opts).unwrap();
+    assert!(proj.video_track.len() >= 3);
+    for i in 0..proj.video_track.len() {
+        for j in (i + 1)..proj.video_track.len() {
+            let a = &proj.video_track[i];
+            let b = &proj.video_track[j];
+            let ov = a.out_sec.min(b.out_sec) - a.in_sec.max(b.in_sec);
+            assert!(
+                ov <= 0.50,
+                "expected distinct windows for {} ({:.2}-{:.2}) & {} ({:.2}-{:.2}), ov={ov:.2}",
+                a.id,
+                a.in_sec,
+                a.out_sec,
+                b.id,
+                b.in_sec,
+                b.out_sec
+            );
+        }
+    }
+    let clean_audit = audit_cut_continuity(&proj, None).unwrap();
+    assert!(
+        !clean_audit
+            .pacing_warnings
+            .iter()
+            .any(|w| w.contains("duplicate source range")),
+        "unexpected duplicate warnings: {:?}",
+        clean_audit.pacing_warnings
+    );
+
+    // Explicit duplicate range triggers both audit_cut_continuity and evaluate_quality_gate (93/100)
+    let mut dup = TimelineProject::new_with_preset("dup_check", ProjectPreset::Landscape16x9);
+    dup.add_video_clip(
+        src.to_string_lossy().to_string(),
+        2.0,
+        5.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    dup.add_video_clip(
+        src.to_string_lossy().to_string(),
+        2.0,
+        5.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let dup_audit = audit_cut_continuity(&dup, None).unwrap();
+    assert!(
+        dup_audit
+            .pacing_warnings
+            .iter()
+            .any(|w| w.contains("duplicate source range"))
+    );
+    let gate = evaluate_quality_gate(&dup, None, 0).unwrap();
+    assert_eq!(gate.score_0_100, 93, "expected 93/100, got {:?}", gate);
+}
