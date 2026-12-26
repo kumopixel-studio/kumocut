@@ -924,7 +924,7 @@ enum TimelineCommands {
     /// Add smooth breathing-room VolumeDb ducking keyframes on native clip ambience under active speech.
     DuckAmbience {
         project: PathBuf,
-        #[arg(long, default_value_t = -7.5)]
+        #[arg(long, default_value_t = -7.5, allow_hyphen_values = true)]
         duck_db: f64,
         #[arg(long, default_value_t = 0.85)]
         min_breath_sec: f64,

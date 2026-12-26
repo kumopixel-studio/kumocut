@@ -6613,12 +6613,12 @@ fn v2054_auto_chapters_and_visual_profile() {
 fn v2057_overlay_collision_audit_resolve_and_storyboard_parity() {
     use kumocut_render::{
         BrandKitOptions, DirectorGenre, apply_brand_kit, audit_cut_continuity,
-        auto_fix_quality_gate, auto_generate_chapters, evaluate_quality_gate,
-        export_project_storyboard,
+        auto_fix_quality_gate, auto_generate_chapters, clamp_tracks_to_timeline_duration,
+        evaluate_quality_gate, export_project_storyboard,
     };
     use kumocut_timeline::{
-        FitMode, ProjectPreset, SubtitlePosition, SubtitleStyle, TimelineProject, TransitionKind,
-        VectorOverlayKind, WeChatTheme,
+        EffectKind, FitMode, ProjectPreset, SubtitlePosition, SubtitleStyle, TimelineProject,
+        TransitionKind, VectorOverlayKind, WeChatTheme,
     };
 
     let tmp = TempDir::new().unwrap();
@@ -6728,10 +6728,22 @@ fn v2057_overlay_collision_audit_resolve_and_storyboard_parity() {
     let bk_gate = evaluate_quality_gate(&bk_proj, None, 0).unwrap();
     assert_eq!(bk_gate.score_0_100, 100, "bk_gate={bk_gate:?}");
 
-    // 3. Storyboard picks max-overlap subtitle across a crossfade boundary.
+    // 3. Storyboard picks max-overlap subtitle across a crossfade boundary + FadeOut auto-clamp.
+    bk_proj
+        .add_effect(EffectKind::FadeOut { duration_sec: 1.0 }, 7.0)
+        .unwrap();
     bk_proj
         .add_transition(0, TransitionKind::Crossfade, 0.45)
         .unwrap();
+    clamp_tracks_to_timeline_duration(&mut bk_proj);
+    let new_total = bk_proj.total_duration_sec();
+    assert!(
+        bk_proj.effects[0].start_sec <= new_total - 0.9,
+        "expected FadeOut clamped cleanly before end: fx={:?}, total={new_total}",
+        bk_proj.effects[0]
+    );
+    let fx_gate = evaluate_quality_gate(&bk_proj, None, 0).unwrap();
+    assert_eq!(fx_gate.score_0_100, 100, "fx_gate={fx_gate:?}");
     bk_proj
         .add_subtitle(
             0.3,

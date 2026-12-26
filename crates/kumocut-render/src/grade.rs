@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use kumocut_timeline::{
-    CinemaLook, CinemaStyleConfig, ClipMotion, DocuEditMode, IssueSeverity, LutConfig,
+    CinemaLook, CinemaStyleConfig, ClipMotion, DocuEditMode, EffectKind, IssueSeverity, LutConfig,
     SubtitleAnimation, SubtitleStyle, TimelineProject, TransitionKind, VectorOverlayItem,
     VectorOverlayKind, normalize_subtitles, validate_project,
 };
@@ -391,6 +391,24 @@ pub fn clamp_tracks_to_timeline_duration(project: &mut TimelineProject) -> usize
         {
             b.end_sec = Some(total_r);
             fixed += 1;
+        }
+    }
+    for fx in &mut project.effects {
+        match &mut fx.kind {
+            EffectKind::FadeOut { duration_sec } => {
+                let eff_dur = (*duration_sec).min(total_dur * 0.4);
+                let target_start = ((total_dur - eff_dur).max(0.0) * 100.0).round() / 100.0;
+                if fx.start_sec > target_start + 0.05 || fx.start_sec >= total_dur - 0.05 {
+                    fx.start_sec = target_start;
+                    fixed += 1;
+                }
+            }
+            _ => {
+                if fx.start_sec >= total_dur - 0.05 {
+                    fx.start_sec = ((total_dur - 0.25).max(0.0) * 100.0).round() / 100.0;
+                    fixed += 1;
+                }
+            }
         }
     }
     let norm = normalize_subtitles(project, 0.02, 0.0);
