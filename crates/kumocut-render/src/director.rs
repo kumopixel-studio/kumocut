@@ -1370,6 +1370,31 @@ pub fn director_auto_edit(
             .sort_by(|a, b| a.in_sec.total_cmp(&b.in_sec));
     }
 
+    if chronological_montage && project.video_track.len() >= 2 {
+        let mut r_start = 0_usize;
+        while r_start < project.video_track.len() {
+            let src = project.video_track[r_start].source.clone();
+            let mut r_end = r_start + 1;
+            while r_end < project.video_track.len() && project.video_track[r_end].source == src {
+                r_end += 1;
+            }
+            if r_end - r_start >= 2 {
+                let mut windows: Vec<(f64, f64)> = project.video_track[r_start..r_end]
+                    .iter()
+                    .map(|c| (c.in_sec, c.out_sec))
+                    .collect();
+                windows.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for (clip, (in_s, out_s)) in
+                    project.video_track[r_start..r_end].iter_mut().zip(windows)
+                {
+                    clip.in_sec = in_s;
+                    clip.out_sec = out_s;
+                }
+            }
+            r_start = r_end;
+        }
+    }
+
     if opts.genre == DirectorGenre::ShortDrama && vo_dur_opt.is_none() {
         let _ = crate::social::snap_dialogue_cuts_to_silence(&mut project, -34.0, 0.18, 0.90);
     }
@@ -2413,6 +2438,17 @@ pub fn director_master_finish(
     let mut pacing_clips_adjusted = 0_usize;
     let mut cliffhanger_heartbeat_added = false;
 
+    // 0.5. Clean ASR artifacts & nudge non-word-timed subtitle starts to speech onsets
+    if !project.subtitle_track.is_empty()
+        && let Ok(sp) = crate::social::polish_subtitles(project, &[], true)
+        && (sp.text_cleaned > 0 || sp.timing_nudged > 0)
+    {
+        steps_applied.push(format!(
+            "polished subtitles (cleaned={}, nudged={})",
+            sp.text_cleaned, sp.timing_nudged
+        ));
+    }
+
     // 1. Subtitle keyword emphasis
     if !project.subtitle_track.is_empty() {
         let er = crate::social::emphasize_subtitle_keywords(project, genre, &[]);
@@ -2431,6 +2467,14 @@ pub fn director_master_finish(
         if safe_zones_adjusted > 0 {
             steps_applied.push(format!(
                 "adjusted {safe_zones_adjusted} overlay safe zone(s)"
+            ));
+        }
+        // 2.5. Snap editorial cards to nearby shot cuts before tactile SFX spotting
+        let os = crate::social::snap_overlays_to_cuts(project, 2.6);
+        if os.overlays_snapped > 0 {
+            steps_applied.push(format!(
+                "snapped {} overlay(s) to cut boundaries",
+                os.overlays_snapped
             ));
         }
     }
@@ -2481,7 +2525,7 @@ pub fn director_master_finish(
                         0.0,
                         0.0,
                         None,
-                        -21.0,
+                        -18.5,
                         None,
                     )
                     .is_ok()

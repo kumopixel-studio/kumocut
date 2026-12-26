@@ -9298,3 +9298,233 @@ fn v2097_master_finish_publish_readiness_short_final_act_and_vo_breath() {
             .any(|k| k.property == KeyframeProperty::Scale)
     }));
 }
+
+#[test]
+fn v2101_overlay_cut_snap_subtitle_polish_and_intra_act_sort() {
+    use kumocut_render::{
+        DirectorAutoEditOptions, DirectorGenre, director_auto_edit, director_master_finish,
+        polish_subtitles, snap_overlays_to_cuts, spot_vector_sfx,
+    };
+    use kumocut_timeline::VectorOverlayKind;
+
+    let tmp = TempDir::new().unwrap();
+    // 1. Two distinct clips (c0, c1) + one 12s clip with 3 colored scenes for intra-act ordering
+    let c0 = tmp.path().join("c0.mp4");
+    let c1 = tmp.path().join("c1.mp4");
+    let c2 = tmp.path().join("c2.mp4");
+    for (p, col) in [(&c0, "0xB02222"), (&c1, "0x1C48B0"), (&c2, "0x1E7838")] {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={col}:size=320x180:rate=24:duration=12.0"),
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=12.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    }
+    // Verify HypeMontage contiguous same-source runs are sorted ascending by in_sec
+    let (hp, _) = director_auto_edit(&DirectorAutoEditOptions {
+        project_name: "v2101_intra".to_string(),
+        genre: DirectorGenre::HypeMontage,
+        media_paths: vec![c0.clone(), c1.clone(), c2.clone()],
+        media_descriptions: Vec::new(),
+        voice_text: None,
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: None,
+        subtitle_author: None,
+        chapters: Vec::new(),
+        quote_highlight: None,
+        target_duration_sec: Some(18.0),
+        work_dir: tmp.path().join("hw"),
+        allow_offline_tts: false,
+    })
+    .unwrap();
+    for win in hp.video_track.windows(2) {
+        if win[0].source == win[1].source {
+            assert!(
+                win[0].in_sec <= win[1].in_sec,
+                "intra-act in_sec must be ascending: {} -> {}",
+                win[0].in_sec,
+                win[1].in_sec
+            );
+        }
+    }
+
+    // 2. snap_overlays_to_cuts: leading snap + trailing trim + coupled SFX realign + idempotency
+    let mut op = TimelineProject::new_with_preset("v2101_snap", ProjectPreset::Landscape16x9);
+    op.add_video_clip(
+        c0.to_string_lossy().to_string(),
+        0.0,
+        4.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    op.add_video_clip(
+        c1.to_string_lossy().to_string(),
+        0.0,
+        4.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    op.add_video_clip(
+        c2.to_string_lossy().to_string(),
+        0.0,
+        4.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    // Overhanging InfoCard inside shot 0 crossing cut@4.0s into shot 1
+    let ic_id = op
+        .add_vector_overlay(
+            1.0,
+            5.2,
+            0.25,
+            0.25,
+            VectorOverlayKind::InfoCard {
+                heading: "Card".to_string(),
+                body: "Trim me".to_string(),
+                badge: None,
+                accent_color: "#F59E0B".to_string(),
+            },
+        )
+        .unwrap();
+    // Leading LocationStamp starting 0.45s before cut@8.0s
+    let ls_id = op
+        .add_vector_overlay(
+            7.55,
+            10.5,
+            0.1,
+            0.1,
+            VectorOverlayKind::LocationStamp {
+                location: "Tokyo".to_string(),
+                detail: "".to_string(),
+                coords_or_time: None,
+                accent_color: "#F59E0B".to_string(),
+            },
+        )
+        .unwrap();
+    let sfx_dir = tmp.path().join("sfx2101");
+    spot_vector_sfx(&mut op, &sfx_dir, None, 0.5).unwrap();
+
+    let sr1 = snap_overlays_to_cuts(&mut op, 2.6);
+    assert_eq!(sr1.overlays_snapped, 2, "{sr1:?}");
+    assert_eq!(sr1.sfx_realigned, 1, "{sr1:?}");
+    let ic = op.vector_overlays.iter().find(|v| v.id == ic_id).unwrap();
+    assert!((ic.end_sec - 3.92).abs() < 0.02, "{ic:?}");
+    let ls = op.vector_overlays.iter().find(|v| v.id == ls_id).unwrap();
+    assert!((ls.start_sec - 8.12).abs() < 0.02, "{ls:?}");
+    let sr2 = snap_overlays_to_cuts(&mut op, 2.6);
+    assert_eq!(sr2.overlays_snapped, 0, "must be idempotent: {sr2:?}");
+
+    // 3. polish_subtitles: Trad->Simp, glossary replace, real silence->tone onset nudge
+    let sil_clip = tmp.path().join("sil_tone.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x111827:size=320x180:rate=24:duration=8.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=44100:cl=stereo:d=1.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=7.0",
+        "-filter_complex",
+        "[1:a][2:a]concat=n=2:v=0:a=1[a]",
+        "-map",
+        "0:v",
+        "-map",
+        "[a]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        sil_clip.to_str().unwrap(),
+    ]);
+    let mut subp = TimelineProject::new_with_preset("v2101_sub", ProjectPreset::ShortDrama9x16);
+    subp.add_video_clip(
+        sil_clip.to_string_lossy().to_string(),
+        0.0,
+        8.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    subp.add_subtitle(
+        0.2,
+        2.5,
+        "這口關",
+        kumocut_timeline::SubtitleStyle::Punch,
+        kumocut_timeline::SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    subp.add_subtitle(
+        2.45,
+        4.2,
+        "扶起来",
+        kumocut_timeline::SubtitleStyle::Punch,
+        kumocut_timeline::SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    let glossary = vec![
+        ("这口关".to_string(), "这口棺".to_string()),
+        ("扶起来".to_string(), "娘子".to_string()),
+    ];
+    let pr = polish_subtitles(&mut subp, &glossary, true).unwrap();
+    assert_eq!(pr.text_cleaned, 1, "{pr:?}");
+    assert_eq!(pr.glossary_replacements, 2, "{pr:?}");
+    assert_eq!(pr.timing_nudged, 1, "{pr:?}");
+    assert_eq!(subp.subtitle_track[0].text, "这口棺");
+    assert_eq!(subp.subtitle_track[1].text, "娘子");
+    assert!(
+        subp.subtitle_track[0].start_sec >= 0.85,
+        "{:?}",
+        subp.subtitle_track[0]
+    );
+    assert!(
+        subp.subtitle_track[0].end_sec + 0.019 <= subp.subtitle_track[1].start_sec,
+        "{:?}",
+        subp.subtitle_track
+    );
+
+    // 4. ShortDrama heartbeat volume bumped to -18.5 dB
+    let mf = director_master_finish(&mut subp, DirectorGenre::ShortDrama, &sfx_dir).unwrap();
+    assert!(mf.cliffhanger_heartbeat_added, "{mf:?}");
+    let hb = subp
+        .sfx_track
+        .iter()
+        .find(|s| s.source.contains("sfx_cinema_heartbeat"))
+        .unwrap();
+    assert!((hb.volume_db - (-18.5)).abs() < 0.01, "{hb:?}");
+}

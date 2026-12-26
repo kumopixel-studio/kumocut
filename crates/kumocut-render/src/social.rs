@@ -4186,3 +4186,352 @@ pub fn shape_pacing_curve(
         items,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayCutSnapItem {
+    pub overlay_id: String,
+    pub kind: String,
+    pub old_start_sec: f64,
+    pub old_end_sec: f64,
+    pub new_start_sec: f64,
+    pub new_end_sec: f64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayCutSnapReport {
+    pub overlays_scanned: usize,
+    pub overlays_snapped: usize,
+    pub sfx_realigned: usize,
+    pub items: Vec<OverlayCutSnapItem>,
+}
+
+/// Idempotently snaps editorial vector overlays to nearby shot cuts so cards don't awkwardly
+/// overhang across contrasting scene changes, and re-aligns coupled tactile vector SFX.
+pub fn snap_overlays_to_cuts(
+    project: &mut TimelineProject,
+    max_snap_sec: f64,
+) -> OverlayCutSnapReport {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let max_snap = max_snap_sec.clamp(0.4, 4.0);
+    let min_dur = 1.8_f64;
+
+    let clips: Vec<(f64, f64, String)> = project
+        .inspect()
+        .video_clips
+        .into_iter()
+        .map(|c| (c.timeline_start_sec, c.timeline_end_sec, c.source))
+        .collect();
+    if clips.len() < 2 || project.vector_overlays.is_empty() {
+        return OverlayCutSnapReport {
+            overlays_scanned: project.vector_overlays.len(),
+            overlays_snapped: 0,
+            sfx_realigned: 0,
+            items: Vec::new(),
+        };
+    }
+
+    let mut cut_boundaries: Vec<(f64, bool)> = Vec::new();
+    for i in 0..(clips.len() - 1) {
+        let diff_src = clips[i].2 != clips[i + 1].2;
+        cut_boundaries.push((clips[i].1, diff_src));
+    }
+
+    let mut overlays_scanned = 0_usize;
+    let mut sfx_realigned = 0_usize;
+    let mut items = Vec::new();
+
+    for ov in &mut project.vector_overlays {
+        let kind_name = match &ov.kind {
+            VectorOverlayKind::InfoCard { .. } => "info_card",
+            VectorOverlayKind::LowerThird { .. } => "lower_third",
+            VectorOverlayKind::StatCallout { .. } => "stat_callout",
+            VectorOverlayKind::QuoteCard { .. } => "quote_card",
+            VectorOverlayKind::LocationStamp { .. } => "location_stamp",
+            VectorOverlayKind::CompareLabel { .. } => "compare_label",
+            VectorOverlayKind::CalloutPointer { .. } => "callout_pointer",
+            VectorOverlayKind::HighlightBox { .. } => "highlight_box",
+            VectorOverlayKind::CharacterNameplate { .. } => "character_nameplate",
+            VectorOverlayKind::WeChatPopup { .. } => "wechat_popup",
+            _ => continue,
+        };
+        overlays_scanned += 1;
+        let old_s = ov.start_sec;
+        let old_e = ov.end_sec;
+        let mut new_s = old_s;
+        let mut new_e = old_e;
+        let mut reasons = Vec::new();
+
+        // 1. Leading-cut snap: card starts 0.12..=0.85s BEFORE a source-change cut
+        for &(cut_t, diff_src) in &cut_boundaries {
+            if !diff_src {
+                continue;
+            }
+            let lead_gap = cut_t - new_s;
+            let cand_s = r2(cut_t + 0.12);
+            if (0.12..=0.85).contains(&lead_gap) && new_e - cand_s >= min_dur {
+                new_s = cand_s;
+                reasons.push(format!("lead_snap@{cut_t:.2}s"));
+                break;
+            }
+        }
+
+        // 2. Trailing-cut trim: card overhangs shot[i] into a different-source shot by 0.15..=max_snap
+        if let Some(shot_idx) = clips
+            .iter()
+            .position(|(cs, ce, _)| new_s >= *cs - 0.05 && new_s < *ce - 0.05)
+            && shot_idx + 1 < clips.len()
+            && clips[shot_idx].2 != clips[shot_idx + 1].2
+        {
+            let cut_t = clips[shot_idx].1;
+            let overhang = new_e - cut_t;
+            let cand_e = r2(cut_t - 0.08);
+            if overhang >= 0.15 && overhang <= max_snap && cand_e - new_s >= min_dur {
+                new_e = cand_e;
+                reasons.push(format!("trail_trim@{cut_t:.2}s"));
+            }
+        }
+
+        if (new_s - old_s).abs() > 0.02 || (new_e - old_e).abs() > 0.02 {
+            ov.start_sec = new_s;
+            ov.end_sec = new_e;
+            // Re-align coupled tactile vector SFX when overlay start moved
+            if (new_s - old_s).abs() > 0.05 {
+                for sfx in &mut project.sfx_track {
+                    let is_vsfx = sfx.source.contains("sfx_cinema_whoosh_soft")
+                        || sfx.source.contains("sfx_whoosh_01")
+                        || sfx.source.contains("sfx_ui_ping_01");
+                    if is_vsfx && (sfx.at_sec - old_s).abs() <= 0.12 {
+                        sfx.at_sec = new_s;
+                        sfx_realigned += 1;
+                    }
+                }
+            }
+            items.push(OverlayCutSnapItem {
+                overlay_id: ov.id.clone(),
+                kind: kind_name.to_string(),
+                old_start_sec: old_s,
+                old_end_sec: old_e,
+                new_start_sec: new_s,
+                new_end_sec: new_e,
+                reason: reasons.join("+"),
+            });
+        }
+    }
+
+    let overlays_snapped = items.len();
+    OverlayCutSnapReport {
+        overlays_scanned,
+        overlays_snapped,
+        sfx_realigned,
+        items,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitlePolishItem {
+    pub subtitle_id: String,
+    pub old_text: String,
+    pub new_text: String,
+    pub start_delta_sec: f64,
+    pub end_delta_sec: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitlePolishReport {
+    pub subtitles_scanned: usize,
+    pub text_cleaned: usize,
+    pub glossary_replacements: usize,
+    pub timing_nudged: usize,
+    pub clamped_short_or_overlap: usize,
+    pub items: Vec<SubtitlePolishItem>,
+}
+
+/// Cleans subtitle text (Traditional->Simplified + stutter trimming), applies optional user/agent
+/// glossary replacements (preserving `**keyword**` markers), nudges non-word-timed subtitle starts
+/// to nearby acoustic speech onsets, and enforces strict non-overlapping monotonic bounds.
+pub fn polish_subtitles(
+    project: &mut TimelineProject,
+    glossary: &[(String, String)],
+    align_to_speech: bool,
+) -> Result<SubtitlePolishReport, RenderError> {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let total_dur = project.total_duration_sec();
+    let subtitles_scanned = project.subtitle_track.len();
+    if subtitles_scanned == 0 {
+        return Ok(SubtitlePolishReport {
+            subtitles_scanned: 0,
+            text_cleaned: 0,
+            glossary_replacements: 0,
+            timing_nudged: 0,
+            clamped_short_or_overlap: 0,
+            items: Vec::new(),
+        });
+    }
+
+    // Step B data: build timeline speech intervals once per unique source path
+    let mut speech_intervals: Vec<(f64, f64)> = Vec::new();
+    if align_to_speech {
+        let mut cache: std::collections::HashMap<String, Vec<(f64, f64)>> =
+            std::collections::HashMap::new();
+        let mut probe_speech = |src: &str| -> Vec<(f64, f64)> {
+            if let Some(v) = cache.get(src) {
+                return v.clone();
+            }
+            let segs = crate::autocut::detect_silence_gaps(Path::new(src), -35.0, 0.25, 0.04)
+                .map(|r| {
+                    r.speech_segments
+                        .into_iter()
+                        .map(|s| (s.start_sec, s.end_sec))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            cache.insert(src.to_string(), segs.clone());
+            segs
+        };
+
+        let clips = project.inspect().video_clips;
+        for (vc, raw_clip) in clips.iter().zip(project.video_track.iter()) {
+            if raw_clip.mute || raw_clip.volume <= 0.05 {
+                continue;
+            }
+            let spd = raw_clip.speed.max(0.1);
+            for (ss, se) in probe_speech(&raw_clip.source) {
+                let ov_s = ss.max(raw_clip.in_sec);
+                let ov_e = se.min(raw_clip.out_sec);
+                if ov_e > ov_s + 0.05 {
+                    let tl_s = vc.timeline_start_sec + (ov_s - raw_clip.in_sec) / spd;
+                    let tl_e = vc.timeline_start_sec + (ov_e - raw_clip.in_sec) / spd;
+                    speech_intervals.push((tl_s, tl_e));
+                }
+            }
+        }
+        for bed in &project.audio_beds {
+            if bed.kind != AudioBedKind::Voiceover {
+                continue;
+            }
+            let b_end = bed.end_sec.unwrap_or(total_dur).min(total_dur);
+            let span = (b_end - bed.start_sec).max(0.0);
+            if span <= 0.05 {
+                continue;
+            }
+            let s_in = bed.source_in_sec.max(0.0);
+            let s_out = s_in + span;
+            for (ss, se) in probe_speech(&bed.source) {
+                let ov_s = ss.max(s_in);
+                let ov_e = se.min(s_out);
+                if ov_e > ov_s + 0.05 {
+                    speech_intervals
+                        .push((bed.start_sec + (ov_s - s_in), bed.start_sec + (ov_e - s_in)));
+                }
+            }
+        }
+        speech_intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+
+    let mut text_cleaned = 0_usize;
+    let mut glossary_replacements = 0_usize;
+    let mut timing_nudged = 0_usize;
+    let mut clamped_short_or_overlap = 0_usize;
+    let mut items = Vec::new();
+
+    for sub in &mut project.subtitle_track {
+        let old_text = sub.text.clone();
+        let old_s = sub.start_sec;
+        let old_e = sub.end_sec;
+
+        // Step A: Clean Chinese ASR artifacts while preserving `**keyword**` markers
+        let cleaned = crate::asr::clean_chinese_asr_text(&sub.text);
+        if cleaned != sub.text {
+            sub.text = cleaned;
+            text_cleaned += 1;
+        }
+        for (from, to) in glossary {
+            if !from.is_empty() && sub.text.contains(from.as_str()) {
+                sub.text = sub.text.replace(from.as_str(), to.as_str());
+                glossary_replacements += 1;
+            }
+            if !from.is_empty() {
+                for w in &mut sub.words {
+                    if w.text.contains(from.as_str()) {
+                        w.text = w.text.replace(from.as_str(), to.as_str());
+                    }
+                }
+            }
+        }
+
+        // Step B: Acoustic speech-onset nudge ONLY when word-level timestamps are absent
+        if align_to_speech && sub.words.is_empty() && !speech_intervals.is_empty() {
+            let inside = speech_intervals
+                .iter()
+                .any(|&(ss, se)| sub.start_sec >= ss - 0.12 && sub.start_sec <= se);
+            if !inside
+                && let Some(&(on_t, _)) = speech_intervals
+                    .iter()
+                    .find(|&&(ss, _)| ss >= sub.start_sec + 0.28 && ss <= sub.start_sec + 1.40)
+            {
+                let cand_s = r2((on_t - 0.08).max(sub.start_sec));
+                if sub.end_sec - cand_s >= 0.65 && (cand_s - sub.start_sec).abs() > 0.02 {
+                    sub.start_sec = cand_s;
+                    timing_nudged += 1;
+                }
+            }
+        }
+
+        if sub.text != old_text
+            || (sub.start_sec - old_s).abs() > 0.01
+            || (sub.end_sec - old_e).abs() > 0.01
+        {
+            items.push(SubtitlePolishItem {
+                subtitle_id: sub.id.clone(),
+                old_text,
+                new_text: sub.text.clone(),
+                start_delta_sec: r2(sub.start_sec - old_s),
+                end_delta_sec: r2(sub.end_sec - old_e),
+            });
+        }
+    }
+
+    // Step C: Enforce strict monotonic non-overlapping bounds
+    project
+        .subtitle_track
+        .sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    for i in 0..project.subtitle_track.len() {
+        let mut changed = false;
+        if total_dur > 0.3 && project.subtitle_track[i].end_sec > total_dur {
+            project.subtitle_track[i].end_sec = r2(total_dur);
+            changed = true;
+        }
+        if i + 1 < project.subtitle_track.len() {
+            let next_start = project.subtitle_track[i + 1].start_sec;
+            if project.subtitle_track[i].end_sec + 0.02 > next_start {
+                let capped = r2((next_start - 0.02).max(project.subtitle_track[i].start_sec + 0.2));
+                if capped < project.subtitle_track[i].end_sec {
+                    project.subtitle_track[i].end_sec = capped;
+                    changed = true;
+                }
+                if project.subtitle_track[i + 1].start_sec
+                    < project.subtitle_track[i].end_sec + 0.02
+                {
+                    let new_ns = r2(project.subtitle_track[i].end_sec + 0.02);
+                    if new_ns < project.subtitle_track[i + 1].end_sec - 0.15 {
+                        project.subtitle_track[i + 1].start_sec = new_ns;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            clamped_short_or_overlap += 1;
+        }
+    }
+
+    Ok(SubtitlePolishReport {
+        subtitles_scanned,
+        text_cleaned,
+        glossary_replacements,
+        timing_nudged,
+        clamped_short_or_overlap,
+        items,
+    })
+}
