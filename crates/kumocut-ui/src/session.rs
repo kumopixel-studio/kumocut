@@ -29,11 +29,12 @@ use kumocut_render::{
     export_animated_preview, export_documentary_bundle, export_multi_aspect,
     export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
     generate_project_proxies, inject_climax_stings, inject_music_breath_dropouts,
-    inject_pattern_interrupts, inject_riser_impact_combos, plan_documentary_gaps, probe_media,
-    probe_provider_account, remix_bgm_to_duration, render_frame_rgba, render_project,
+    inject_pattern_interrupts, inject_riser_impact_combos, plan_documentary_gaps, polish_subtitles,
+    probe_media, probe_provider_account, remix_bgm_to_duration, render_frame_rgba, render_project,
     render_project_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
-    shape_pacing_curve, snap_dialogue_cuts_to_silence, snap_timeline_to_beats, spot_vector_sfx,
-    synth_narration_segment, transcribe_media, try_auto_transcribe_for_shorts,
+    shape_pacing_curve, snap_dialogue_cuts_to_silence, snap_overlays_to_cuts,
+    snap_timeline_to_beats, spot_vector_sfx, synth_narration_segment, transcribe_media,
+    try_auto_transcribe_for_shorts,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
@@ -4160,6 +4161,119 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                     ),
                                 }
                             }
+                        }
+                    }
+                    (Method::Post, "/director/snap-overlays") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let max_snap_sec = v
+                            .get("max_snap_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(2.6);
+                        let mut rep_res = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                rep_res = Some(snap_overlays_to_cuts(project, max_snap_sec));
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match (rep_res, core.reload_metadata_only(true)) {
+                                (Some(rep), Ok(snapshot)) => json_response(
+                                    200,
+                                    &serde_json::json!({
+                                        "ok": true,
+                                        "report": rep,
+                                        "snapshot": snapshot
+                                    }),
+                                ),
+                                (_, Err(err)) => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                ),
+                                (None, _) => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": "missing report" }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/polish-subtitles") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let align_to_speech = v
+                            .get("align_to_speech")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(true);
+                        let mut glossary: Vec<(String, String)> = Vec::new();
+                        if let Some(arr) = v.get("replacements").and_then(|x| x.as_array()) {
+                            for item in arr {
+                                if let Some(s) = item.as_str() {
+                                    if let Some((from, to)) = s.split_once('=') {
+                                        let f = from.trim();
+                                        if !f.is_empty() {
+                                            glossary.push((f.to_string(), to.trim().to_string()));
+                                        }
+                                    }
+                                } else if let Some(obj) = item.as_object() {
+                                    let f = obj
+                                        .get("from")
+                                        .and_then(|x| x.as_str())
+                                        .unwrap_or("")
+                                        .trim();
+                                    let t =
+                                        obj.get("to").and_then(|x| x.as_str()).unwrap_or("").trim();
+                                    if !f.is_empty() {
+                                        glossary.push((f.to_string(), t.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                        let mut rep_res: Option<Result<_, String>> = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                rep_res = Some(
+                                    polish_subtitles(project, &glossary, align_to_speech)
+                                        .map_err(|e| e.to_string()),
+                                );
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match rep_res {
+                                Some(Ok(rep)) => match core.reload_metadata_only(true) {
+                                    Ok(snapshot) => json_response(
+                                        200,
+                                        &serde_json::json!({
+                                            "ok": true,
+                                            "report": rep,
+                                            "snapshot": snapshot
+                                        }),
+                                    ),
+                                    Err(err) => json_response(
+                                        500,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                },
+                                Some(Err(msg)) => json_response(
+                                    400,
+                                    &serde_json::json!({ "ok": false, "error": msg }),
+                                ),
+                                None => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": "missing report" }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
                         }
                     }
                     (Method::Post, "/export/storyboard") => {

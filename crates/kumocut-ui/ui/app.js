@@ -61,6 +61,8 @@
     btnPacingCurve: document.getElementById("btn-pacing-curve"),
     btnMasterFinish: document.getElementById("btn-master-finish"),
     btnPublishReady: document.getElementById("btn-publish-ready"),
+    btnSnapOverlays: document.getElementById("btn-snap-overlays"),
+    btnPolishSubtitles: document.getElementById("btn-polish-subtitles"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -897,13 +899,24 @@
       if (els.laneBeds) els.laneBeds.appendChild(b);
     }
 
-    // SFX lane with waveforms & yellow hit-point markers
-    for (const s of ins.sfx_placements || []) {
+    // SFX lane with 2-row non-overlapping pill packing, waveforms & yellow hit-point markers
+    const sfxRowEnds = [0, 0];
+    const sfxSorted = [...(ins.sfx_placements || [])].sort(
+      (a, b) => a.effective_start_sec - b.effective_start_sec
+    );
+    for (const s of sfxSorted) {
       const wPx = Math.max(36, 0.85 * pxPerSec);
+      const leftPx = s.effective_start_sec * pxPerSec;
+      let row = sfxRowEnds.findIndex((endPx) => endPx <= leftPx - 2);
+      if (row < 0) row = sfxRowEnds[0] <= sfxRowEnds[1] ? 0 : 1;
+      sfxRowEnds[row] = Math.max(sfxRowEnds[row], leftPx + wPx);
       const b = document.createElement("div");
       b.className = `tl-block blk-sfx ${selectedId === s.id ? "selected" : ""}`;
-      b.style.left = `${s.effective_start_sec * pxPerSec}px`;
+      b.style.left = `${leftPx}px`;
       b.style.width = `${wPx}px`;
+      b.style.top = row === 0 ? "2px" : "21px";
+      b.style.bottom = "auto";
+      b.style.height = "18px";
 
       if (bridgeUrl) {
         const wave = document.createElement("canvas");
@@ -2260,6 +2273,46 @@
         showToast(msg, r.grade === "S" ? "ok" : (r.publish_ready ? "warn" : "error"));
       } catch (err) { showToast(`全维度发片体检失败：${err}`, "error"); }
       finally { els.btnPublishReady.disabled = false; }
+    });
+
+    els.btnSnapOverlays?.addEventListener("click", async () => {
+      els.btnSnapOverlays.disabled = true;
+      showToast("正在将包装卡片贴合最近镜头切点并联动拟音…");
+      try {
+        const res = await rpc("snap_overlays", "POST", "/director/snap-overlays", {
+          max_snap_sec: 2.6,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `卡片贴合切点：调整 ${r.overlays_snapped ?? 0}/${r.overlays_scanned ?? 0} 张（联动拟音 ${r.sfx_realigned ?? 0}）`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.overlays_snapped ?? 0) > 0 ? "ok" : "info");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`卡片贴合切点失败：${err}`, "error"); }
+      finally { els.btnSnapOverlays.disabled = false; }
+    });
+
+    els.btnPolishSubtitles?.addEventListener("click", async () => {
+      els.btnPolishSubtitles.disabled = true;
+      showToast("正在净化字幕繁简/口吃并对齐人声起音…");
+      try {
+        const res = await rpc("polish_subtitles", "POST", "/director/polish-subtitles", {
+          align_to_speech: true,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `字幕净化对齐：净化 ${r.text_cleaned ?? 0} · 词表替换 ${r.glossary_replacements ?? 0} · 气口微调 ${r.timing_nudged ?? 0} · 去重 ${r.clamped_short_or_overlap ?? 0}`;
+        if (els.mixStatus) {
+          els.mixStatus.textContent = msg;
+          els.mixStatus.classList.remove("hidden");
+        }
+        showToast(msg, ((r.text_cleaned ?? 0) + (r.timing_nudged ?? 0)) > 0 ? "ok" : "info");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`字幕净化与气口对齐失败：${err}`, "error"); }
+      finally { els.btnPolishSubtitles.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

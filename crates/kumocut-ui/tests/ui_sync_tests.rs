@@ -3125,3 +3125,107 @@ fn v2099_http_master_finish_and_publish_ready() {
     assert_eq!(prep["report"]["publish_ready"], true, "{prep}");
     assert_eq!(prep["report"]["overall_score_0_100"], 100, "{prep}");
 }
+
+#[test]
+fn v2103_http_snap_overlays_and_polish_subtitles() {
+    let dir = TempDir::new().unwrap();
+    let clip0 = dir.path().join("c0.mp4");
+    let clip1 = dir.path().join("c1.mp4");
+    for (p, col) in [(&clip0, "0x243447"), (&clip1, "0x472424")] {
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=320x180:r=24:d=5.0"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let project_path = dir.path().join("v2103_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2103_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            clip0.to_string_lossy().to_string(),
+            0.0,
+            4.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            clip1.to_string_lossy().to_string(),
+            0.0,
+            4.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_vector_overlay(
+            1.0,
+            5.2,
+            0.25,
+            0.25,
+            kumocut_timeline::VectorOverlayKind::InfoCard {
+                heading: "Key".to_string(),
+                body: "Trim across cut".to_string(),
+                badge: None,
+                accent_color: "#F59E0B".to_string(),
+            },
+        )
+        .unwrap();
+    project
+        .add_subtitle(
+            0.5,
+            2.5,
+            "這口關",
+            kumocut_timeline::SubtitleStyle::Default,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (sc1, srep1) = http_request(
+        &base,
+        "POST",
+        "/director/snap-overlays",
+        Some(&json!({ "max_snap_sec": 2.6 }).to_string()),
+    );
+    assert_eq!(sc1, 200, "snap-overlays failed: {srep1}");
+    assert_eq!(srep1["report"]["overlays_snapped"], 1, "{srep1}");
+    let (sc2, srep2) = http_request(&base, "POST", "/director/snap-overlays", Some("{}"));
+    assert_eq!(sc2, 200);
+    assert_eq!(srep2["report"]["overlays_snapped"], 0, "{srep2}");
+
+    let (pc, prep) = http_request(
+        &base,
+        "POST",
+        "/director/polish-subtitles",
+        Some(&json!({ "replacements": ["这口关=这口棺"], "align_to_speech": false }).to_string()),
+    );
+    assert_eq!(pc, 200, "polish-subtitles failed: {prep}");
+    assert_eq!(prep["report"]["text_cleaned"], 1, "{prep}");
+    assert_eq!(prep["report"]["glossary_replacements"], 1, "{prep}");
+    assert_eq!(prep["report"]["items"][0]["new_text"], "这口棺", "{prep}");
+}
