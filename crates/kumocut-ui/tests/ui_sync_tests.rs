@@ -4377,3 +4377,97 @@ fn ui_v2143_shot_boundaries_and_clean_routes() {
     assert_eq!(bc2, 200, "{brep2}");
     assert_eq!(brep2["report"]["boundary_score_0_100"], 100, "{brep2}");
 }
+
+#[test]
+fn ui_v2147_color_consistency_and_match_routes() {
+    let dir = TempDir::new().unwrap();
+    let muted = dir.path().join("muted.mp4");
+    let cyan = dir.path().join("cyan.mp4");
+    let noir = dir.path().join("noir.mp4");
+    for (p, color) in [
+        (&muted, "0x5A626C"),
+        (&cyan, "0x689EC0"),
+        (&noir, "0x181A20"),
+    ] {
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:size=320x180:rate=24:duration=2.0"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-y",
+                ])
+                .arg(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let project_path = dir.path().join("v2147_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2147_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    for p in [&muted, &cyan, &noir] {
+        project
+            .add_video_clip(
+                p.to_string_lossy().to_string(),
+                0.0,
+                2.0,
+                0.0,
+                true,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let html = std::process::Command::new("curl")
+        .args(["-s", &format!("{base}/")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    assert!(html.contains("btn-audit-color"));
+    assert!(html.contains("btn-match-color"));
+
+    let (ac1, arep1) = http_request(&base, "POST", "/audit/color", Some("{}"));
+    assert_eq!(ac1, 200, "{arep1}");
+    assert!(
+        arep1["report"]["color_score_0_100"].as_u64().unwrap() < 80,
+        "{arep1}"
+    );
+
+    let (mc1, mrep1) = http_request(
+        &base,
+        "POST",
+        "/director/match-color",
+        Some(&json!({ "strength": 0.65 }).to_string()),
+    );
+    assert_eq!(mc1, 200, "{mrep1}");
+    assert!(
+        mrep1["report"]["clips_adjusted"].as_u64().unwrap() >= 1,
+        "{mrep1}"
+    );
+    assert_eq!(mrep1["report"]["after_score_0_100"], 100, "{mrep1}");
+
+    let (mc2, mrep2) = http_request(&base, "POST", "/director/match-color", Some("{}"));
+    assert_eq!(mc2, 200, "{mrep2}");
+    assert_eq!(mrep2["report"]["clips_adjusted"], 0, "{mrep2}");
+
+    let (ac2, arep2) = http_request(&base, "POST", "/audit/color", Some("{}"));
+    assert_eq!(ac2, 200, "{arep2}");
+    assert_eq!(arep2["report"]["color_score_0_100"], 100, "{arep2}");
+}

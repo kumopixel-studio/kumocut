@@ -83,6 +83,8 @@
     btnOutroHold: document.getElementById("btn-outro-hold"),
     btnAuditShotBoundaries: document.getElementById("btn-audit-shot-boundaries"),
     btnCleanBoundaries: document.getElementById("btn-clean-boundaries"),
+    btnAuditColor: document.getElementById("btn-audit-color"),
+    btnMatchColor: document.getElementById("btn-match-color"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2709,6 +2711,42 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`镜头闪头闪尾精修失败：${err}`, "error"); }
       finally { els.btnCleanBoundaries.disabled = false; }
+    });
+
+    els.btnAuditColor?.addEventListener("click", async () => {
+      els.btnAuditColor.disabled = true;
+      showToast("正在体检多机位曝光与饱和度一致性…");
+      try {
+        const res = await rpc("audit_color", "POST", "/audit/color", {});
+        const r = res?.report || {};
+        const msg = `色彩一致体检：${r.color_score_0_100 ?? 0}/100 · 曝光 ${r.exposure_outliers ?? 0} · 饱和冲突 ${r.saturation_clashes ?? 0}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
+      } catch (err) { showToast(`全片色彩一致体检失败：${err}`, "error"); }
+      finally { els.btnAuditColor.disabled = false; }
+    });
+
+    els.btnMatchColor?.addEventListener("click", async () => {
+      els.btnMatchColor.disabled = true;
+      showToast("正在温和匹配多机位曝光与饱和度（保护暗场层次）…");
+      try {
+        const res = await rpc("match_color", "POST", "/director/match-color", {
+          strength: 0.65,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `色彩匹配：调整 ${r.clips_adjusted ?? 0} 段 (${r.before_score_0_100 ?? 0}→${r.after_score_0_100 ?? 0})`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`多机位色彩自动匹配失败：${err}`, "error"); }
+      finally { els.btnMatchColor.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {
