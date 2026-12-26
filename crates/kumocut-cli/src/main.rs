@@ -27,17 +27,18 @@ use kumocut_render::{
     analyze_media_library, analyze_video, apply_brand_kit, apply_edge_safe_blur_fill,
     apply_genre_cinema_look, apply_smart_transitions_with_l_cut, apply_text_edits,
     apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
-    audit_subtitle_readability, auto_cut_into_project, auto_fix_quality_gate,
-    auto_generate_chapters, auto_grade_project, auto_punch_in_project, auto_reframe_project,
-    auto_reframe_project_with_mode, auto_sfx_project, build_editable_transcript,
-    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    compare_media_shots, detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
-    detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
-    director_polish, director_review_pack, download_face_model, download_whisper_model,
-    duck_clip_ambience_for_voiceover, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
-    export_animated_preview, export_documentary_bundle, export_multi_aspect,
-    export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
-    generate_contact_sheet, generate_project_proxies, ingest_media, match_broll_to_script,
+    audit_retention_pacing, audit_subtitle_readability, auto_cut_into_project,
+    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
+    auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project,
+    build_editable_transcript, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, compare_media_shots, detect_available_hw_encoders,
+    detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
+    detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
+    download_face_model, download_whisper_model, duck_clip_ambience_for_voiceover,
+    enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate, export_animated_preview,
+    export_documentary_bundle, export_multi_aspect, export_project_storyboard,
+    extract_viral_shorts, fix_vertical_safe_zones, generate_contact_sheet,
+    generate_project_proxies, ingest_media, inject_pattern_interrupts, match_broll_to_script,
     plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_media_visual_profile,
     probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
     render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
@@ -941,6 +942,14 @@ enum TimelineCommands {
     /// Nudge vector overlays into platform safe zones (9:16 top/bottom/right chrome) and resolve collisions.
     FixSafeZones {
         project: PathBuf,
+    },
+    /// Inject subtle motion or midpoint Scale push-in pattern interrupts into long static clips.
+    PatternInterrupts {
+        project: PathBuf,
+        #[arg(long, default_value = "explainer")]
+        genre: String,
+        #[arg(long)]
+        max_hold: Option<f64>,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -2053,6 +2062,12 @@ enum AuditCommands {
         project: PathBuf,
         #[arg(long, default_value_t = 8)]
         max_samples: usize,
+    },
+    /// Diagnose creator retention pacing: 3s hook readiness, ASL, cuts/min, static-hold drop-off risks & SFX/J/L ratios.
+    Pacing {
+        project: PathBuf,
+        #[arg(long, default_value_t = 4.5)]
+        max_hold: f64,
     },
 }
 
@@ -3361,6 +3376,28 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                     report.checked_count,
                     report.safe_zone_moved,
                     report.collisions_resolved
+                ),
+            )
+        }
+        TimelineCommands::PatternInterrupts {
+            project,
+            genre,
+            max_hold,
+        } => {
+            let parsed_genre: DirectorGenre = genre.parse().map_err(|e: String| anyhow!(e))?;
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(inject_pattern_interrupts(p, parsed_genre, max_hold))
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Pattern interrupts ({}): scanned={} added={} skipped_dynamic={} max_hold={:.1}s",
+                    report.genre,
+                    report.clips_scanned,
+                    report.interrupts_added,
+                    report.skipped_already_dynamic,
+                    report.max_hold_sec
                 ),
             )
         }
@@ -4675,6 +4712,23 @@ fn handle_audit(json_mode: bool, action: AuditCommands) -> Result<()> {
                 report.max_roi_luma,
                 report.recommended_scrim,
                 report.vertical_safe_zone_warnings.len()
+            );
+            emit(json_mode, &report, &msg)
+        }
+        AuditCommands::Pacing { project, max_hold } => {
+            let proj = load_project(&project)?;
+            let report = audit_retention_pacing(&proj, max_hold);
+            let msg = format!(
+                "{} | pacing score={}/100 hook={} asl={:.2}s cpm={:.1} risks={} dyn={:.0}% sfx={:.0}% jl={:.0}%",
+                project.display(),
+                report.retention_score_0_100,
+                report.hook_ready,
+                report.avg_shot_len_sec,
+                report.cuts_per_min,
+                report.drop_off_risks.len(),
+                report.dynamic_clip_ratio * 100.0,
+                report.sfx_coverage_ratio * 100.0,
+                report.jl_cut_ratio * 100.0
             );
             emit(json_mode, &report, &msg)
         }

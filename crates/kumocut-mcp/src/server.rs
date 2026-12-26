@@ -23,9 +23,9 @@ use kumocut_render::{
     align_cuts_to_speech, analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
     apply_brand_kit, apply_edge_safe_blur_fill, apply_genre_cinema_look,
     apply_smart_transitions_with_l_cut, apply_text_edits, apply_transcript_to_project, audit_audio,
-    audit_cut_continuity, audit_documentary, audit_subtitle_readability, auto_cut_into_project,
-    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_sfx_project, build_editable_transcript,
+    audit_cut_continuity, audit_documentary, audit_retention_pacing, audit_subtitle_readability,
+    auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters, auto_grade_project,
+    auto_punch_in_project, auto_reframe_project, auto_sfx_project, build_editable_transcript,
     build_editable_transcript_from_subtitles, build_short_project_from_candidate,
     compare_media_shots, detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
     detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
@@ -33,13 +33,13 @@ use kumocut_render::{
     duck_clip_ambience_for_voiceover, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
     export_animated_preview, export_documentary_bundle, export_multi_aspect,
     export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
-    generate_contact_sheet, generate_project_proxies, ingest_media, match_broll_to_script,
-    plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_media_visual_profile,
-    probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
-    resolve_vector_overlay_collisions, select_best_clip_segment, snap_range_to_cuts,
-    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
-    try_auto_transcribe_for_shorts, whisper_model_path,
+    generate_contact_sheet, generate_project_proxies, ingest_media, inject_pattern_interrupts,
+    match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
+    probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
+    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
+    render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
+    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1909,6 +1909,27 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
         "timeline_fix_safe_zones" => {
             let proj_path = Path::new(req_str(args, "project")?);
             let (report, _) = mutate_project(proj_path, |p| Ok(fix_vertical_safe_zones(p)))?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "audit_retention_pacing" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let proj = load_project(proj_path)?;
+            let max_hold_sec = opt_f64(args, "max_hold_sec").unwrap_or(4.5);
+            Ok(serde_json::to_value(audit_retention_pacing(
+                &proj,
+                max_hold_sec,
+            ))?)
+        }
+        "timeline_pattern_interrupts" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let genre: DirectorGenre = opt_str(args, "genre")
+                .unwrap_or("explainer")
+                .parse()
+                .map_err(|e: String| anyhow!(e))?;
+            let max_hold_sec = opt_f64(args, "max_hold_sec");
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(inject_pattern_interrupts(p, genre, max_hold_sec))
+            })?;
             Ok(serde_json::to_value(report)?)
         }
         "timeline_apply_look" => {
@@ -3853,6 +3874,31 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "project": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "audit_retention_pacing",
+            "description": "Diagnose retention pacing: opening 3s hook readiness, average shot length, cuts/min, static-hold drop-off risk zones, motion ratio, SFX cut coverage, and J/L-cut ratio.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "max_hold_sec": { "type": "number" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_pattern_interrupts",
+            "description": "Inject restrained motion or midpoint Scale push-in pattern interrupts into static clips exceeding max_hold_sec (genre-tuned defaults) to prevent retention drop-off.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "genre": { "type": "string" },
+                    "max_hold_sec": { "type": "number" }
                 },
                 "required": ["project"]
             }

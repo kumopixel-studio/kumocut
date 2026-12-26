@@ -154,7 +154,7 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 112);
+    assert_eq!(tools.len(), 114);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(tool_names.contains(&"media_probe_hw"));
@@ -162,6 +162,8 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert!(tool_names.contains(&"media_export_gif"));
     assert!(tool_names.contains(&"audit_subtitle_readability"));
     assert!(tool_names.contains(&"timeline_fix_safe_zones"));
+    assert!(tool_names.contains(&"audit_retention_pacing"));
+    assert!(tool_names.contains(&"timeline_pattern_interrupts"));
     assert!(tool_names.contains(&"media_detect_framing_bars"));
     assert!(tool_names.contains(&"media_compare_shots"));
     assert!(tool_names.contains(&"media_probe_visual_profile"));
@@ -697,5 +699,60 @@ fn v2066_lcut_readability_and_safe_zone_roundtrip() {
             .unwrap()
             .is_empty(),
         "{rd_after}"
+    );
+}
+
+#[test]
+fn v2070_retention_pacing_and_pattern_interrupts_roundtrip() {
+    let dir = TempDir::new().unwrap();
+    let clip = dir.path().join("static7.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1d2633:size=320x180:r=24:d=8.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            &clip.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffmpeg synth");
+    assert!(status.status.success());
+
+    let project_path = dir.path().join("v2070_pace.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2070_pace","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip.to_string_lossy(),"in_sec":0.0,"out_sec":7.0}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"audit_retention_pacing","arguments":{"project":proj,"max_hold_sec":4.5}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_pattern_interrupts","arguments":{"project":proj,"genre":"explainer"}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"audit_retention_pacing","arguments":{"project":proj,"max_hold_sec":4.5}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(2) {
+        parse_tool_payload(r);
+    }
+    let before = parse_tool_payload(&resps[2]);
+    assert!(
+        !before["drop_off_risks"].as_array().unwrap().is_empty(),
+        "{before}"
+    );
+    let inj = parse_tool_payload(&resps[3]);
+    assert_eq!(inj["interrupts_added"], 1, "{inj}");
+    let after = parse_tool_payload(&resps[4]);
+    assert!(
+        after["drop_off_risks"].as_array().unwrap().is_empty(),
+        "{after}"
+    );
+    assert!(
+        after["retention_score_0_100"].as_u64().unwrap()
+            > before["retention_score_0_100"].as_u64().unwrap(),
+        "before={before} after={after}"
     );
 }
