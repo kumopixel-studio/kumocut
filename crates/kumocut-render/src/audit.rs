@@ -2240,3 +2240,198 @@ pub fn audit_visual_overlays(project: &TimelineProject) -> VisualOverlayAuditRep
         suggestions,
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioContinuityIssue {
+    pub item_id: String,
+    pub code: String,
+    pub time_sec: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioContinuityReport {
+    pub clips_checked: usize,
+    pub bgm_tracks_checked: usize,
+    pub vo_beds_checked: usize,
+    pub clip_gain_jumps: usize,
+    pub bgm_fade_issues: usize,
+    pub vo_overlaps: usize,
+    pub continuity_score_0_100: u32,
+    pub issues: Vec<AudioContinuityIssue>,
+    pub suggestions: Vec<String>,
+}
+
+/// Audits timeline audio transition continuity: adjacent unmuted V1 clip gain jumps (>8 dB),
+/// abrupt BGM fades or early BGM cutoffs, overlapping voiceover beds, and unmanaged camera audio
+/// under voiceover.
+pub fn audit_audio_continuity(project: &TimelineProject) -> AudioContinuityReport {
+    let total_dur = project.total_duration_sec();
+    let insp_clips = project.inspect().video_clips;
+    let clips_checked = project.video_track.len();
+    let bgm_tracks_checked = project.bgm_track.len();
+
+    let mut clip_gain_jumps = 0_usize;
+    let mut bgm_fade_issues = 0_usize;
+    let mut vo_overlaps = 0_usize;
+    let mut issues = Vec::new();
+    let mut suggestions = Vec::new();
+
+    // 1. Adjacent unmuted V1 clip gain jumps (> 8 dB) without transition or L-cut overlap
+    for i in 0..project.video_track.len().saturating_sub(1) {
+        let a = &project.video_track[i];
+        let b = &project.video_track[i + 1];
+        if a.mute || b.mute || a.volume <= 0.01 || b.volume <= 0.01 {
+            continue;
+        }
+        let has_tr = project.transitions.iter().any(|t| t.after_clip_index == i);
+        if has_tr || a.audio_lag_sec.abs() >= 0.05 || b.audio_lead_sec.abs() >= 0.05 {
+            continue;
+        }
+        let jump_db = (20.0 * ((b.volume as f64) / (a.volume as f64)).log10()).abs();
+        if jump_db > 8.0 {
+            let cut_t = insp_clips.get(i).map(|c| c.timeline_end_sec).unwrap_or(0.0);
+            clip_gain_jumps += 1;
+            issues.push(AudioContinuityIssue {
+                item_id: a.id.clone(),
+                code: "clip_gain_jump".to_string(),
+                time_sec: round2(cut_t),
+                message: format!(
+                    "Gain jump of {jump_db:.1} dB between {} ({:.2}) and {} ({:.2}) with no crossfade",
+                    a.id, a.volume, b.id, b.volume
+                ),
+            });
+        }
+    }
+
+    // 2. BGM abrupt fade-in/fade-out and early cutoff
+    let mut longest_bgm_end = 0.0_f64;
+    for bgm in &project.bgm_track {
+        let bgm_end = bgm.end_sec.unwrap_or(total_dur);
+        if bgm_end > longest_bgm_end {
+            longest_bgm_end = bgm_end;
+        }
+        if bgm.start_sec <= 0.2 && bgm.fade_in_sec < 0.15 {
+            bgm_fade_issues += 1;
+            issues.push(AudioContinuityIssue {
+                item_id: bgm.id.clone(),
+                code: "bgm_abrupt_fade".to_string(),
+                time_sec: round2(bgm.start_sec),
+                message: format!(
+                    "BGM '{}' has abrupt fade-in ({:.2}s < 0.15s)",
+                    bgm.id, bgm.fade_in_sec
+                ),
+            });
+        }
+        if bgm_end >= total_dur - 1.5 && bgm.fade_out_sec < 0.45 {
+            bgm_fade_issues += 1;
+            issues.push(AudioContinuityIssue {
+                item_id: bgm.id.clone(),
+                code: "bgm_abrupt_fade".to_string(),
+                time_sec: round2(bgm_end),
+                message: format!(
+                    "BGM '{}' has abrupt closing fade-out ({:.2}s < 0.45s)",
+                    bgm.id, bgm.fade_out_sec
+                ),
+            });
+        }
+    }
+    if bgm_tracks_checked > 0 && total_dur >= 6.0 && longest_bgm_end < total_dur - 2.0 {
+        bgm_fade_issues += 1;
+        issues.push(AudioContinuityIssue {
+            item_id: "bgm_tail".to_string(),
+            code: "bgm_early_cutoff".to_string(),
+            time_sec: round2(longest_bgm_end),
+            message: format!(
+                "Longest BGM ends at {longest_bgm_end:.2}s (>2.0s before {total_dur:.2}s timeline end)"
+            ),
+        });
+    }
+
+    // 3. Overlapping Voiceover beds
+    let mut vo_spans: Vec<(String, f64, f64)> = project
+        .audio_beds
+        .iter()
+        .filter(|b| b.kind == AudioBedKind::Voiceover)
+        .map(|b| (b.id.clone(), b.start_sec, b.end_sec.unwrap_or(total_dur)))
+        .collect();
+    let vo_beds_checked = vo_spans.len();
+    vo_spans.sort_by(|a, b| a.1.total_cmp(&b.1));
+    for i in 0..vo_spans.len().saturating_sub(1) {
+        if vo_spans[i].2 > vo_spans[i + 1].1 + 0.05 {
+            vo_overlaps += 1;
+            issues.push(AudioContinuityIssue {
+                item_id: vo_spans[i + 1].0.clone(),
+                code: "vo_overlap".to_string(),
+                time_sec: round2(vo_spans[i + 1].1),
+                message: format!(
+                    "Voiceover '{}' overlaps '{}' ({:.2}s > {:.2}s)",
+                    vo_spans[i + 1].0,
+                    vo_spans[i].0,
+                    vo_spans[i].2,
+                    vo_spans[i + 1].1
+                ),
+            });
+        }
+    }
+
+    // 4. Unmanaged unmuted camera ambience under voiceover
+    let has_unmuted_cam = project
+        .video_track
+        .iter()
+        .any(|c| !c.mute && c.volume > 0.01);
+    let has_cam_duck_kf = project.video_track.iter().any(|c| {
+        c.keyframes
+            .iter()
+            .any(|k| k.property == KeyframeProperty::VolumeDb && k.value <= -3.0)
+    });
+    let unmanaged_ambience = vo_beds_checked > 0
+        && has_unmuted_cam
+        && project.original_duck_db.is_none()
+        && !has_cam_duck_kf;
+    if unmanaged_ambience {
+        issues.push(AudioContinuityIssue {
+            item_id: "ambience".to_string(),
+            code: "unmanaged_ambience".to_string(),
+            time_sec: 0.0,
+            message: "Unmuted camera audio plays under voiceover with no original_duck_db or VolumeDb keyframes".to_string(),
+        });
+    }
+
+    let mut penalty = 0_i32;
+    penalty += ((clip_gain_jumps as i32) * 10).min(30);
+    penalty += ((bgm_fade_issues as i32) * 10).min(30);
+    penalty += (vo_overlaps as i32) * 15;
+    if unmanaged_ambience {
+        penalty += 12;
+    }
+
+    if clip_gain_jumps > 0 || unmanaged_ambience {
+        suggestions.push(
+            "Run `timeline balance-ambience` or `timeline smart-transitions` to smooth camera audio seams."
+                .to_string(),
+        );
+    }
+    if bgm_fade_issues > 0 {
+        suggestions.push(
+            "Run `timeline end-card` to smooth closing BGM fade-out or `audio remix-bgm` to cover the full timeline."
+                .to_string(),
+        );
+    }
+    if vo_overlaps > 0 {
+        suggestions
+            .push("Trim or shift overlapping Voiceover beds so speech stays clean.".to_string());
+    }
+
+    AudioContinuityReport {
+        clips_checked,
+        bgm_tracks_checked,
+        vo_beds_checked,
+        clip_gain_jumps,
+        bgm_fade_issues,
+        vo_overlaps,
+        continuity_score_0_100: (100 - penalty).clamp(0, 100) as u32,
+        issues,
+        suggestions,
+    }
+}

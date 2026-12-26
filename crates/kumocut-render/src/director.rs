@@ -1495,6 +1495,56 @@ pub fn director_auto_edit(
         }
     }
 
+    // Cross-act ascending chronology for repeated Documentary sources (wide -> hero close-up)
+    if opts.genre == DirectorGenre::Documentary && project.video_track.len() >= 3 {
+        let mut by_src: std::collections::HashMap<String, Vec<usize>> =
+            std::collections::HashMap::new();
+        for (idx, clip) in project.video_track.iter().enumerate() {
+            by_src.entry(clip.source.clone()).or_default().push(idx);
+        }
+        for (src, idxs) in by_src {
+            if idxs.len() < 2 {
+                continue;
+            }
+            let src_dur = probed
+                .iter()
+                .find(|(p, _)| p.to_string_lossy() == src)
+                .map(|(_, info)| info.duration_sec);
+            let mut sorted_ins: Vec<f64> = idxs
+                .iter()
+                .map(|&i| project.video_track[i].in_sec)
+                .collect();
+            sorted_ins.sort_by(|a, b| a.total_cmp(b));
+            let durs: Vec<f64> = idxs
+                .iter()
+                .map(|&i| project.video_track[i].out_sec - project.video_track[i].in_sec)
+                .collect();
+            let already_asc = idxs
+                .iter()
+                .zip(sorted_ins.iter())
+                .all(|(&i, &s_in)| (project.video_track[i].in_sec - s_in).abs() < 0.05);
+            let safe_bounds = if let Some(sd) = src_dur {
+                sorted_ins
+                    .iter()
+                    .zip(durs.iter())
+                    .all(|(&s_in, &d)| s_in + d <= sd + 0.05)
+            } else {
+                false
+            };
+            if !already_asc && safe_bounds {
+                for ((&i, &new_in), &d) in idxs.iter().zip(sorted_ins.iter()).zip(durs.iter()) {
+                    let sd = src_dur.unwrap_or(new_in + d);
+                    let ni = (new_in * 100.0).round() / 100.0;
+                    let no = (((new_in + d).min(sd)) * 100.0).round() / 100.0;
+                    if no > ni + 0.25 {
+                        project.video_track[i].in_sec = ni;
+                        project.video_track[i].out_sec = no;
+                    }
+                }
+            }
+        }
+    }
+
     if opts.genre == DirectorGenre::ShortDrama && vo_dur_opt.is_none() {
         let _ = crate::social::snap_dialogue_cuts_to_silence(&mut project, -34.0, 0.18, 0.90);
     }

@@ -3178,7 +3178,7 @@ fn render_location_stamp(
     let s = (canvas_w.min(canvas_h) as f32 / 1080.0).clamp(0.32, 2.0);
     let accent = parse_hex_color(accent_hex, [45, 212, 191, 255]);
     let slide = 1.0 - (1.0 - (progress * 3.2).clamp(0.0, 1.0)).powi(3);
-    let alpha = (progress * 4.0).clamp(0.0, 1.0)
+    let alpha = (progress * 6.0).clamp(0.0, 1.0)
         * (if progress > 0.85 {
             ((1.0 - progress) / 0.15).clamp(0.0, 1.0)
         } else {
@@ -3259,7 +3259,7 @@ fn render_location_stamp(
         card_w,
         card_h,
         10.0 * s,
-        [15, 19, 22, 240],
+        [15, 19, 22, 245],
     );
     stroke_rounded_rect(
         &mut pixmap,

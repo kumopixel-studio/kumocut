@@ -5409,7 +5409,7 @@ pub fn reposition_overlays_for_subject(
     for i in 0..project.vector_overlays.len() {
         let ov_kind = project.vector_overlays[i].kind.clone();
         let (kind_name, is_loc, box_w, box_h) = match &ov_kind {
-            VectorOverlayKind::QuoteCard { .. } => ("quote_card", false, 0.42, 0.16),
+            VectorOverlayKind::QuoteCard { .. } => ("quote_card", false, 0.50, 0.16),
             VectorOverlayKind::InfoCard { .. } => ("info_card", false, 0.34, 0.16),
             VectorOverlayKind::StatCallout { .. } => ("stat_callout", false, 0.28, 0.14),
             VectorOverlayKind::LocationStamp { .. } => ("location_stamp", true, 0.24, 0.10),
@@ -5489,6 +5489,8 @@ pub fn reposition_overlays_for_subject(
         } else {
             vec![
                 (0.50, 0.22),
+                (0.26, 0.22),
+                (0.74, 0.22),
                 (0.28, 0.24),
                 (0.72, 0.24),
                 (0.28, 0.48),
@@ -5809,4 +5811,181 @@ pub fn rebalance_subtitle_phrasing(project: &mut TimelineProject) -> SubtitlePhr
         phrasing_score_0_100,
         items,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FocalKenBurnsItem {
+    pub clip_id: String,
+    pub direction: String,
+    pub focal_x: f64,
+    pub focal_y: f64,
+    pub max_scale: f64,
+    pub pan_x: f64,
+    pub pan_y: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FocalKenBurnsReport {
+    pub clips_scanned: usize,
+    pub clips_animated: usize,
+    pub skipped_existing_keyframes: usize,
+    pub items: Vec<FocalKenBurnsItem>,
+}
+
+fn estimate_focal_center(rgba: &[u8], w: u32, h: u32) -> (f64, f64) {
+    if w < 4 || h < 4 || rgba.len() < (w as usize * h as usize * 4) {
+        return (0.5, 0.5);
+    }
+    let luma_at = |px: u32, py: u32| -> f64 {
+        let off = ((py * w + px) * 4) as usize;
+        0.2126 * rgba[off] as f64 + 0.7152 * rgba[off + 1] as f64 + 0.0722 * rgba[off + 2] as f64
+    };
+    let mut wx_sum = 0.0_f64;
+    let mut wy_sum = 0.0_f64;
+    let mut w_total = 0.0_f64;
+    for py in 0..(h - 1) {
+        for px in 0..(w - 1) {
+            let l = luma_at(px, py);
+            let gx = (luma_at(px + 1, py) - l).abs();
+            let gy = (luma_at(px, py + 1) - l).abs();
+            let a = ((py * w + px) * 4) as usize;
+            let bx = ((py * w + px + 1) * 4) as usize;
+            let by = (((py + 1) * w + px) * 4) as usize;
+            let cx = ((rgba[a] as f64 - rgba[bx] as f64).abs()
+                + (rgba[a + 1] as f64 - rgba[bx + 1] as f64).abs()
+                + (rgba[a + 2] as f64 - rgba[bx + 2] as f64).abs())
+                / 3.0;
+            let cy = ((rgba[a] as f64 - rgba[by] as f64).abs()
+                + (rgba[a + 1] as f64 - rgba[by + 1] as f64).abs()
+                + (rgba[a + 2] as f64 - rgba[by + 2] as f64).abs())
+                / 3.0;
+            let energy = gx + gy + 0.5 * (cx + cy);
+            if energy >= 4.0 {
+                let nx = (px as f64 + 0.5) / w as f64;
+                let ny = (py as f64 + 0.5) / h as f64;
+                wx_sum += nx * energy;
+                wy_sum += ny * energy;
+                w_total += energy;
+            }
+        }
+    }
+    if w_total < 1e-3 {
+        (0.5, 0.5)
+    } else {
+        (
+            (wx_sum / w_total).clamp(0.15, 0.85),
+            (wy_sum / w_total).clamp(0.15, 0.85),
+        )
+    }
+}
+
+/// Idempotently applies subtle black-bar-free alternating `push_in` / `pull_out` Ken Burns
+/// `Scale` + `X` + `Y` keyframes aimed at the visual edge-energy focal point of each `Cover` clip
+/// (`dur >= 2.0s`). Skips clips that already carry `Scale`, `X`, or `Y` keyframes.
+pub fn apply_focal_ken_burns(
+    project: &mut TimelineProject,
+    max_zoom_scale: f64,
+) -> Result<FocalKenBurnsReport, RenderError> {
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let zoom = r3(max_zoom_scale.clamp(1.04, 1.18));
+    let max_pan = (zoom - 1.0) * 0.45;
+    let mut clips_scanned = 0_usize;
+    let mut clips_animated = 0_usize;
+    let mut skipped_existing_keyframes = 0_usize;
+    let mut items = Vec::new();
+
+    for clip in &mut project.video_track {
+        let dur = (clip.out_sec - clip.in_sec) / clip.effective_speed();
+        if clip.fit_mode != FitMode::Cover || dur < 2.0 {
+            continue;
+        }
+        clips_scanned += 1;
+        let has_spatial = clip.keyframes.iter().any(|k| {
+            matches!(
+                k.property,
+                KeyframeProperty::Scale | KeyframeProperty::X | KeyframeProperty::Y
+            )
+        });
+        if has_spatial {
+            skipped_existing_keyframes += 1;
+            continue;
+        }
+
+        let p = Path::new(&clip.source);
+        if !p.exists() {
+            continue;
+        }
+        let mid_src_t = (clip.in_sec + clip.out_sec) * 0.5;
+        let Ok(rgba) = crate::storyboard::extract_scaled_rgba_frame(p, mid_src_t, 320, 180) else {
+            continue;
+        };
+        let (focal_x, focal_y) = estimate_focal_center(&rgba, 320, 180);
+        let pan_x = r3(-((focal_x - 0.5) * (zoom - 1.0) * 0.90).clamp(-max_pan, max_pan));
+        let pan_y = r3(-((focal_y - 0.5) * (zoom - 1.0) * 0.90).clamp(-max_pan, max_pan));
+
+        let push_in = clips_animated.is_multiple_of(2);
+        let (s0, x0, y0, s1, x1, y1, direction) = if push_in {
+            (1.0, 0.0, 0.0, zoom, pan_x, pan_y, "push_in")
+        } else {
+            (zoom, pan_x, pan_y, 1.0, 0.0, 0.0, "pull_out")
+        };
+
+        let t_end = r3(dur);
+        clip.motion = ClipMotion::None;
+        clip.keyframes.extend([
+            Keyframe {
+                time_sec: 0.0,
+                property: KeyframeProperty::Scale,
+                value: s0,
+                easing: EasingKind::EaseInOut,
+            },
+            Keyframe {
+                time_sec: t_end,
+                property: KeyframeProperty::Scale,
+                value: s1,
+                easing: EasingKind::EaseInOut,
+            },
+            Keyframe {
+                time_sec: 0.0,
+                property: KeyframeProperty::X,
+                value: x0,
+                easing: EasingKind::EaseInOut,
+            },
+            Keyframe {
+                time_sec: t_end,
+                property: KeyframeProperty::X,
+                value: x1,
+                easing: EasingKind::EaseInOut,
+            },
+            Keyframe {
+                time_sec: 0.0,
+                property: KeyframeProperty::Y,
+                value: y0,
+                easing: EasingKind::EaseInOut,
+            },
+            Keyframe {
+                time_sec: t_end,
+                property: KeyframeProperty::Y,
+                value: y1,
+                easing: EasingKind::EaseInOut,
+            },
+        ]);
+        clips_animated += 1;
+        items.push(FocalKenBurnsItem {
+            clip_id: clip.id.clone(),
+            direction: direction.to_string(),
+            focal_x: r3(focal_x),
+            focal_y: r3(focal_y),
+            max_scale: zoom,
+            pan_x,
+            pan_y,
+        });
+    }
+
+    Ok(FocalKenBurnsReport {
+        clips_scanned,
+        clips_animated,
+        skipped_existing_keyframes,
+        items,
+    })
 }

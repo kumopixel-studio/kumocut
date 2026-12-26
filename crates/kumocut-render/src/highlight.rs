@@ -344,17 +344,40 @@ pub fn select_best_clip_segment_with_face_weight(
         }
         let f0 = &raw[..frame_bytes];
         let (sharpness, contrast, exposure, color_richness, luma0) = frame_metrics(f0);
-        let motion = if raw.len() >= frame_bytes * 2 {
+        let (motion, edge_penalty) = if raw.len() >= frame_bytes * 2 {
             let f1 = &raw[frame_bytes..frame_bytes * 2];
             let (_, _, _, _, luma1) = frame_metrics(f1);
-            luma0
-                .iter()
-                .zip(luma1.iter())
-                .map(|(a, b)| (a - b).abs())
-                .sum::<f64>()
-                / luma0.len().max(1) as f64
+            let mut sum_all = 0.0_f64;
+            let mut sum_edge = 0.0_f64;
+            let mut cnt_edge = 0_usize;
+            let mut sum_center = 0.0_f64;
+            let mut cnt_center = 0_usize;
+            let edge_w = (HL_W * 15 / 100).max(1);
+            let center_x0 = HL_W * 20 / 100;
+            let center_x1 = HL_W * 80 / 100;
+            for (idx, (&a, &b)) in luma0.iter().zip(luma1.iter()).enumerate() {
+                let d = (a - b).abs();
+                sum_all += d;
+                let px = idx % HL_W;
+                if px < edge_w || px >= HL_W.saturating_sub(edge_w) {
+                    sum_edge += d;
+                    cnt_edge += 1;
+                } else if px >= center_x0 && px < center_x1 {
+                    sum_center += d;
+                    cnt_center += 1;
+                }
+            }
+            let mean_all = sum_all / luma0.len().max(1) as f64;
+            let edge_m = sum_edge / cnt_edge.max(1) as f64;
+            let center_m = sum_center / cnt_center.max(1) as f64;
+            let pen = if edge_m > 22.0 && edge_m > center_m * 2.2 {
+                0.78
+            } else {
+                1.0
+            };
+            (mean_all, pen)
         } else {
-            0.0
+            (0.0, 1.0)
         };
 
         let sharp_norm = (sharpness / 3500.0).min(1.0);
@@ -363,7 +386,8 @@ pub fn select_best_clip_segment_with_face_weight(
         let color_norm = (color_richness / 0.35).min(1.0);
         let total =
             (sharp_norm * 0.40 + contrast_norm * 0.25 + motion_norm * 0.20 + color_norm * 0.15)
-                * exposure;
+                * exposure
+                * edge_penalty;
 
         let frame_sig = compute_rgb_grid_signature(f0, HL_W, HL_H);
         entries.push((

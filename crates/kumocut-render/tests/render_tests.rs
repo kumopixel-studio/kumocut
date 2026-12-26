@@ -10565,3 +10565,144 @@ fn v2121_subject_dodge_subtitle_phrasing_fadeout_viz_and_stationary_chapterbar()
         "{vf1}"
     );
 }
+
+#[test]
+fn v2125_focal_ken_burns_audio_continuity_and_docu_chronology() {
+    use kumocut_render::{
+        RenderBackend, RenderOptions, apply_focal_ken_burns, audit_audio_continuity, render_project,
+    };
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Focal Ken Burns targets right-side high-contrast subject (focal_x > 0.58, pan_x < 0.0)
+    let right_mp4 = tmp.path().join("right_subject.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x0d1520:size=640x360:rate=24:duration=3.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=160x160:rate=24:duration=3.0",
+        "-filter_complex",
+        "[0:v][1:v]overlay=W-w-40:(H-h)/2[v]",
+        "-map",
+        "[v]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        right_mp4.to_str().unwrap(),
+    ]);
+    let mut kb = TimelineProject::new_with_preset("v2125_kb", ProjectPreset::Landscape16x9);
+    kb.add_video_clip(
+        right_mp4.to_string_lossy().to_string(),
+        0.0,
+        2.6,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let r1 = apply_focal_ken_burns(&mut kb, 1.08).unwrap();
+    assert_eq!(r1.clips_animated, 1, "{r1:?}");
+    assert!(r1.items[0].focal_x > 0.58, "{r1:?}");
+    assert!(r1.items[0].pan_x < 0.0, "{r1:?}");
+    let r2 = apply_focal_ken_burns(&mut kb, 1.08).unwrap();
+    assert_eq!(r2.clips_animated, 0, "{r2:?}");
+    assert_eq!(r2.skipped_existing_keyframes, 1, "{r2:?}");
+    let out_mp4 = tmp.path().join("kb_out.mp4");
+    render_project(
+        &kb,
+        &RenderOptions {
+            output_path: out_mp4,
+            backend: RenderBackend::Ffmpeg,
+            crf: 28,
+            preset: "ultrafast".to_string(),
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+
+    // 2. audit_audio_continuity flags gain jump, abrupt BGM fade, and VO overlap -> 100/100 once fixed
+    let bgm_wav = tmp.path().join("bgm.wav");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=220:sample_rate=48000:duration=7.0",
+        "-c:a",
+        "pcm_s16le",
+        "-y",
+        bgm_wav.to_str().unwrap(),
+    ]);
+    let mut ac = TimelineProject::new_with_preset("v2125_ac", ProjectPreset::Landscape16x9);
+    ac.add_video_clip(
+        right_mp4.to_string_lossy().to_string(),
+        0.0,
+        3.0,
+        0.2,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    ac.add_video_clip(
+        right_mp4.to_string_lossy().to_string(),
+        0.0,
+        3.5,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    ac.add_bgm(
+        bgm_wav.to_string_lossy().to_string(),
+        0.0,
+        Some(6.5),
+        -16.0,
+        false,
+        0.0,
+        0.0,
+        None,
+    )
+    .unwrap();
+    ac.add_audio_bed(kumocut_timeline::AudioBedParams {
+        source: bgm_wav.to_string_lossy().to_string(),
+        kind: kumocut_timeline::AudioBedKind::Voiceover,
+        start_sec: 0.2,
+        end_sec: Some(2.6),
+        volume_db: 0.0,
+        voice_polish: true,
+        ..kumocut_timeline::AudioBedParams::default()
+    })
+    .unwrap();
+    ac.add_audio_bed(kumocut_timeline::AudioBedParams {
+        source: bgm_wav.to_string_lossy().to_string(),
+        kind: kumocut_timeline::AudioBedKind::Voiceover,
+        start_sec: 2.0,
+        end_sec: Some(4.0),
+        volume_db: 0.0,
+        voice_polish: true,
+        ..kumocut_timeline::AudioBedParams::default()
+    })
+    .unwrap();
+    let bad = audit_audio_continuity(&ac);
+    assert!(bad.clip_gain_jumps >= 1, "{bad:?}");
+    assert!(bad.bgm_fade_issues >= 1, "{bad:?}");
+    assert!(bad.vo_overlaps >= 1, "{bad:?}");
+    assert!(bad.continuity_score_0_100 < 70, "{bad:?}");
+
+    ac.video_track[0].volume = 0.45;
+    ac.video_track[1].volume = 0.45;
+    ac.original_duck_db = Some(-11.0);
+    ac.bgm_track[0].fade_in_sec = 0.4;
+    ac.bgm_track[0].fade_out_sec = 0.8;
+    ac.audio_beds[1].start_sec = 2.8;
+    let good = audit_audio_continuity(&ac);
+    assert_eq!(good.continuity_score_0_100, 100, "{good:?}");
+    assert!(good.issues.is_empty(), "{good:?}");
+}
