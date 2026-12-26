@@ -1,8 +1,8 @@
 # kumocut
 
-**AI-Native video editor & AI Director engine written in Rust (`v2.0.20`)** — CLI, **89-tool MCP server**, declarative Timeline IR, `wgpu` + WGSL GPU shader engine, `cosmic-text` + `tiny-skia` vector graphics, **10-genre AI Director** (with semantic B-roll matching, smart highlight selection & viral Shorts extractor), pure-Rust **YuNet neural face/landmark `auto-reframe`**, **Descript-style text-based editing**, broadcast vocal DSP & **bar-aligned BGM auto-remix**, **DocuStudio documentary core**, **bilingual subtitles & SRT/VTT/chapters publish pack**, **FCPXML 1.10 / CMX 3600 EDL export**, **hardware H.264 probe/fallback (`NVENC`/`QSV`/`AMF`/`VideoToolbox`) & proxy generator**, **optical-flow slow-mo (`minterpolate`)**, **multi-aspect batch export (`-16.0 LUFS` default)**, **smoothstep gradient project thumbnail studio**, **canonical link dedup library**, **compliant 4-layer provider registry**, dual-mode **Tauri v2 desktop + `--web` cinema workstation**, and a license-aware CC0 asset hub.
+**AI-Native video editor & AI Director engine written in Rust (`v2.0.24`)** — CLI, **90-tool MCP server**, declarative Timeline IR, `wgpu` + WGSL GPU shader engine, `cosmic-text` + `tiny-skia` vector graphics, **10-genre AI Director** (with semantic B-roll matching, smart highlight selection, sentence-aligned cuts & calibrated Whisper `--auto-asr` viral Shorts extractor), pure-Rust **YuNet neural face/landmark `auto-reframe`**, **Descript-style text-based editing**, broadcast vocal DSP & **bar-aligned BGM auto-remix**, **DocuStudio documentary core**, **high-contrast bilingual subtitles & SRT/VTT/chapters publish pack**, **FCPXML 1.10 / CMX 3600 EDL export**, **hardware H.264 probe/fallback (`NVENC`/`QSV`/`AMF`/`VideoToolbox`) & proxy generator**, **optical-flow slow-mo (`minterpolate`)**, **multi-aspect batch export (`-16.0 LUFS` default)**, **smoothstep gradient project thumbnail studio (3 editorial layouts)**, **canonical link dedup library**, **compliant 4-layer provider registry**, dual-mode **Tauri v2 desktop + `--web` cinema workstation**, and a license-aware CC0 asset hub.
 
-> **中文简介**：`kumocut` 是一款用 Rust 编写、专为 AI Agent 原生设计的开源视频剪辑与导演引擎。在 `v2.0.20` 中，它提供 **89 个 MCP 工具**、**10 大 AI 导演预设品类**（含语义 B-roll 编排与高光选段的 `explore_vlog` 探索纪实）、**15 种矢量包装组件**、**6 套原创 CC0 17×17×17 `.cube` 3D LUT**、纯 Rust `tract-onnx` + MIT YuNet 神经人脸追踪、Descript 风格词级文字剪辑、广播级人声精修 + 小节级 BGM 自动重混、**DocuStudio 纪录片引擎**、**中英双语字幕及 SRT/VTT/章节发布包导出**、**硬件 H.264 编码探测与回退（已实测 `h264_amf`）+ 代理生成 + 爆款竖屏切片提取**、**FCPXML 1.10 / CMX 3600 EDL 专业 NLE 互导**、**光流慢放**、**多画幅批量导出（默认 `-16.0 LUFS`）**、**纯原片无接缝渐变封面海报工坊**，以及内置链接去重库、一键发布包与交付面板的 6 标签影院级 **`kumocut-ui --web`** 工作台。
+> **中文简介**：`kumocut` 是一款用 Rust 编写、专为 AI Agent 原生设计的开源视频剪辑与导演引擎。在 `v2.0.24` 中，它提供 **90 个 MCP 工具**、**10 大 AI 导演预设品类**（含语义 B-roll 编排、句尾切点吸附与高光选段的 `explore_vlog` 探索纪实）、**15 种矢量包装组件**、**6 套原创 CC0 17×17×17 `.cube` 3D LUT**、纯 Rust `tract-onnx` + MIT YuNet 神经人脸追踪、Descript 风格词级文字剪辑、广播级人声精修 + 小节级 BGM 自动重混、**DocuStudio 纪录片引擎**、**强描边高对比中英双语字幕及 SRT/VTT/章节发布包导出**、**硬件 H.264 编码探测与回退（已实测 `h264_amf`）+ 代理生成 (`media_make_proxies`) + 校准版 Whisper `--auto-asr` 爆款竖屏切片**、**FCPXML 1.10 / CMX 3600 EDL 专业 NLE 互导**、**光流慢放**、**多画幅批量导出（默认 `-16.0 LUFS`）**、**纯原片无接缝渐变封面海报工坊（支持底部居中/左下纪实/居中 3 种版式）**，以及内置 HW 编码开关、高光切片工坊、链接去重库与一键发布包的 6 标签影院级 **`kumocut-ui --web`** 工作台。
 
 ---
 
@@ -20,22 +20,22 @@
 - **`kumocut-ui`**: Dual-mode **Tauri v2 desktop app + `--web` / `--headless` browser AI Studio** (`tiny_http` serving bundled `ui/{index.html, app.js, styles.css}` with zero `/api` prefix): 4-tab workspace featuring **AI 导演** (9 genre cards + smart assistants), live **Health Badge** popover with jump-to-warning, **LUFS** target selector, **`A0 配音/环境`** track with `VP` pill, and full clip **Inspector**.
 - **`kumocut-cli`**: `kumocut` binary with `--json` output across all commands and an 8 MB main-thread stack runner on Windows.
 
-## Capabilities Snapshot (`v2.0.20`)
+## Capabilities Snapshot (`v2.0.24`)
 
 | Layer | Built-in Support |
 | --- | --- |
-| **AI Director Genres (10 Presets)** | `explainer`, `tvc`, `short-drama`, `vlog`, `compare`, `hype-montage`, `podcast-clip`, `documentary`, `knowledge-talk`, `explore-vlog` (semantic B-roll matching, zero trailing stubs, safe-zone de-confliction & highlight window picking) |
-| **MCP Tools** | **89** JSON-RPC 2.0 tools over stdio |
-| **Transitions / VFX / LUTs** | **18** GPU transitions · **18** effects · **6** procedural CC0 `17x17x17` `.cube` 3D LUTs (`kodak_2383_warm`, `fuji_eterna_soft`, `teal_orange_blockbuster`, `tokyo_cyber_night`, `apple_clean_tech`, `bleach_bypass_drama`) |
+| **AI Director Genres (10 Presets)** | `explainer`, `tvc`, `short-drama`, `vlog`, `compare`, `hype-montage`, `podcast-clip`, `documentary`, `knowledge-talk`, `explore-vlog` (semantic B-roll matching, sentence-end cut snapping, tail clip extension, zero trailing stubs, safe-zone de-confliction & highlight window picking) |
+| **MCP Tools** | **90** JSON-RPC 2.0 tools over stdio (incl. `media_make_proxies`) |
+| **Transitions / VFX / LUTs** | **18** GPU transitions · **18** effects (post-overlay master closing `FadeOut`) · **6** procedural CC0 `17x17x17` `.cube` 3D LUTs (`kodak_2383_warm`, `fuji_eterna_soft`, `teal_orange_blockbuster`, `tokyo_cyber_night`, `apple_clean_tech`, `bleach_bypass_drama`) |
 | **Vector Graphics** | **15** `cosmic-text` + `tiny-skia` kinds (incl. `CalloutPointer`, `HighlightBox`, `ProgressTracker`, `HookTitleCard`, `LocationStamp` frosted dark pill + crisp border, `BarChart`, `QuoteCard`, `ChapterBar`, `CompareLabel`) |
 | **Neural & Text Editing** | Pure-Rust `tract-onnx` + MIT YuNet (`face_detection_yunet_2023mar.onnx`, `0.78` threshold) active-speaker tracking · Descript-style word-timed filler/pause trimming & Paper Edit · `edge-tts` WordBoundary + FFmpeg 9.1 Whisper JSONL |
 | **Studio Audio** | `VoicePolishPreset::{Standard, PodcastStudio, VoiceIsolation, BroadcastWarm}` · `rubberband` pitch-safe speed · pink-filtered `room_tone_db` · bar-aligned `remix-bgm` · acyclic reverse ducking (`original_duck_db`) |
-| **DocuStudio Core** | `PreserveOriginal` / `HighlightRecut` modes · `ProtectedZone` · dual-track ivory/champagne-amber ASS subtitles (`Outline=2, Shadow=3`) + bilingual `secondary_text` · SHA-256 hash-cached single-segment narration · lock & fact-check audit · 6-file bundle |
-| **Pro NLE, HW & Delivery (`v2.0.9`–`v2.0.20`)** | Source-duration overshoot audit & `xfade`-safe render clamping · **FCPXML 1.10**, **CMX 3600 EDL**, **SRT / VTT / chapters** publish pack · **HW H.264 probe & fallback** (`h264_nvenc`/`h264_qsv`/`h264_amf`/`h264_videotoolbox` -> `libx264`, `--hw-accel`) · **proxy generator** (`media make-proxies`) · **viral Shorts extractor** (`director extract-shorts`) · **optical-flow slow-mo (`minterpolate`)** · bilingual CJK+ASCII B-roll matcher · **multi-aspect batch export** (`-16.0 LUFS` default) · **smart highlight selector** (`media select-highlight`) · **clean raw-frame gradient thumbnail studio** (`media thumbnail --project`) |
+| **DocuStudio Core** | `PreserveOriginal` / `HighlightRecut` modes · `ProtectedZone` · dual-track ivory/champagne-amber ASS subtitles (`Outline=2, Shadow=3`) + high-contrast bilingual `secondary_text` (`\bord3.0` / `\bord2.5`) · SHA-256 hash-cached single-segment narration · lock & fact-check audit · 6-file bundle |
+| **Pro NLE, HW & Delivery (`v2.0.9`–`v2.0.24`)** | Source-duration overshoot audit & `xfade`-safe render clamping · **FCPXML 1.10**, **CMX 3600 EDL**, **SRT / VTT / chapters** publish pack · **HW H.264 probe & fallback** (`h264_nvenc`/`h264_qsv`/`h264_amf`/`h264_videotoolbox` -> `libx264`, `--hw-accel`, honest `ffmpeg_args`) · **proxy generator** (`media make-proxies` / `media_make_proxies`) · **calibrated viral Shorts extractor** (`director extract-shorts --auto-asr`, percentile-relative window-mean RMS) · **optical-flow slow-mo (`minterpolate`)** · bilingual CJK+ASCII B-roll matcher · **multi-aspect batch export** (`-16.0 LUFS` default) · **smart highlight selector** (`media select-highlight`) · **clean raw-frame gradient thumbnail studio** (`media thumbnail --project --layout bottom-center\|bottom-left\|center`) |
 | **Library & Providers** | Canonical Work ID (Douyin/Bilibili/YouTube) + SHA-256 link dedup · 9-state lifecycle · CSV/JSON export · compliant 4-layer Provider/Account registry (env/keychain refs & `CODEX_HOME` only — zero secret copying/rotation) |
-| **Cinema Studio UI** | Native Tauri v2 desktop & `kumocut-ui --web` 6-tab workstation (`AI 导演`, `纪录片`, `文字剪辑`, `素材库`, `包装`, `协作`) with A-B preview toggle, protected-zone bands, narration editor, Provider status pill, **cross-platform link dedup form** (`/library`, `/library/register`), **one-click publish pack** (`/export/publish` + `#chapters-preview`), `/system/hw` probe route, delivery/poster panel (`FCPXML`/`EDL`/`批量多画幅`/`生成高清封面`), Inspector `光流慢放` toggle & bounded concurrent media worker pool (max `4` FFmpeg workers) |
+| **Cinema Studio UI** | Native Tauri v2 desktop & `kumocut-ui --web` 6-tab workstation (`AI 导演`, `纪录片`, `文字剪辑`, `素材库`, `包装`, `协作`) with A-B preview toggle, protected-zone bands, narration editor, Provider status pill, **HW encoder badge & export toggle** (`/system/hw`), **clickable Shorts extractor studio** (`/director/extract-shorts`), **thumbnail layout picker**, **cross-platform link dedup form** (`/library`, `/library/register`), **one-click publish pack** (`/export/publish` + `#chapters-preview`), delivery/poster panel (`FCPXML`/`EDL`/`批量多画幅`/`生成高清封面`), Inspector `光流慢放` toggle & bounded concurrent media worker pool (max `4` FFmpeg workers) |
 
-## Verified Release Evolution (`v1.1` → `v2.0.20`)
+## Verified Release Evolution (`v1.1` → `v2.0.24`)
 
 - **`v1.1`–`v2.0` (`5a3f1da`)** — 9-genre AI Director, 18 transitions/VFX, 10 vector overlays, 60 MCP tools, live `--web` Studio.
 - **`v2.0.1` (`bff00c5`)** — Word-timed `TimedWord` IR, `edge-tts` `WordBoundary`, FFmpeg 9.1 Whisper JSONL, real `KaraokePop`.
@@ -57,7 +57,11 @@
 - **`v2.0.17` (`851bb8b`)** — `LocationStamp` frosted dark backdrop + crisp border, YuNet threshold raised `0.55 -> 0.78`, tail `VolumeDb` fade-out keyframe, bilingual `SubtitleItem.secondary_text` ASS + CLI `--secondary-text`, `export srt|vtt|chapters`, MCP `87`.
 - **`v2.0.18` (`4d06687`)** — Hardware H.264 encoder probe & fallback (`hw.rs`, `--hw-accel`), proxy generator (`media make-proxies`), and viral Shorts extractor (`shorts.rs`, `director extract-shorts`), MCP `89`.
 - **`v2.0.19` (`bda7551`)** — `kumocut-ui --web` cross-platform link dedup library tab (`GET /library`, `POST /library/register`), one-click publish pack (`POST /export/publish` + `#chapters-preview`), `GET /system/hw` probe route & 60Hz `rafLoop` provider-poll fix (live `ego-browser` QA verified).
-- **`v2.0.20`** — Real-user `11月9日.mp4` Shorts extraction (`short_1`/`short_2` 9:16 timelines), `h264_amf` live HW render verification, bilingual `ExploreVlog` showcase (`0` warnings, `face_count=0` YuNet `0.78`, frosted `LocationStamp` verified, SRT/VTT/chapters pack), SOLO self-review `critique.md` & updated docs, MCP `89`.
+- **`v2.0.20` (`5a1bcae`)** — Real-user `11月9日.mp4` Shorts extraction (`short_1`/`short_2` 9:16 timelines), `h264_amf` live HW render verification, bilingual `ExploreVlog` showcase (`0` warnings, `face_count=0` YuNet `0.78`, frosted `LocationStamp` verified, SRT/VTT/chapters pack), SOLO self-review `critique.md` & updated docs, MCP `89`.
+- **`v2.0.21` (`b238b8c`)** — High-contrast bilingual ASS overrides (`\bord3.0`/`\bord2.5` + `\3c&H080A0C&`), Director closing-clip extension & clause-boundary cut snapping, tail `VolumeDb` fade guard lowered `2.0s -> 0.8s`, post-overlay master closing `FadeOut` (`[vfadeout_master]`), and honest `ffmpeg_args` reporting on HW encode.
+- **`v2.0.22` (`95fa0c3`)** — Percentile-relative (`p10..p95`) window-mean RMS calibration + optional local Whisper `--auto-asr` in `shorts.rs`, editorial `ThumbnailLayout` (`BottomCenter`/`BottomLeft`/`Center`), CLI `--layout`/`--auto-asr`, and MCP `media_make_proxies`, MCP **`90`**.
+- **`v2.0.23` (`80963ad`)** — `kumocut-ui --web` topbar `#hw-status-pill` & `#export-hw-accel` toggle, `POST /director/extract-shorts` + clickable Shorts studio, and `#thumb-layout` picker (live `ego-browser` QA verified: `HW: h264_amf`, `E=0.70`, `bottom_left` `1280x720`, zero overflow).
+- **`v2.0.24`** — Wave 6 bilingual documentary v3 (`0` warnings, `reported_cv=h264_amf`, `masterAfterAss=True`), `bottom-left` NASA crawler poster (`face_count=0`), real-user `11月9日.mp4` `--auto-asr` Shorts (`E=0.706` vs `0.597`, `hook_score=0.35`, 4 `KaraokePop` subs), SOLO watch `critique.md` & updated docs, MCP `90`.
 
 ## Quickstart
 
@@ -124,7 +128,7 @@ kumocut preview ui ./project.json
 kumocut-ui --web --project ./project.json
 ```
 
-### 3. Launch MCP Server (89 Tools)
+### 3. Launch MCP Server (90 Tools)
 
 ```bash
 kumocut mcp
@@ -149,13 +153,13 @@ All routes are served directly at `http://127.0.0.1:<port>/` (**no `/api` prefix
 
 - **Static UI**: `GET /`, `/index.html`, `/app.js`, `/styles.css`
 - **Read / Media**: `GET /state`, `GET /audit/cut`, `GET /providers`, `GET /system/hw`, `GET /library`, `GET /media?path=...` (HTTP `206` Range + image MIME types), `GET /waveform?path=...`, `GET /thumb?path=...`, `GET /vector-meta`, `GET /vector-png`
-- **Library & Pro Delivery**: `POST /library/register`, `POST /export/publish` (`SRT`+`VTT`+chapters), `POST /export/nle` (`fcpxml`/`edl`), `POST /export/batch` (`16x9`/`9x16`/`1x1`, `-16 LUFS` default), `POST /media/thumbnail` (clean raw-frame gradient poster)
+- **Library & Pro Delivery**: `POST /library/register`, `POST /director/extract-shorts`, `POST /export/publish` (`SRT`+`VTT`+chapters), `POST /export/nle` (`fcpxml`/`edl`), `POST /export/batch` (`16x9`/`9x16`/`1x1`, `-16 LUFS` default), `POST /media/thumbnail` (clean raw-frame gradient poster w/ `layout`)
 - **Transcript & Studio Audio**: `GET /transcript`, `POST /transcript/trim-fillers`, `POST /transcript/apply`, `POST /director/remix-bgm`, `POST /director/enhance-speech`
 - **DocuStudio**: `GET /docu/state`, `POST /docu/plan-gaps`, `POST /docu/narration/update`, `POST /docu/narration/synth`, `POST /docu/narration/lock`, `GET /docu/audit`, `POST /docu/export-bundle`
 - **AI Director**: `POST /director/auto-edit`, `/director/auto-reframe`, `/director/auto-grade`, `/director/snap-beats`, `/director/polish`
 - **Timeline / Session**: `POST /notify`, `/seek`, `/marker`, `/undo`, `/redo`, `/split`, `/clip/update`, `/subtitle/add`, `/effect/add`, `/transition/add`, `/demo-clip`, `/remove`, `/export`
 
-## Honest Scope & Known Limitations (`v2.0.20`)
+## Honest Scope & Known Limitations (`v2.0.24`)
 
 - **Local Whisper model size**: Default `ggml-base.bin` (148 MB) can produce occasional homophones on dramatic ancient-Chinese dialogue or footsteps hallucinations; supply `--asr-model small` for higher accuracy.
 - **CPU `minterpolate` cost**: Motion-compensated optical-flow slow-mo runs after scaling to canvas size, but long 1080p clips still encode significantly slower than frame-duplicated slow-mo on CPU-only hosts.
