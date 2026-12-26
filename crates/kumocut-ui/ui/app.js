@@ -81,6 +81,8 @@
     btnRebalanceTransitions: document.getElementById("btn-rebalance-transitions"),
     btnAuditVisualPacing: document.getElementById("btn-audit-visual-pacing"),
     btnOutroHold: document.getElementById("btn-outro-hold"),
+    btnAuditShotBoundaries: document.getElementById("btn-audit-shot-boundaries"),
+    btnCleanBoundaries: document.getElementById("btn-clean-boundaries"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2669,6 +2671,44 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`片尾黑场呼吸延展失败：${err}`, "error"); }
       finally { els.btnOutroHold.disabled = false; }
+    });
+
+    els.btnAuditShotBoundaries?.addEventListener("click", async () => {
+      els.btnAuditShotBoundaries.disabled = true;
+      showToast("正在扫描片段头尾内嵌硬切（闪头/闪尾）…");
+      try {
+        const res = await rpc("audit_shot_boundaries", "POST", "/audit/shot-boundaries", {
+          threshold: 0.24,
+        });
+        const r = res?.report || {};
+        const msg = `闪头闪尾体检：${r.boundary_score_0_100 ?? 0}/100 · 闪头 ${r.flash_head_count ?? 0} · 闪尾 ${r.flash_tail_count ?? 0}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
+      } catch (err) { showToast(`片段闪头闪尾体检失败：${err}`, "error"); }
+      finally { els.btnAuditShotBoundaries.disabled = false; }
+    });
+
+    els.btnCleanBoundaries?.addEventListener("click", async () => {
+      els.btnCleanBoundaries.disabled = true;
+      showToast("正在零漂移滑移片段入出点避开闪头闪尾…");
+      try {
+        const res = await rpc("clean_boundaries", "POST", "/director/clean-boundaries", {
+          threshold: 0.24,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `闪头闪尾精修：已滑移 ${r.clips_slipped ?? 0} 段 (${r.before_score_0_100 ?? 0}→${r.after_score_0_100 ?? 0})`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`镜头闪头闪尾精修失败：${err}`, "error"); }
+      finally { els.btnCleanBoundaries.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

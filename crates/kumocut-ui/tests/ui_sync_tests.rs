@@ -4258,3 +4258,122 @@ fn ui_v2139_visual_pacing_and_outro_hold_routes() {
     assert_eq!(vrep2["report"]["abrupt_outro"], false, "{vrep2}");
     assert_eq!(vrep2["report"]["visual_pacing_score_0_100"], 100, "{vrep2}");
 }
+
+#[test]
+fn ui_v2143_shot_boundaries_and_clean_routes() {
+    let dir = TempDir::new().unwrap();
+    let part_a = dir.path().join("a.mp4");
+    let part_b = dir.path().join("b.mp4");
+    let split = dir.path().join("split.mp4");
+    let list_txt = dir.path().join("list.txt");
+    for (p, color, dur) in [(&part_a, "0x1055D8", "1.5"), (&part_b, "0x121418", "4.5")] {
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:size=320x180:rate=24:duration={dur}"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-y",
+                ])
+                .arg(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    std::fs::write(
+        &list_txt,
+        format!(
+            "file '{}'\nfile '{}'\n",
+            part_a.to_string_lossy().replace('\\', "/"),
+            part_b.to_string_lossy().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+    assert!(
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "concat", "-safe", "0", "-i"])
+            .arg(&list_txt)
+            .args(["-c", "copy", "-y"])
+            .arg(&split)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let project_path = dir.path().join("v2143_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2143_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            split.to_string_lossy().to_string(),
+            0.7,
+            3.2,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let html = std::process::Command::new("curl")
+        .args(["-s", &format!("{base}/")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    assert!(html.contains("btn-audit-shot-boundaries"));
+    assert!(html.contains("btn-clean-boundaries"));
+    assert!(html.contains("视觉跳切节奏体检"));
+
+    let (bc1, brep1) = http_request(
+        &base,
+        "POST",
+        "/audit/shot-boundaries",
+        Some(&json!({ "threshold": 0.24 }).to_string()),
+    );
+    assert_eq!(bc1, 200, "{brep1}");
+    assert_eq!(brep1["report"]["flash_head_count"], 1, "{brep1}");
+    assert_eq!(brep1["report"]["boundary_score_0_100"], 85, "{brep1}");
+
+    let (cc1, crep1) = http_request(
+        &base,
+        "POST",
+        "/director/clean-boundaries",
+        Some(&json!({ "threshold": 0.24 }).to_string()),
+    );
+    assert_eq!(cc1, 200, "{crep1}");
+    assert_eq!(crep1["report"]["clips_slipped"], 1, "{crep1}");
+    assert_eq!(crep1["report"]["after_score_0_100"], 100, "{crep1}");
+
+    let (cc2, crep2) = http_request(
+        &base,
+        "POST",
+        "/director/clean-boundaries",
+        Some(&json!({ "threshold": 0.24 }).to_string()),
+    );
+    assert_eq!(cc2, 200, "{crep2}");
+    assert_eq!(crep2["report"]["clips_slipped"], 0, "{crep2}");
+
+    let (bc2, brep2) = http_request(
+        &base,
+        "POST",
+        "/audit/shot-boundaries",
+        Some(&json!({ "threshold": 0.24 }).to_string()),
+    );
+    assert_eq!(bc2, 200, "{brep2}");
+    assert_eq!(brep2["report"]["boundary_score_0_100"], 100, "{brep2}");
+}

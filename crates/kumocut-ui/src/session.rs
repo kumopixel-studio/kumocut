@@ -21,12 +21,13 @@ use kumocut_render::{
     apply_genre_cinema_look, apply_outro_breathing_hold, apply_smart_transitions_with_l_cut,
     apply_text_edits, apply_transcript_to_project, audit_audio_continuity, audit_audio_mix_balance,
     audit_clip_framing, audit_cut_continuity, audit_documentary, audit_publish_readiness,
-    audit_retention_pacing, audit_story_coherence, audit_subtitle_readability,
-    audit_transition_harmony, audit_visual_overlays, audit_visual_pacing, auto_balance_audio_mix,
-    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_sfx_project, balance_live_ambience, build_chapter_cards,
-    build_cold_open_hook, build_editable_transcript_from_subtitles,
-    build_short_project_from_candidate, build_social_delivery_pack, detect_available_hw_encoders,
+    audit_retention_pacing, audit_shot_boundaries, audit_story_coherence,
+    audit_subtitle_readability, audit_transition_harmony, audit_visual_overlays,
+    audit_visual_pacing, auto_balance_audio_mix, auto_fix_quality_gate, auto_generate_chapters,
+    auto_grade_project, auto_punch_in_project, auto_reframe_project, auto_sfx_project,
+    balance_live_ambience, build_chapter_cards, build_cold_open_hook,
+    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
+    build_social_delivery_pack, clean_shot_boundaries, detect_available_hw_encoders,
     detect_framing_bars, detect_media_baked_text, director_auto_edit, director_master_finish,
     director_polish, duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords,
     enhance_speech_file, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
@@ -4776,6 +4777,73 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                 None => json_response(
                                     500,
                                     &serde_json::json!({ "ok": false, "error": "missing outro hold report" }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                500,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/audit/shot-boundaries") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let threshold = v.get("threshold").and_then(|x| x.as_f64()).unwrap_or(0.24);
+                        match load_project(&core.project_path) {
+                            Ok(project) => match audit_shot_boundaries(&project, threshold) {
+                                Ok(rep) => json_response(
+                                    200,
+                                    &serde_json::json!({ "ok": true, "report": rep }),
+                                ),
+                                Err(err) => json_response(
+                                    400,
+                                    &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                500,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/clean-boundaries") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let threshold = v.get("threshold").and_then(|x| x.as_f64()).unwrap_or(0.24);
+                        let mut rep_res: Option<Result<_, String>> = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                rep_res = Some(
+                                    clean_shot_boundaries(project, threshold)
+                                        .map_err(|e| e.to_string()),
+                                );
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match rep_res {
+                                Some(Ok(rep)) => match core.reload_metadata_only(true) {
+                                    Ok(snapshot) => json_response(
+                                        200,
+                                        &serde_json::json!({
+                                            "ok": true,
+                                            "report": rep,
+                                            "snapshot": snapshot
+                                        }),
+                                    ),
+                                    Err(err) => json_response(
+                                        500,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                },
+                                Some(Err(msg)) => json_response(
+                                    400,
+                                    &serde_json::json!({ "ok": false, "error": msg }),
+                                ),
+                                None => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": "missing shot boundary clean report" }),
                                 ),
                             },
                             Err(err) => json_response(
