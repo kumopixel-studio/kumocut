@@ -356,8 +356,13 @@ pub fn build_short_project_from_candidate(
     transcript: Option<&AsrTranscript>,
 ) -> Result<TimelineProject, RenderError> {
     let mut proj = TimelineProject::new_with_preset(name, ProjectPreset::ShortDrama9x16);
-    let cuts = detect_scene_cuts_in_range(media, candidate.start_sec, candidate.end_sec, 0.28)
+    let mut cuts = detect_scene_cuts_in_range(media, candidate.start_sec, candidate.end_sec, 0.28)
         .unwrap_or_default();
+    // Low-key / dark-scene fallback: candlelit & night footage has lower normalized SAD (0.14..0.24).
+    if cuts.is_empty() && candidate.duration_sec >= 5.0 {
+        cuts = detect_scene_cuts_in_range(media, candidate.start_sec, candidate.end_sec, 0.14)
+            .unwrap_or_default();
+    }
     let mut raw_shots: Vec<(f64, f64)> = Vec::new();
     let mut cursor = candidate.start_sec;
     for cut_t in cuts {

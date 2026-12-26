@@ -5518,3 +5518,68 @@ fn v2030_quality_gate_and_genre_cinema_look() {
     assert!(err_gate.error_count >= 1);
     assert!(err_gate.score_0_100 <= 75);
 }
+
+#[test]
+fn v2032_dark_low_key_scene_cut_fallback_splits_short() {
+    use kumocut_render::{ShortCandidate, build_short_project_from_candidate};
+
+    let dir = TempDir::new().unwrap();
+    let dark_vid = dir.path().join("dark_two_scenes.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x100E0C:duration=3.0:size=640x360:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x2A2622:duration=3.0:size=640x360:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=220:duration=6.0",
+        "-filter_complex",
+        "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-map",
+        "2:a",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        dark_vid.to_str().unwrap(),
+    ]);
+
+    // Confirm the low-key cut is genuinely below the primary 0.28 threshold.
+    let hi_cuts = kumocut_render::detect_scene_cuts_in_range(&dark_vid, 0.0, 6.0, 0.28).unwrap();
+    assert!(
+        hi_cuts.is_empty(),
+        "expected synthetic low-key cut below 0.28, got {:?}",
+        hi_cuts
+    );
+
+    let cand = ShortCandidate {
+        rank: 1,
+        start_sec: 0.0,
+        end_sec: 6.0,
+        duration_sec: 6.0,
+        hook_score: 0.4,
+        speech_density: 0.2,
+        energy_score: 0.7,
+        suggested_title: "暗场测试".into(),
+        excerpt: "暗场测试".into(),
+    };
+    let short_p = build_short_project_from_candidate("s_dark", &dark_vid, &cand, None).unwrap();
+    assert!(
+        short_p.video_track.len() >= 2,
+        "expected dark-scene 0.14 fallback to split into >=2 clips, got {}",
+        short_p.video_track.len()
+    );
+}
