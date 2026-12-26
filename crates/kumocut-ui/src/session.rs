@@ -31,8 +31,8 @@ use kumocut_render::{
     inject_pattern_interrupts, inject_riser_impact_combos, plan_documentary_gaps, probe_media,
     probe_provider_account, remix_bgm_to_duration, render_frame_rgba, render_project,
     render_project_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
-    snap_dialogue_cuts_to_silence, snap_timeline_to_beats, synth_narration_segment,
-    transcribe_media, try_auto_transcribe_for_shorts,
+    shape_pacing_curve, snap_dialogue_cuts_to_silence, snap_timeline_to_beats, spot_vector_sfx,
+    synth_narration_segment, transcribe_media, try_auto_transcribe_for_shorts,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
@@ -3949,6 +3949,113 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                     ),
                                 }
                             }
+                        }
+                    }
+                    (Method::Post, "/director/spot-vector-sfx") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let volume_db = v
+                            .get("volume_db")
+                            .and_then(|x| x.as_f64())
+                            .map(|x| x as f32);
+                        let min_spacing_sec = v
+                            .get("min_spacing_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.8);
+                        let sfx_dir = core
+                            .project_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."))
+                            .join("auto_sfx");
+                        let mut rep_res: Option<Result<_, String>> = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                rep_res = Some(
+                                    spot_vector_sfx(project, &sfx_dir, volume_db, min_spacing_sec)
+                                        .map_err(|e| e.to_string()),
+                                );
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match rep_res {
+                                Some(Ok(rep)) => match core.reload_metadata_only(true) {
+                                    Ok(snapshot) => json_response(
+                                        200,
+                                        &serde_json::json!({
+                                            "ok": true,
+                                            "report": rep,
+                                            "snapshot": snapshot
+                                        }),
+                                    ),
+                                    Err(err) => json_response(
+                                        500,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                },
+                                Some(Err(msg)) => json_response(
+                                    400,
+                                    &serde_json::json!({ "ok": false, "error": msg }),
+                                ),
+                                None => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": "missing report" }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/pacing-curve") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let curve = v
+                            .get("curve")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("accelerando");
+                        let mut rep_res: Option<Result<_, String>> = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                rep_res = Some(
+                                    shape_pacing_curve(project, curve).map_err(|e| e.to_string()),
+                                );
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match rep_res {
+                                Some(Ok(rep)) => match core.reload_metadata_only(true) {
+                                    Ok(snapshot) => json_response(
+                                        200,
+                                        &serde_json::json!({
+                                            "ok": true,
+                                            "report": rep,
+                                            "snapshot": snapshot
+                                        }),
+                                    ),
+                                    Err(err) => json_response(
+                                        500,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                },
+                                Some(Err(msg)) => json_response(
+                                    400,
+                                    &serde_json::json!({ "ok": false, "error": msg }),
+                                ),
+                                None => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": "missing report" }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
                         }
                     }
                     (Method::Post, "/export/storyboard") => {

@@ -57,6 +57,8 @@
     btnRiserImpacts: document.getElementById("btn-riser-impacts"),
     btnClimaxStings: document.getElementById("btn-climax-stings"),
     btnSpeedRamps: document.getElementById("btn-speed-ramps"),
+    btnSpotVectorSfx: document.getElementById("btn-spot-vector-sfx"),
+    btnPacingCurve: document.getElementById("btn-pacing-curve"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2171,6 +2173,48 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`曲线变速应用失败：${err}`, "error"); }
       finally { els.btnSpeedRamps.disabled = false; }
+    });
+
+    els.btnSpotVectorSfx?.addEventListener("click", async () => {
+      els.btnSpotVectorSfx.disabled = true;
+      showToast("正在为矢量包装入场自动点映触感拟音…");
+      try {
+        const res = await rpc("spot_vector_sfx", "POST", "/director/spot-vector-sfx", {
+          min_spacing_sec: 0.8,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `图形拟音点映：新增 ${r.sfx_added ?? 0}/${r.overlays_scanned ?? 0} 处（跳过非拟音 ${r.skipped_non_tactile ?? 0}）`;
+        if (els.mixStatus) {
+          els.mixStatus.textContent = msg;
+          els.mixStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.sfx_added ?? 0) > 0 ? "ok" : "info");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`图形拟音点映失败：${err}`, "error"); }
+      finally { els.btnSpotVectorSfx.disabled = false; }
+    });
+
+    els.btnPacingCurve?.addEventListener("click", async () => {
+      els.btnPacingCurve.disabled = true;
+      showToast("正在塑形情绪呼吸曲线（accelerando）…");
+      try {
+        const res = await rpc("pacing_curve", "POST", "/director/pacing-curve", {
+          curve: "accelerando",
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = r.already_applied
+          ? "情绪呼吸曲线：已应用过（幂等跳过）"
+          : `情绪呼吸曲线：调整 ${r.clips_adjusted ?? 0}/${r.clips_scanned ?? 0} 段（时长 ${r.total_duration_before_sec ?? 0}s→${r.total_duration_after_sec ?? 0}s）`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.clips_adjusted ?? 0) > 0 ? "ok" : "info");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`情绪呼吸曲线失败：${err}`, "error"); }
+      finally { els.btnPacingCurve.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

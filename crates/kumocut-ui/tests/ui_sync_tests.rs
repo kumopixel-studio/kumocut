@@ -2922,3 +2922,109 @@ fn v2091_http_climax_stings_and_speed_ramps() {
     assert_eq!(rc2, 200);
     assert_eq!(rrep2["report"]["ramps_applied"], 0, "{rrep2}");
 }
+
+#[test]
+fn v2095_http_vector_sfx_and_pacing_curve() {
+    let tmp = TempDir::new().unwrap();
+    let clip = tmp.path().join("src16.mp4");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1d2633:size=320x180:r=24:d=16.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let project_path = tmp.path().join("qa_v2095.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "qa_v2095",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    for i in 0..4 {
+        project
+            .add_video_clip(
+                clip.to_string_lossy().to_string(),
+                (i * 4) as f64,
+                ((i + 1) * 4) as f64,
+                0.0,
+                true,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    project
+        .add_vector_overlay(
+            0.5,
+            3.5,
+            0.2,
+            0.2,
+            kumocut_timeline::VectorOverlayKind::LocationStamp {
+                location: "Tokyo".to_string(),
+                detail: "Act 1".to_string(),
+                coords_or_time: None,
+                accent_color: "#F59E0B".to_string(),
+            },
+        )
+        .unwrap();
+    project
+        .add_vector_overlay(
+            4.5,
+            8.0,
+            0.25,
+            0.25,
+            kumocut_timeline::VectorOverlayKind::InfoCard {
+                heading: "Key".to_string(),
+                body: "Detail".to_string(),
+                badge: Some("INFO".to_string()),
+                accent_color: "#38BDF8".to_string(),
+            },
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (vc1, vrep1) = http_request(
+        &base,
+        "POST",
+        "/director/spot-vector-sfx",
+        Some(&json!({ "min_spacing_sec": 0.8 }).to_string()),
+    );
+    assert_eq!(vc1, 200, "spot-vector-sfx failed: {vrep1}");
+    assert_eq!(vrep1["report"]["sfx_added"], 2, "{vrep1}");
+
+    let (vc2, vrep2) = http_request(&base, "POST", "/director/spot-vector-sfx", Some("{}"));
+    assert_eq!(vc2, 200);
+    assert_eq!(vrep2["report"]["sfx_added"], 0, "{vrep2}");
+
+    let (pc1, prep1) = http_request(
+        &base,
+        "POST",
+        "/director/pacing-curve",
+        Some(&json!({ "curve": "accelerando" }).to_string()),
+    );
+    assert_eq!(pc1, 200, "pacing-curve failed: {prep1}");
+    assert_eq!(prep1["report"]["already_applied"], false, "{prep1}");
+    assert!(
+        prep1["report"]["clips_adjusted"].as_u64().unwrap() >= 2,
+        "{prep1}"
+    );
+
+    let (pc2, prep2) = http_request(&base, "POST", "/director/pacing-curve", Some("{}"));
+    assert_eq!(pc2, 200);
+    assert_eq!(prep2["report"]["already_applied"], true, "{prep2}");
+}
