@@ -467,7 +467,8 @@ fn render_project_ffmpeg(
         matches!(
             s.position,
             SubtitlePosition::Bottom | SubtitlePosition::BottomLeft | SubtitlePosition::BottomRight
-        ) && (s.style == SubtitleStyle::Cinema
+        ) && (project.subtitle_scrim
+            || s.style == SubtitleStyle::Cinema
             || (project.cinema.is_some()
                 && matches!(s.style, SubtitleStyle::Default | SubtitleStyle::Punch)))
     });

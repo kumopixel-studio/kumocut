@@ -1405,7 +1405,8 @@ pub fn audit_subtitle_readability(
         let has_bottom_scrim = matches!(
             sub.position,
             SubtitlePosition::Bottom | SubtitlePosition::BottomLeft | SubtitlePosition::BottomRight
-        ) && (sub.style == kumocut_timeline::SubtitleStyle::Cinema
+        ) && (project.subtitle_scrim
+            || sub.style == kumocut_timeline::SubtitleStyle::Cinema
             || (project.cinema.is_some()
                 && matches!(
                     sub.style,
@@ -3286,6 +3287,9 @@ pub(crate) fn clip_has_baked_text(
     out_sec: f64,
     samples_per_clip: usize,
 ) -> Option<(f32, &'static str, f64)> {
+    let is_portrait = crate::probe::probe_media(path)
+        .map(|info| info.height > info.width)
+        .unwrap_or(false);
     let n = samples_per_clip.clamp(1, 5);
     let dur = out_sec - in_sec;
     let sample_ts: Vec<f64> = if n == 1 {
@@ -3298,8 +3302,10 @@ pub(crate) fn clip_has_baked_text(
     let mut hits = 0_usize;
     let mut best_hit: Option<(f32, &'static str, f64)> = None;
     for t in sample_ts {
-        if let Ok(rgba) = crate::storyboard::extract_scaled_rgba_frame(path, t, 480, 270) {
-            let (hit, score, zone) = crate::storyboard::detect_baked_text_zone(&rgba, 480, 270);
+        if let Ok((rgba, fw, fh)) =
+            crate::storyboard::extract_native_aspect_rgba_frame(path, t, is_portrait)
+        {
+            let (hit, score, zone) = crate::storyboard::detect_baked_text_zone(&rgba, fw, fh);
             if hit && score >= 0.62 {
                 hits += 1;
                 if best_hit.is_none_or(|(bs, _, _)| score > bs) {
@@ -3332,6 +3338,9 @@ pub fn audit_baked_text_collisions(
             continue;
         }
         clips_checked += 1;
+        let is_portrait_src = crate::probe::probe_media(path)
+            .map(|info| info.height > info.width)
+            .unwrap_or(false);
         let (ts, te) = insp
             .get(idx)
             .map(|c| (c.timeline_start_sec, c.timeline_end_sec))
@@ -3339,7 +3348,6 @@ pub fn audit_baked_text_collisions(
         let best_hit = clip_has_baked_text(path, clip.in_sec, clip.out_sec, n);
 
         if let Some((score, zone, source_sec)) = best_hit {
-            baked_text_clips += 1;
             let sub_overlap = project
                 .subtitle_track
                 .iter()
@@ -3349,6 +3357,10 @@ pub fn audit_baked_text_collisions(
                 .iter()
                 .any(|v| v.end_sec > ts + 0.05 && v.start_sec < te - 0.05 && v.y >= 0.55);
             let collides_with_overlay = sub_overlap || vec_overlap;
+            if is_portrait_src && zone == "lower_center" && !collides_with_overlay {
+                continue;
+            }
+            baked_text_clips += 1;
             if collides_with_overlay {
                 overlay_collisions += 1;
             }
@@ -3664,6 +3676,191 @@ pub fn audit_eyetrace_framing(
         opening_foreground_blocks,
         eyetrace_jumps,
         eyetrace_score_0_100,
+        issues,
+        suggestions,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleHygieneIssue {
+    pub subtitle_id: String,
+    pub code: String,
+    pub time_sec: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleHygieneReport {
+    pub subtitles_checked: usize,
+    pub asr_noise_count: usize,
+    pub double_subtitle_count: usize,
+    pub unscrimmed_glare_count: usize,
+    pub hygiene_score_0_100: u32,
+    pub issues: Vec<SubtitleHygieneIssue>,
+    pub suggestions: Vec<String>,
+}
+
+/// Audits subtitles for Whisper stage-direction/CC noise, double-subtitle collisions against
+/// burned-in `lower_center` dialogue captions, and un-scrimmed bright-background glare.
+pub fn audit_subtitle_hygiene(
+    project: &TimelineProject,
+) -> Result<SubtitleHygieneReport, RenderError> {
+    let insp = project.inspect().video_clips;
+    let mut src_cache: std::collections::HashMap<String, (bool, bool)> =
+        std::collections::HashMap::new();
+    let mut asr_noise_count = 0_usize;
+    let mut double_subtitle_count = 0_usize;
+    let mut unscrimmed_glare_count = 0_usize;
+    let mut issues = Vec::new();
+    let mut suggestions = Vec::new();
+
+    for sub in &project.subtitle_track {
+        if crate::asr::has_asr_hygiene_noise(&sub.text) {
+            asr_noise_count += 1;
+            issues.push(SubtitleHygieneIssue {
+                subtitle_id: sub.id.clone(),
+                code: "asr_bracket_noise".to_string(),
+                time_sec: round2(sub.start_sec),
+                message: format!(
+                    "Subtitle '{}' contains ASR bracket/CC noise: {:?}",
+                    sub.id, sub.text
+                ),
+            });
+        }
+
+        let is_bottom = matches!(
+            sub.position,
+            SubtitlePosition::Bottom | SubtitlePosition::BottomLeft | SubtitlePosition::BottomRight
+        );
+        if is_bottom && !insp.is_empty() {
+            let dur = (sub.end_sec - sub.start_sec).max(0.1);
+            let mid_t = (sub.start_sec + sub.end_sec) * 0.5;
+            if let Some((ci, span)) = insp.iter().enumerate().find(|(_, c)| {
+                mid_t >= c.timeline_start_sec - 0.02 && mid_t <= c.timeline_end_sec + 0.02
+            }) && let Some(clip) = project.video_track.get(ci)
+            {
+                let path = Path::new(&clip.source);
+                let (is_portrait, exists) =
+                    *src_cache.entry(clip.source.clone()).or_insert_with(|| {
+                        let ok = path.exists() && !crate::render::is_still_image_path(&clip.source);
+                        let port = ok
+                            && crate::probe::probe_media(path)
+                                .map(|i| i.height > i.width)
+                                .unwrap_or(false);
+                        (port, ok)
+                    });
+                if exists {
+                    let speed = clip.effective_speed().max(0.1);
+                    let probe_src_t = |tl_t: f64| {
+                        (clip.in_sec + (tl_t - span.timeline_start_sec).max(0.0) * speed)
+                            .clamp(clip.in_sec, clip.out_sec)
+                    };
+                    let check_frame = |tl_t: f64, min_score: f32| -> Option<f32> {
+                        let (rgba, fw, fh) = crate::storyboard::extract_native_aspect_rgba_frame(
+                            path,
+                            probe_src_t(tl_t),
+                            is_portrait,
+                        )
+                        .ok()?;
+                        let (hit, score, zone) =
+                            crate::storyboard::detect_baked_text_zone(&rgba, fw, fh);
+                        if hit && zone == "lower_center" && score >= min_score {
+                            Some(score)
+                        } else {
+                            None
+                        }
+                    };
+                    let t1 = mid_t;
+                    let t2 = sub.start_sec + dur * 0.25;
+                    let t3 = sub.start_sec + dur * 0.75;
+                    let collision_score = if is_portrait {
+                        check_frame(t1, 0.50)
+                            .or_else(|| check_frame(t2, 0.50))
+                            .or_else(|| check_frame(t3, 0.50))
+                    } else if let Some(s1) = check_frame(t1, 0.72) {
+                        check_frame(t2, 0.72)
+                            .or_else(|| check_frame(t3, 0.72))
+                            .map(|s2| s1.max(s2))
+                    } else {
+                        None
+                    };
+                    if let Some(score) = collision_score {
+                        double_subtitle_count += 1;
+                        issues.push(SubtitleHygieneIssue {
+                            subtitle_id: sub.id.clone(),
+                            code: "double_subtitle_collision".to_string(),
+                            time_sec: round2(sub.start_sec),
+                            message: format!(
+                                "Subtitle '{}' collides with burned-in lower_center caption (score={score:.2})",
+                                sub.id
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if !project.subtitle_track.is_empty()
+        && let Ok(rd) = audit_subtitle_readability(project, 12)
+    {
+        for sample in rd.samples {
+            if sample.legibility != "bright_background" && sample.legibility != "high_glare" {
+                continue;
+            }
+            if let Some(sub) = project
+                .subtitle_track
+                .iter()
+                .find(|s| s.id == sample.subtitle_id)
+            {
+                let is_bottom = matches!(
+                    sub.position,
+                    SubtitlePosition::Bottom
+                        | SubtitlePosition::BottomLeft
+                        | SubtitlePosition::BottomRight
+                );
+                let has_scrim = project.subtitle_scrim
+                    || sub.style == kumocut_timeline::SubtitleStyle::Cinema
+                    || (project.cinema.is_some()
+                        && matches!(
+                            sub.style,
+                            kumocut_timeline::SubtitleStyle::Default
+                                | kumocut_timeline::SubtitleStyle::Punch
+                        ));
+                if is_bottom && !has_scrim {
+                    unscrimmed_glare_count += 1;
+                    issues.push(SubtitleHygieneIssue {
+                        subtitle_id: sub.id.clone(),
+                        code: "unscrimmed_glare_subtitle".to_string(),
+                        time_sec: sample.time_sec,
+                        message: format!(
+                            "Subtitle '{}' sits over {} (luma={:.1}) without lower-third scrim",
+                            sub.id, sample.legibility, sample.roi_mean_luma
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let hygiene_score_0_100 = 100u32.saturating_sub(
+        (asr_noise_count as u32) * 15
+            + (double_subtitle_count as u32) * 20
+            + (unscrimmed_glare_count as u32) * 15,
+    );
+    if hygiene_score_0_100 < 100 {
+        suggestions.push(
+            "Run `timeline heal-subtitles` to strip ASR noise, resolve double subtitles, and enable lower-third glare scrim."
+                .to_string(),
+        );
+    }
+
+    Ok(SubtitleHygieneReport {
+        subtitles_checked: project.subtitle_track.len(),
+        asr_noise_count,
+        double_subtitle_count,
+        unscrimmed_glare_count,
+        hygiene_score_0_100,
         issues,
         suggestions,
     })

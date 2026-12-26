@@ -606,6 +606,7 @@ impl TimelineProject {
             narration_segments: Vec::new(),
             original_duck_db: None,
             target_lufs: None,
+            subtitle_scrim: false,
         }
     }
 

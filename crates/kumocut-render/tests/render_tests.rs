@@ -11920,3 +11920,182 @@ fn v2153_eyetrace_audit_and_two_shot_framing() {
     let whip = audit_eyetrace_framing(&wproj).unwrap();
     assert_eq!(whip.eyetrace_jumps, 1, "{whip:?}");
 }
+
+#[test]
+fn v2157_subtitle_hygiene_glare_scrim_and_portrait_baked_text() {
+    use kumocut_render::{
+        RenderOptions, audit_baked_text_collisions, audit_subtitle_hygiene,
+        audit_subtitle_readability, clean_chinese_asr_text, detect_media_baked_text,
+        heal_subtitle_hygiene, render_project,
+    };
+    use kumocut_timeline::{SubtitlePosition, SubtitleSource, SubtitleStyle};
+
+    // 1. ASR bracket / CC boilerplate stripping
+    assert_eq!(clean_chinese_asr_text("(拍摄)行吧"), "行吧");
+    assert_eq!(clean_chinese_asr_text("[音乐]你好（笑）"), "你好");
+    assert_eq!(clean_chinese_asr_text("请不吝点赞订阅"), "");
+    assert_eq!(clean_chinese_asr_text("【鼓掌】"), "");
+
+    let dir = TempDir::new().unwrap();
+
+    // 2. Bright white background + Default bottom subtitle (cinema: None) -> glare scrim auto-enabled
+    let bright = dir.path().join("bright_16x9.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=white:size=320x180:rate=24:duration=2.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&bright)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut bproj = TimelineProject::new_with_preset("v2157_glare", ProjectPreset::Landscape16x9);
+    bproj
+        .add_video_clip(
+            bright.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    bproj
+        .add_subtitle(
+            0.1,
+            1.9,
+            "明亮背景测试".to_string(),
+            SubtitleStyle::Default,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    let b_bad = audit_subtitle_hygiene(&bproj).unwrap();
+    assert_eq!(b_bad.unscrimmed_glare_count, 1, "{b_bad:?}");
+    let b_heal = heal_subtitle_hygiene(&mut bproj).unwrap();
+    assert!(b_heal.scrim_enabled, "{b_heal:?}");
+    assert!(bproj.subtitle_scrim);
+    assert_eq!(b_heal.after_score_0_100, 100, "{b_heal:?}");
+    let rd = audit_subtitle_readability(&bproj, 4).unwrap();
+    assert!(
+        rd.samples[0].roi_mean_luma < 245.0,
+        "expected scrim attenuation on white frame: {rd:?}"
+    );
+    let out_mp4 = dir.path().join("glare_scrimmed.mp4");
+    render_project(&bproj, &RenderOptions::new(&out_mp4)).unwrap();
+    assert!(out_mp4.exists());
+
+    // 3. Native 540x960 portrait clip with burned-in white bottom text
+    let port = dir.path().join("portrait_baked.mp4");
+    let font = kumocut_render::find_default_font().expect("system font required for drawtext test");
+    let font_esc = kumocut_render::escape_ffmpeg_filter_path(&font);
+    let dt_filter = format!(
+        "drawtext=fontfile='{font_esc}':text='HELLOSUBTITLELINE':x=(w-text_w)/2:y=h*0.76:fontsize=34:fontcolor=white:borderw=2:bordercolor=black"
+    );
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x161b22:size=540x960:rate=24:duration=2.5",
+                "-vf",
+                &dt_filter,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&port)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let det = detect_media_baked_text(&port, 4).unwrap();
+    assert!(det.likely_has_baked_text, "{det:?}");
+
+    let mut pproj = TimelineProject::new_with_preset("v2157_port", ProjectPreset::ShortDrama9x16);
+    pproj
+        .add_video_clip(
+            port.to_string_lossy().to_string(),
+            0.0,
+            2.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    pproj
+        .add_subtitle(
+            0.2,
+            2.2,
+            "(拍摄)台词测试".to_string(),
+            SubtitleStyle::Punch,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    pproj.subtitle_track[0].source = SubtitleSource::LiveDialogue;
+
+    let p_bad = audit_subtitle_hygiene(&pproj).unwrap();
+    assert_eq!(p_bad.asr_noise_count, 1, "{p_bad:?}");
+    assert_eq!(p_bad.double_subtitle_count, 1, "{p_bad:?}");
+    let p_heal = heal_subtitle_hygiene(&mut pproj).unwrap();
+    assert_eq!(p_heal.texts_cleaned, 1, "{p_heal:?}");
+    assert_eq!(p_heal.duplicate_subs_suppressed, 1, "{p_heal:?}");
+    assert_eq!(p_heal.after_score_0_100, 100, "{p_heal:?}");
+    assert!(pproj.subtitle_track.is_empty());
+    let bt_after = audit_baked_text_collisions(&pproj, 3).unwrap();
+    assert_eq!(bt_after.baked_text_score_0_100, 100, "{bt_after:?}");
+
+    // 4. Same portrait clip with AiNarration subtitle -> lifted to Top instead of dropped
+    let mut nproj = TimelineProject::new_with_preset("v2157_narr", ProjectPreset::ShortDrama9x16);
+    nproj
+        .add_video_clip(
+            port.to_string_lossy().to_string(),
+            0.0,
+            2.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    nproj
+        .add_subtitle(
+            0.2,
+            2.2,
+            "旁白解说".to_string(),
+            SubtitleStyle::Cinema,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    nproj.subtitle_track[0].source = SubtitleSource::AiNarration;
+    let n_heal = heal_subtitle_hygiene(&mut nproj).unwrap();
+    assert_eq!(n_heal.narration_subs_lifted, 1, "{n_heal:?}");
+    assert_eq!(n_heal.after_score_0_100, 100, "{n_heal:?}");
+    assert_eq!(nproj.subtitle_track[0].position, SubtitlePosition::Top);
+
+    // 5. Idempotency
+    let n_heal2 = heal_subtitle_hygiene(&mut nproj).unwrap();
+    assert_eq!(n_heal2.texts_cleaned, 0);
+    assert_eq!(n_heal2.duplicate_subs_suppressed, 0);
+    assert_eq!(n_heal2.narration_subs_lifted, 0);
+    assert!(!n_heal2.scrim_enabled);
+    assert_eq!(n_heal2.after_score_0_100, 100);
+}

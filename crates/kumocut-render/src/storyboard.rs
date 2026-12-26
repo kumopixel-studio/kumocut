@@ -385,6 +385,17 @@ pub(crate) fn extract_scaled_rgba_frame(
     Ok(out.stdout[..expected].to_vec())
 }
 
+/// Extracts a scaled RGBA frame matching native orientation (`270×480` portrait, `480×270` landscape).
+pub(crate) fn extract_native_aspect_rgba_frame(
+    source: &Path,
+    time_sec: f64,
+    is_portrait: bool,
+) -> Result<(Vec<u8>, u32, u32), RenderError> {
+    let (w, h) = if is_portrait { (270, 480) } else { (480, 270) };
+    let rgba = extract_scaled_rgba_frame(source, time_sec, w, h)?;
+    Ok((rgba, w, h))
+}
+
 /// Heuristic: checks if the bottom third center band contains high horizontal luminance
 /// edges plus very bright glyph pixels typical of burned-in short-drama subtitles.
 pub(crate) fn detect_bottom_subtitle_band(rgba: &[u8], w: u32, h: u32) -> bool {
@@ -448,9 +459,13 @@ pub(crate) fn detect_baked_text_zone(rgba: &[u8], w: u32, h: u32) -> (bool, f32,
     };
     let is_red_ink = |r: i32, g: i32, b: i32| r > 175 && r > g + 50 && r > b + 50;
     let is_ink = |r: i32, g: i32, b: i32, luma: f32| luma > 200.0 || is_red_ink(r, g, b);
+    let min_strokes: u32 = if w <= 320 { 5 } else { 7 };
+    let strong_strokes: u32 = if w <= 320 { 8 } else { 10 };
+    let min_text_rows: u32 = if w <= 320 { 4 } else { 5 };
 
     let mut any_hit = false;
     let mut best_score = 0.0_f32;
+    let mut best_strokes = 0_u32;
     let mut best_zone = "";
     for (name, xf0, xf1) in zones {
         let x0 = ((w as f32) * xf0) as u32;
@@ -460,6 +475,7 @@ pub(crate) fn detect_baked_text_zone(rgba: &[u8], w: u32, h: u32) -> (bool, f32,
         }
         let row_total = x1 - x0;
         let mut text_rows = 0_u32;
+        let mut zone_strokes = 0_u32;
         let mut quiet_rows = 0_u32;
         for y in y_start..y_end {
             let mut dark_px = 0_u32;
@@ -514,20 +530,32 @@ pub(crate) fn detect_baked_text_zone(rgba: &[u8], w: u32, h: u32) -> (bool, f32,
             if strokes <= 2 {
                 quiet_rows += 1;
             }
-            if strokes >= 7 && (dark_px * 100 >= row_total * 15 || strokes >= 10) {
+            if strokes >= min_strokes
+                && (dark_px * 100 >= row_total * 15 || strokes >= strong_strokes)
+            {
                 text_rows += 1;
+                zone_strokes += strokes;
             }
         }
-        let hit = text_rows >= 5
+        let hit = text_rows >= min_text_rows
             && text_rows <= ((total_rows * 65) / 100).max(6)
             && quiet_rows * 100 >= total_rows * 25;
         let score = (text_rows as f32 / 14.0).clamp(0.0, 1.0);
-        if hit && (!any_hit || score > best_score) {
+        if hit
+            && (!any_hit
+                || score > best_score + 1e-4
+                || ((score - best_score).abs() <= 1e-4 && zone_strokes > best_strokes))
+        {
             any_hit = true;
             best_score = score;
+            best_strokes = zone_strokes;
             best_zone = name;
-        } else if !any_hit && score > best_score {
+        } else if !any_hit
+            && (score > best_score + 1e-4
+                || ((score - best_score).abs() <= 1e-4 && zone_strokes > best_strokes))
+        {
             best_score = score;
+            best_strokes = zone_strokes;
             best_zone = name;
         }
     }

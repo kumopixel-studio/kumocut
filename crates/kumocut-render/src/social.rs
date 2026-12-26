@@ -225,10 +225,13 @@ pub fn detect_media_baked_text(
         }
     }
 
+    let is_portrait = info.height > info.width;
     for t in sample_ts {
-        if let Ok(rgba) = crate::storyboard::extract_scaled_rgba_frame(media, t, 480, 270) {
+        if let Ok((rgba, fw, fh)) =
+            crate::storyboard::extract_native_aspect_rgba_frame(media, t, is_portrait)
+        {
             checked += 1;
-            let (hit, score, zone) = crate::storyboard::detect_baked_text_zone(&rgba, 480, 270);
+            let (hit, score, zone) = crate::storyboard::detect_baked_text_zone(&rgba, fw, fh);
             if hit {
                 hit_count += 1;
                 sample_hits_sec.push((t * 100.0).round() / 100.0);
@@ -6810,6 +6813,7 @@ pub fn clean_shot_boundaries(
     let before_score_0_100 =
         crate::audit::audit_shot_boundaries(project, thr)?.boundary_score_0_100;
     let can_ar = (project.canvas.width.max(1) as f64) / (project.canvas.height.max(1) as f64);
+    let spans = project.inspect().video_clips;
 
     let mut clips_scanned = 0_usize;
     let mut clips_slipped = 0_usize;
@@ -6900,10 +6904,68 @@ pub fn clean_shot_boundaries(
                 }
             }
         }
+        if slipped.is_none()
+            && let Some(&last) = cuts.last()
+        {
+            let fwd_in = r2(last + 0.08);
+            let fwd_out = r2(fwd_in + dur);
+            if window_ok(fwd_in, fwd_out) {
+                slipped = Some((fwd_in, fwd_out, "flash_cluster_forward"));
+            }
+        }
+        if slipped.is_none() {
+            let search_lo = (old_in - 18.0).max(0.0);
+            let search_hi = (old_out + 18.0).min(media_dur);
+            let mut cands: Vec<f64> = Vec::new();
+            if let Ok(near_cuts) = crate::autocut::detect_scene_cuts_in_range_with_margin(
+                sp, search_lo, search_hi, thr, 0.18,
+            ) {
+                for c in near_cuts {
+                    cands.push(r2(c + 0.08));
+                    cands.push(r2(c - dur - 0.08));
+                }
+            }
+            for k in 1..=6 {
+                let step = 2.5 * (k as f64);
+                cands.push(r2(old_in + step));
+                cands.push(r2(old_in - step));
+            }
+            cands.sort_by(|a, b| (a - old_in).abs().total_cmp(&(b - old_in).abs()));
+            for cand_in in cands {
+                let cand_out = r2(cand_in + dur);
+                if window_ok(cand_in, cand_out) {
+                    slipped = Some((cand_in, cand_out, "nearby_cut_aligned"));
+                    break;
+                }
+            }
+        }
 
         if let Some((new_in, new_out, kind)) = slipped {
+            let delta = new_in - old_in;
+            let clip_speed = project.video_track[idx].effective_speed().max(0.1);
             project.video_track[idx].in_sec = new_in;
             project.video_track[idx].out_sec = new_out;
+            if let Some(span) = spans.get(idx) {
+                let ts = span.timeline_start_sec;
+                let te = span.timeline_end_sec;
+                let shift_tl = -delta / clip_speed;
+                project.subtitle_track.retain_mut(|sub| {
+                    if sub.source != kumocut_timeline::SubtitleSource::LiveDialogue {
+                        return true;
+                    }
+                    let mid = (sub.start_sec + sub.end_sec) * 0.5;
+                    if mid < ts - 0.05 || mid > te + 0.05 {
+                        return true;
+                    }
+                    sub.start_sec = (sub.start_sec + shift_tl).clamp(ts, te);
+                    sub.end_sec = (sub.end_sec + shift_tl).clamp(ts, te);
+                    for w in &mut sub.words {
+                        w.start_sec = (w.start_sec + shift_tl).clamp(ts, te);
+                        w.end_sec = (w.end_sec + shift_tl).clamp(w.start_sec, te);
+                    }
+                    sub.end_sec - sub.start_sec >= 0.25
+                });
+            }
             let recentered = recenter_portrait_cover_clip(&mut project.video_track[idx], can_ar);
             if recentered {
                 portrait_recentered += 1;
@@ -7498,5 +7560,79 @@ pub fn optimize_eyetrace_framing(
         before_score_0_100,
         after_score_0_100,
         items,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleHygieneHealReport {
+    pub subtitles_checked: usize,
+    pub texts_cleaned: usize,
+    pub duplicate_subs_suppressed: usize,
+    pub narration_subs_lifted: usize,
+    pub scrim_enabled: bool,
+    pub before_score_0_100: u32,
+    pub after_score_0_100: u32,
+}
+
+/// Idempotently cleans Whisper stage-direction/CC noise, suppresses duplicate `LiveDialogue`
+/// subtitles over native burned-in captions (lifting narration/manual captions to `Top`),
+/// and enables explicit lower-third glare scrim when bottom subtitles sit over bright frames.
+pub fn heal_subtitle_hygiene(
+    project: &mut TimelineProject,
+) -> Result<SubtitleHygieneHealReport, RenderError> {
+    let before = crate::audit::audit_subtitle_hygiene(project)?;
+    let subtitles_checked = before.subtitles_checked;
+    let double_ids: std::collections::HashSet<String> = before
+        .issues
+        .iter()
+        .filter(|i| i.code == "double_subtitle_collision")
+        .map(|i| i.subtitle_id.clone())
+        .collect();
+
+    let mut texts_cleaned = 0_usize;
+    let mut duplicate_subs_suppressed = 0_usize;
+    let mut narration_subs_lifted = 0_usize;
+    let mut kept = Vec::with_capacity(project.subtitle_track.len());
+
+    for mut sub in std::mem::take(&mut project.subtitle_track) {
+        let cleaned = crate::asr::clean_chinese_asr_text(&sub.text);
+        if cleaned != sub.text.trim() {
+            sub.text = cleaned;
+            texts_cleaned += 1;
+        }
+        let has_content = sub
+            .text
+            .chars()
+            .any(|c| c.is_alphanumeric() || ('\u{4E00}'..='\u{9FFF}').contains(&c));
+        if !has_content {
+            continue;
+        }
+        if double_ids.contains(&sub.id) {
+            if sub.source == kumocut_timeline::SubtitleSource::LiveDialogue {
+                duplicate_subs_suppressed += 1;
+                continue;
+            }
+            sub.position = kumocut_timeline::SubtitlePosition::Top;
+            narration_subs_lifted += 1;
+        }
+        kept.push(sub);
+    }
+    project.subtitle_track = kept;
+
+    let mut scrim_enabled = false;
+    if before.unscrimmed_glare_count > 0 && !project.subtitle_scrim {
+        project.subtitle_scrim = true;
+        scrim_enabled = true;
+    }
+
+    let after_score_0_100 = crate::audit::audit_subtitle_hygiene(project)?.hygiene_score_0_100;
+    Ok(SubtitleHygieneHealReport {
+        subtitles_checked,
+        texts_cleaned,
+        duplicate_subs_suppressed,
+        narration_subs_lifted,
+        scrim_enabled,
+        before_score_0_100: before.hygiene_score_0_100,
+        after_score_0_100,
     })
 }

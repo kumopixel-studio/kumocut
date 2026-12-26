@@ -335,13 +335,146 @@ fn is_phrase_sep(ch: char) -> bool {
     matches!(ch, ' ' | '，' | ',' | '、' | '。')
 }
 
-/// Pure-Rust Chinese ASR post-processor: normalizes whitespace and common Traditional
-/// Whisper characters to Simplified Chinese, collapses 3+ repeated CJK chars and exact
-/// repeated phrases (`len >= 3`), and strips hallucinated trailing stutters before ellipsis.
+const ASR_CC_BOILERPLATE: &[&str] = &[
+    "请不吝点赞订阅",
+    "请不吝点赞",
+    "点赞订阅",
+    "订阅转发",
+    "打赏支持",
+    "感谢观看",
+    "字幕组",
+    "字幕提供",
+    "由Amara",
+    "优优独播剧场",
+    "Thanks for watching",
+    "MBC 뉴스",
+];
+
+fn strip_asr_bracket_noise(raw: &str) -> String {
+    let chars: Vec<char> = raw.chars().collect();
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0_usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        let close = match ch {
+            '(' => Some(')'),
+            '（' => Some('）'),
+            '[' => Some(']'),
+            '【' => Some('】'),
+            '<' => Some('>'),
+            '♪' => {
+                if let Some(rel) = chars[i + 1..]
+                    .iter()
+                    .take(17)
+                    .position(|&c| c == '♪' || c == '♫')
+                    && rel <= 16
+                {
+                    i += rel + 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            '♫' => {
+                i += 1;
+                continue;
+            }
+            _ => None,
+        };
+        if let Some(end_ch) = close {
+            let max_end = (i + 1 + 17).min(chars.len());
+            let mut matched_end: Option<usize> = None;
+            for (j, &cand) in chars[i + 1..max_end].iter().enumerate() {
+                if cand == ch {
+                    // Non-nested only
+                    break;
+                }
+                if cand == end_ch {
+                    if j <= 16 {
+                        matched_end = Some(i + 1 + j);
+                    }
+                    break;
+                }
+            }
+            if let Some(end_idx) = matched_end {
+                i = end_idx + 1;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += 1;
+    }
+
+    let mut trimmed = out.trim().to_string();
+    let mut changed = true;
+    while changed && !trimmed.is_empty() {
+        changed = false;
+        let t_low = trimmed.to_lowercase();
+        for &bp in ASR_CC_BOILERPLATE {
+            let bp_low = bp.to_lowercase();
+            if t_low == bp_low {
+                trimmed.clear();
+                changed = true;
+                break;
+            }
+            if t_low.ends_with(&bp_low) {
+                let keep_bytes = trimmed.len().saturating_sub(bp.len());
+                if trimmed.is_char_boundary(keep_bytes) {
+                    trimmed = trimmed[..keep_bytes]
+                        .trim_end_matches(|c: char| {
+                            c.is_whitespace()
+                                || matches!(
+                                    c,
+                                    '，' | ',' | '。' | '.' | '、' | '!' | '！' | '|' | '-'
+                                )
+                        })
+                        .to_string();
+                    changed = true;
+                    break;
+                }
+            }
+            if t_low.starts_with(&bp_low) && t_low.len() <= bp_low.len() + 24 {
+                let rest = trimmed[bp.len()..].trim_start();
+                if rest.is_empty()
+                    || ASR_CC_BOILERPLATE
+                        .iter()
+                        .any(|&other| rest.to_lowercase().contains(&other.to_lowercase()))
+                {
+                    trimmed = rest.to_string();
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+    trimmed
+}
+
+/// Returns `true` when raw ASR subtitle text contains Whisper stage-direction brackets,
+/// music symbols, CC hallucination boilerplate, or no alphanumeric/CJK characters.
+pub(crate) fn has_asr_hygiene_noise(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if strip_asr_bracket_noise(trimmed).trim() != trimmed {
+        return true;
+    }
+    let cleaned = clean_chinese_asr_text(trimmed);
+    !cleaned
+        .chars()
+        .any(|c| c.is_alphanumeric() || is_cjk_ideograph(c))
+}
+
+/// Pure-Rust Chinese ASR post-processor: strips Whisper stage-direction brackets/CC boilerplate,
+/// normalizes whitespace and common Traditional Whisper characters to Simplified Chinese, collapses
+/// 3+ repeated CJK chars and exact repeated phrases (`len >= 3`), and strips hallucinated trailing
+/// stutters before ellipsis.
 pub fn clean_chinese_asr_text(raw: &str) -> String {
-    let mut norm = String::with_capacity(raw.len());
+    let stripped = strip_asr_bracket_noise(raw);
+    let mut norm = String::with_capacity(stripped.len());
     let mut prev_space = false;
-    for ch in raw.trim().chars() {
+    for ch in stripped.trim().chars() {
         let c = if ch == '\u{3000}' {
             ' '
         } else {

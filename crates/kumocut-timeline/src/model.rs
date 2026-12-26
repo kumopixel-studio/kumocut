@@ -1322,4 +1322,7 @@ pub struct TimelineProject {
     /// Optional default EBU R128 integrated loudness target in LUFS (e.g. `-14.0` hype, `-16.0` explainer/drama).
     #[serde(default)]
     pub target_lufs: Option<f64>,
+    /// Optional explicit lower-third readability scrim behind bottom subtitles (independent of `cinema`).
+    #[serde(default)]
+    pub subtitle_scrim: bool,
 }

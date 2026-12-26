@@ -2098,6 +2098,7 @@ pub fn director_auto_edit(
         }
         kumocut_timeline::normalize_subtitles(&mut project, 0.02, 0.0);
     } else if opts.genre == DirectorGenre::ShortDrama && vo_segments.is_empty() {
+        let _ = crate::social::clean_shot_boundaries(&mut project, 0.24);
         let mut asr_cache: std::collections::HashMap<String, Option<crate::asr::AsrTranscript>> =
             std::collections::HashMap::new();
         for clip in &project.video_track {
@@ -2947,9 +2948,11 @@ pub fn director_master_finish(
             | DirectorGenre::Explainer
             | DirectorGenre::KnowledgeTalk
             | DirectorGenre::PodcastClip
+            | DirectorGenre::ShortDrama
     ) && !project.video_track.is_empty()
     {
         let saved_track = project.video_track.clone();
+        let saved_subs = project.subtitle_track.clone();
         let pre_gate = crate::grade::evaluate_quality_gate(project, None, 0)
             .map(|g| g.score_0_100)
             .unwrap_or(100);
@@ -2966,6 +2969,40 @@ pub fn director_master_finish(
                 ));
             } else {
                 project.video_track = saved_track;
+                project.subtitle_track = saved_subs;
+            }
+        }
+    }
+
+    // 3.31. Heal subtitle hygiene (ASR bracket noise, double subtitles, glare-aware lower-third scrim)
+    if !project.subtitle_track.is_empty() {
+        let saved_subs = project.subtitle_track.clone();
+        let saved_scrim = project.subtitle_scrim;
+        let pre_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+            .map(|g| g.score_0_100)
+            .unwrap_or(100);
+        if let Ok(hyg) = crate::social::heal_subtitle_hygiene(project)
+            && (hyg.texts_cleaned > 0
+                || hyg.duplicate_subs_suppressed > 0
+                || hyg.narration_subs_lifted > 0
+                || hyg.scrim_enabled)
+        {
+            let post_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+                .map(|g| g.score_0_100)
+                .unwrap_or(pre_gate);
+            if post_gate >= pre_gate {
+                steps_applied.push(format!(
+                    "healed subtitle hygiene (cleaned={}, suppressed={}, lifted={}, scrim={}, {}->{})",
+                    hyg.texts_cleaned,
+                    hyg.duplicate_subs_suppressed,
+                    hyg.narration_subs_lifted,
+                    hyg.scrim_enabled,
+                    hyg.before_score_0_100,
+                    hyg.after_score_0_100
+                ));
+            } else {
+                project.subtitle_track = saved_subs;
+                project.subtitle_scrim = saved_scrim;
             }
         }
     }

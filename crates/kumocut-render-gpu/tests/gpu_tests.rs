@@ -341,6 +341,7 @@ fn test_render_project_frame_rgba_with_transitions_overlays_fx_and_vectors() {
         narration_segments: Vec::new(),
         original_duck_db: None,
         target_lufs: None,
+        subtitle_scrim: false,
     };
 
     project
