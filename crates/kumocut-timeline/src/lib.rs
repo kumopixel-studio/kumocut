@@ -1,4 +1,5 @@
 pub mod history;
+pub mod interop;
 pub mod macros;
 pub mod model;
 pub mod ops;
@@ -7,6 +8,7 @@ pub mod subtitle_ass;
 pub mod validate;
 
 pub use history::{HistoryStore, history_path, push_undo_snapshot, redo, undo};
+pub use interop::{export_edl, export_fcpxml};
 pub use macros::{MacroParams, MacroResult, apply_macro};
 pub use model::{
     AudioBedClip, AudioBedKind, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem, BgmClip,

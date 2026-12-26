@@ -1350,3 +1350,113 @@ fn v201_word_synced_karaoke_pop_ass_emits_exact_timings() {
     let parsed: kumocut_timeline::SubtitleItem = serde_json::from_str(legacy).unwrap();
     assert!(parsed.words.is_empty());
 }
+
+#[test]
+fn v210_interop_fcpxml_1_10_and_cmx3600_edl() {
+    use kumocut_timeline::{
+        AudioBedKind, AudioBedParams, ProtectedZoneKind, SubtitleSource, VoicePolishPreset,
+        export_edl, export_fcpxml,
+    };
+
+    let mut p =
+        TimelineProject::new_with_preset("Night & <Dawn> \"2026\"", ProjectPreset::Landscape16x9);
+    p.canvas.fps = 24.0;
+    p.add_video_clip(
+        r"C:\media\scene & 1.mp4",
+        0.0,
+        4.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    // Reuse identical source to test <asset> deduplication in FCPXML
+    p.add_video_clip(
+        r"C:\media\scene & 1.mp4",
+        5.0,
+        9.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    p.add_transition(0, TransitionKind::Crossfade, 0.5).unwrap();
+    p.add_bgm(
+        r"C:\media\bgm.wav",
+        0.0,
+        Some(7.5),
+        -18.0,
+        false,
+        0.2,
+        0.2,
+        None,
+    )
+    .unwrap();
+    p.add_audio_bed(AudioBedParams {
+        source: r"C:\media\narration.wav".to_string(),
+        kind: AudioBedKind::Voiceover,
+        source_in_sec: 0.0,
+        start_sec: 1.0,
+        end_sec: Some(3.0),
+        volume_db: -2.0,
+        loop_audio: false,
+        fade_in_sec: 0.05,
+        fade_out_sec: 0.05,
+        voice_polish: false,
+        voice_preset: VoicePolishPreset::Standard,
+    })
+    .unwrap();
+    p.add_subtitle_with_source(
+        0.5,
+        2.5,
+        "Hello <World> & friends",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+        SubtitleSource::LiveDialogue,
+    )
+    .unwrap();
+    p.add_marker(2.0, "Beat Hit", None, "ai", Some("Cue & accent".into()))
+        .unwrap();
+    p.add_protected_zone(
+        0.2,
+        1.8,
+        ProtectedZoneKind::LiveDialogue,
+        Some("Keep raw".into()),
+        true,
+    )
+    .unwrap();
+
+    let xml = export_fcpxml(&p);
+    assert!(xml.contains(r#"<fcpxml version="1.10">"#));
+    assert!(xml.contains("Night &amp; &lt;Dawn&gt; &quot;2026&quot;"));
+    assert!(xml.contains("Hello &lt;World&gt; &amp; friends"));
+    // Identical video source must appear only once as an <asset> declaration
+    assert_eq!(xml.matches(r#"name="scene &amp; 1.mp4""#).count(), 3); // 1 <asset> + 2 <asset-clip>
+    assert!(xml.contains(r#"<asset id="a1""#));
+    assert!(xml.contains(r#"<transition name="Cross Dissolve""#));
+    assert!(xml.contains(r#"lane="1""#));
+    assert!(xml.contains(r#"lane="-1""#));
+    assert!(xml.contains(r#"lane="-2""#));
+    assert!(xml.contains(r#"audioRole="music""#));
+    assert!(xml.contains(r#"audioRole="dialogue""#));
+    assert!(xml.contains(r#"value="[Protected:LiveDialogue] Keep raw""#));
+    assert!(xml.contains("file:///C:/media/scene%20%26%201.mp4"));
+
+    let edl = export_edl(&p);
+    assert!(edl.starts_with("TITLE: Night & <Dawn> \"2026\""));
+    assert!(edl.contains("FCM: NON-DROP FRAME"));
+    assert!(
+        edl.contains(
+            "001  KUMO0001 V     C        00:00:00:00 00:00:04:00 00:00:00:00 00:00:04:00"
+        )
+    );
+    assert!(
+        edl.contains(
+            "002  KUMO0002 V     D    012 00:00:05:00 00:00:09:00 00:00:03:12 00:00:07:12"
+        )
+    );
+    assert!(edl.contains("* FROM CLIP NAME: scene & 1.mp4"));
+    assert!(edl.contains(r"* SOURCE FILE: C:\media\scene & 1.mp4"));
+    assert!(edl.contains("* LOC: 00:00:02:00 YELLOW  Beat Hit"));
+    assert!(edl.contains("* LOC: 00:00:00:05 CYAN    [Protected:LiveDialogue] Keep raw"));
+}

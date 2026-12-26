@@ -41,7 +41,7 @@ use kumocut_timeline::{
     MacroParams, NameplateAlign, OverlayKind, OverlayLayer, OverlayParams, ProjectPreset,
     SidechainSource, SplitScreenLayout, SubtitleAnimation, SubtitlePosition, SubtitleStyle,
     TimelineBatchOp, TimelineProject, TransitionKind, VectorOverlayKind, VoicePolishPreset,
-    WeChatTheme, apply_macro, load_or_init_preview_state, load_project,
+    WeChatTheme, apply_macro, export_edl, export_fcpxml, load_or_init_preview_state, load_project,
     mutate_preview_state_locked, push_undo_snapshot, redo, save_project, touch_preview_state, undo,
     validate_project, with_project_lock,
 };
@@ -681,6 +681,11 @@ enum Commands {
     Provider {
         #[command(subcommand)]
         action: Box<ProviderCommands>,
+    },
+    /// Export a timeline project to professional NLE interchange formats (FCPXML 1.10, CMX 3600 EDL).
+    Export {
+        #[command(subcommand)]
+        action: Box<ExportCommands>,
     },
     /// Render a timeline project into an MP4 video via FFmpeg or GPU shader pipeline.
     Render(Box<RenderArgs>),
@@ -1956,6 +1961,7 @@ fn real_main() -> Result<()> {
         Commands::Docu { action } => handle_docu(json_mode, *action),
         Commands::Library { action } => handle_library(json_mode, *action),
         Commands::Provider { action } => handle_provider(json_mode, *action),
+        Commands::Export { action } => handle_export(json_mode, *action),
         Commands::Render(args) => handle_render(json_mode, *args),
         Commands::Mcp => run_stdio_server(),
     }
@@ -5035,6 +5041,82 @@ fn handle_provider(json_mode: bool, action: ProviderCommands) -> Result<()> {
                 json_mode,
                 &rep,
                 &format!("{} -> {} ({})", rep.provider_id, rep.status, rep.detail),
+            )
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum ExportCommands {
+    /// Export a timeline as Final Cut Pro / DaVinci Resolve FCPXML 1.10.
+    Fcpxml {
+        project: PathBuf,
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+    },
+    /// Export a timeline as CMX 3600 EDL with SMPTE timecodes, dissolves, and `* LOC:` markers.
+    Edl {
+        project: PathBuf,
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+    },
+}
+
+#[inline(never)]
+fn handle_export(json_mode: bool, action: ExportCommands) -> Result<()> {
+    match action {
+        ExportCommands::Fcpxml { project, out } => {
+            let p = load_project(&project)?;
+            let xml = export_fcpxml(&p);
+            if let Some(parent) = out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&out, &xml)?;
+            let payload = json!({
+                "format": "fcpxml_1_10",
+                "output_path": out.to_string_lossy(),
+                "bytes": xml.len(),
+                "clips": p.video_track.len(),
+                "transitions": p.transitions.len(),
+                "markers": p.markers.len() + p.protected_zones.len(),
+            });
+            emit(
+                json_mode,
+                &payload,
+                &format!(
+                    "Exported FCPXML 1.10 ({} bytes) to {}",
+                    xml.len(),
+                    out.display()
+                ),
+            )
+        }
+        ExportCommands::Edl { project, out } => {
+            let p = load_project(&project)?;
+            let edl = export_edl(&p);
+            if let Some(parent) = out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&out, &edl)?;
+            let payload = json!({
+                "format": "cmx_3600_edl",
+                "output_path": out.to_string_lossy(),
+                "bytes": edl.len(),
+                "clips": p.video_track.len(),
+                "transitions": p.transitions.len(),
+                "markers": p.markers.len() + p.protected_zones.len(),
+            });
+            emit(
+                json_mode,
+                &payload,
+                &format!(
+                    "Exported CMX 3600 EDL ({} bytes) to {}",
+                    edl.len(),
+                    out.display()
+                ),
             )
         }
     }

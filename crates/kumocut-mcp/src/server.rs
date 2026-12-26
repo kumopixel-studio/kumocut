@@ -37,9 +37,9 @@ use kumocut_timeline::{
     MacroParams, NameplateAlign, OverlayKind, OverlayLayer, OverlayParams, ProjectPreset,
     SidechainSource, SplitScreenLayout, SubtitleAnimation, SubtitlePosition, SubtitleStyle,
     TimelineBatchOp, TimelineError, TimelineProject, TransitionKind, VectorOverlayKind,
-    VoicePolishPreset, WeChatTheme, apply_macro, load_or_init_preview_state, load_project,
-    mutate_preview_state_locked, push_undo_snapshot, redo, save_project, touch_preview_state, undo,
-    with_project_lock,
+    VoicePolishPreset, WeChatTheme, apply_macro, export_edl, export_fcpxml,
+    load_or_init_preview_state, load_project, mutate_preview_state_locked, push_undo_snapshot,
+    redo, save_project, touch_preview_state, undo, with_project_lock,
 };
 
 pub fn run_stdio_server() -> Result<()> {
@@ -2299,6 +2299,46 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 account_id,
             ))?)
         }
+        "timeline_export_fcpxml" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let out_path = Path::new(req_str(args, "out")?);
+            let p = load_project(project_path)?;
+            let xml = export_fcpxml(&p);
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(out_path, &xml)?;
+            Ok(json!({
+                "format": "fcpxml_1_10",
+                "output_path": out_path.to_string_lossy(),
+                "bytes": xml.len(),
+                "clips": p.video_track.len(),
+                "transitions": p.transitions.len(),
+                "markers": p.markers.len() + p.protected_zones.len()
+            }))
+        }
+        "timeline_export_edl" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let out_path = Path::new(req_str(args, "out")?);
+            let p = load_project(project_path)?;
+            let edl = export_edl(&p);
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(out_path, &edl)?;
+            Ok(json!({
+                "format": "cmx_3600_edl",
+                "output_path": out_path.to_string_lossy(),
+                "bytes": edl.len(),
+                "clips": p.video_track.len(),
+                "transitions": p.transitions.len(),
+                "markers": p.markers.len() + p.protected_zones.len()
+            }))
+        }
         "asset_fetch_cc0_starter" => {
             let out_dir = Path::new(req_str(args, "dir")?);
             let catalog = opt_str(args, "catalog").map(PathBuf::from);
@@ -3616,6 +3656,30 @@ fn tool_definitions() -> Value {
                     "registry": { "type": "string" }
                 },
                 "required": ["provider_id"]
+            }
+        }),
+        json!({
+            "name": "timeline_export_fcpxml",
+            "description": "Export a timeline project as Final Cut Pro / DaVinci Resolve FCPXML 1.10 with spine clips, dissolves, markers, protected zones, subtitles, and audio lanes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "out": { "type": "string" }
+                },
+                "required": ["project", "out"]
+            }
+        }),
+        json!({
+            "name": "timeline_export_edl",
+            "description": "Export a timeline project as CMX 3600 EDL with SMPTE HH:MM:SS:FF timecodes, dissolves, clip metadata, and * LOC: markers.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "out": { "type": "string" }
+                },
+                "required": ["project", "out"]
             }
         }),
         json!({
