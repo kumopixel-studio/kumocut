@@ -81,10 +81,15 @@ fn score_hook_text(text: &str) -> f64 {
 fn make_short_title(excerpt: &str, rank: usize) -> String {
     let trimmed = excerpt.trim().replace(['\r', '\n'], " ");
     let first_clause = trimmed
-        .split(['。', '！', '？', '!', '?', '.', '，', ','])
+        .split(['。', '！', '？', '!', '?', '.', '，', ',', '…'])
         .map(str::trim)
-        .find(|s| !s.is_empty())
-        .unwrap_or(&trimmed);
+        .find(|s| s.chars().filter(|c| !c.is_whitespace()).count() >= 2)
+        .or(if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.as_str())
+        })
+        .unwrap_or("");
     let chars: Vec<char> = first_clause.chars().collect();
     if chars.is_empty() {
         format!("高光切片 #{rank}")

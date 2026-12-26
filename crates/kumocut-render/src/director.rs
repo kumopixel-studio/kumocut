@@ -519,12 +519,30 @@ pub fn director_auto_edit(
         Vec::new()
     };
 
+    // Precompute spoken sentence-final boundaries (terminal punctuation or >=0.42s breath pause).
+    let sentence_ends: Vec<f64> = vo_segments
+        .iter()
+        .enumerate()
+        .filter(|(i, seg)| {
+            let is_last = i + 1 == vo_segments.len();
+            let has_pause = vo_segments
+                .get(i + 1)
+                .is_some_and(|next| next.start_sec - seg.end_sec >= 0.42);
+            let has_punct = seg
+                .text
+                .trim_end()
+                .ends_with(['。', '！', '？', '!', '?', '.']);
+            is_last || has_pause || has_punct
+        })
+        .map(|(_, seg)| vo_start + seg.end_sec + 0.08)
+        .collect();
+
     let mut cur_t = 0.0_f64;
     let mut idx = 0_usize;
     let mut last_src_cursor = vec![0.0_f64; probed.len()];
     while cur_t < target_dur - 0.15 {
         let slot_rem = target_dur - cur_t;
-        if (slot_rem < 0.90 || (slot_rem <= 2.60 && idx >= probed.len()))
+        if (slot_rem < 0.90 || (slot_rem <= 4.80 && idx >= probed.len()))
             && let Some(prev) = project.video_track.last_mut()
         {
             let max_d = probed
@@ -562,15 +580,18 @@ pub fn director_auto_edit(
         let varied_len = (base_shot_len * PACE_WAVE[idx % PACE_WAVE.len()]).max(1.2);
         let mut shot_len = varied_len.min(slot_rem);
         if !vo_segments.is_empty() && slot_rem > 2.2 {
+            let remaining_distinct = probed.len().saturating_sub(idx + 1);
+            let min_reserve = remaining_distinct as f64 * 2.1;
+            let max_allowed_len = (slot_rem - min_reserve).max(1.80);
             let tentative_end = cur_t + shot_len;
-            if let Some(best_seg_end) = vo_segments
+            let snapped_end = sentence_ends
                 .iter()
-                .map(|seg| vo_start + seg.end_sec + 0.08)
+                .copied()
                 .filter(|&seg_end| {
                     let cand_len = seg_end - cur_t;
-                    (seg_end - tentative_end).abs() <= 1.25
-                        && cand_len >= 1.80
-                        && cand_len <= slot_rem
+                    (seg_end - tentative_end).abs() <= 2.40
+                        && cand_len >= 2.20
+                        && cand_len <= max_allowed_len
                         && (is_still || cand_len <= info.duration_sec)
                 })
                 .min_by(|a, b| {
@@ -578,7 +599,24 @@ pub fn director_auto_edit(
                         .abs()
                         .total_cmp(&(b - tentative_end).abs())
                 })
-            {
+                .or_else(|| {
+                    vo_segments
+                        .iter()
+                        .map(|seg| vo_start + seg.end_sec + 0.08)
+                        .filter(|&seg_end| {
+                            let cand_len = seg_end - cur_t;
+                            (seg_end - tentative_end).abs() <= 1.10
+                                && cand_len >= 1.80
+                                && cand_len <= max_allowed_len
+                                && (is_still || cand_len <= info.duration_sec)
+                        })
+                        .min_by(|a, b| {
+                            (a - tentative_end)
+                                .abs()
+                                .total_cmp(&(b - tentative_end).abs())
+                        })
+                });
+            if let Some(best_seg_end) = snapped_end {
                 shot_len = best_seg_end - cur_t;
             }
         }

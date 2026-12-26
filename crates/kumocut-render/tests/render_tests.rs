@@ -5142,3 +5142,91 @@ fn v2022_shorts_relative_energy_and_thumbnail_layouts() {
     assert!(poster.is_file());
     assert_eq!((trep.width, trep.height), (1280, 720));
 }
+
+#[test]
+fn v2025_sentence_pause_snap_tail_absorb_and_short_title_guard() {
+    use kumocut_render::{AsrSegment, AsrTranscript, extract_viral_shorts};
+
+    let dir = TempDir::new().unwrap();
+    let mut clips = Vec::new();
+    for (name, color) in [
+        ("c1.mp4", "0x334466"),
+        ("c2.mp4", "0x664433"),
+        ("c3.mp4", "0x336644"),
+    ] {
+        let p = dir.path().join(name);
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={color}:duration=12.0:size=320x180:rate=24"),
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=300:duration=12.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+        clips.push(p);
+    }
+
+    // 3 clips x ~4.6s = ~13.8s; target 17.3s leaves ~3.5s tail (<= 4.8s) -> must extend c3 instead of wrapping to c1!
+    let opts = kumocut_render::DirectorAutoEditOptions {
+        project_name: "v2025_tail".to_string(),
+        genre: kumocut_render::DirectorGenre::ExploreVlog,
+        media_paths: clips.clone(),
+        media_descriptions: vec!["城市".into(), "火箭".into(), "海浪".into()],
+        voice_text: Some("第一句关于城市。第二句关于火箭。第三句来到海边。".into()),
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: Some("海边".into()),
+        subtitle_author: None,
+        chapters: vec!["城市".into(), "火箭".into(), "海边".into()],
+        quote_highlight: None,
+        target_duration_sec: Some(17.3),
+        work_dir: dir.path().to_path_buf(),
+        allow_offline_tts: true,
+    };
+    let (proj, _rep) = kumocut_render::director_auto_edit(&opts).unwrap();
+    assert_eq!(
+        proj.video_track.len(),
+        3,
+        "expected closing clip c3 to absorb <=4.8s tail without wrapping to c1, got {:?}",
+        proj.video_track
+            .iter()
+            .map(|c| (&c.source, c.duration_sec()))
+            .collect::<Vec<_>>()
+    );
+
+    // Short-fragment guard skips 1-char "那" before "..."
+    let tr = AsrTranscript {
+        backend: "mock".into(),
+        language: Some("zh".into()),
+        duration_sec: 12.0,
+        segments: vec![AsrSegment {
+            id: 0,
+            start_sec: 0.0,
+            end_sec: 6.0,
+            text: "那... 为什么真正关键的真相在这里？".into(),
+            words: vec![],
+        }],
+    };
+    let srep = extract_viral_shorts(&clips[0], Some(&tr), 3.0, 8.0, 1).unwrap();
+    assert!(!srep.candidates.is_empty());
+    let title = &srep.candidates[0].suggested_title;
+    assert!(
+        title.chars().count() >= 4,
+        "expected multi-char title skipping 1-char fragment, got '{title}'"
+    );
+}
