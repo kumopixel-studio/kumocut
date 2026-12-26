@@ -1135,13 +1135,17 @@ fn render_project_ffmpeg(
             }
             kumocut_timeline::AudioVisualizerStyle::SpectrumBars => {
                 format!(
-                    "aformat=channel_layouts=mono,showfreqs=s={vw}x{vh}:mode=bar:fscale=log:ascale=cbrt:colors={hex},fps={fps:.4}"
+                    "aformat=channel_layouts=mono,aresample=12000,showfreqs=s={vw}x{vh}:mode=bar:fscale=log:ascale=cbrt:colors={hex},fps={fps:.4}"
                 )
             }
         };
         filter_parts.push(format!(
-            "[aviz_in]{viz_gen},format=rgba,colorkey=0x000000:0.06:0.12,colorchannelmixer=aa={aa:.3},trim=0:{total_dur:.4},setpts=PTS-STARTPTS[aviz_ov]"
+            "color=c=0x0B0E14@0.26:s={vw}x{vh}:r={fps:.4}:d={total_dur:.4},format=rgba[aviz_bg]"
         ));
+        filter_parts.push(format!(
+            "[aviz_in]{viz_gen},format=rgba,colorkey=0x000000:0.06:0.12,colorchannelmixer=aa={aa:.3},trim=0:{total_dur:.4},setpts=PTS-STARTPTS[aviz_bars]"
+        ));
+        filter_parts.push("[aviz_bg][aviz_bars]overlay=0:0:shortest=1[aviz_ov]".to_string());
         let next_v = "vviz".to_string();
         filter_parts.push(format!(
             "[{v_cur}][aviz_ov]overlay=x={vx}:y={vy}:eof_action=pass:shortest=0[{next_v}]"

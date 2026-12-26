@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use image::{Rgba, RgbaImage};
 use kumocut_assets::{analyze_wav, synthesize_cinema_sfx};
 use kumocut_timeline::{
-    AudioBedKind, ClipMotion, EasingKind, Keyframe, KeyframeProperty, TimelineProject,
-    TransitionKind, VectorOverlayKind, WeChatTheme,
+    AudioBedKind, ClipMotion, EasingKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty,
+    SubtitlePosition, TimelineProject, TransitionKind, VectorOverlayKind, VideoClip, WeChatTheme,
 };
 
 use crate::director::DirectorGenre;
@@ -2161,4 +2161,325 @@ pub fn inject_pattern_interrupts(
         skipped_already_dynamic,
         items,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColdOpenHookReport {
+    pub applied: bool,
+    pub already_has_hook: bool,
+    pub hook_clip_id: Option<String>,
+    pub source_clip_index: Option<usize>,
+    pub hook_duration_sec: f64,
+    pub timeline_shift_sec: f64,
+    pub transition_id: Option<String>,
+    pub sfx_id: Option<String>,
+    pub caption_id: Option<String>,
+}
+
+/// Prepends a 1.2s-3.0s climax cold-open hook clip with `ZoomPunchIn` + `FlashCut`,
+/// avoiding source-window overlap with existing clips and shifting timeline-anchored items cleanly.
+pub fn build_cold_open_hook(
+    project: &mut TimelineProject,
+    hook_sec: f64,
+    sfx_dir: Option<&Path>,
+    teaser_text: Option<&str>,
+) -> Result<ColdOpenHookReport, RenderError> {
+    if project
+        .markers
+        .iter()
+        .any(|m| m.label.contains("Cold-Open Hook") && m.time_sec <= 0.5)
+    {
+        return Ok(ColdOpenHookReport {
+            applied: false,
+            already_has_hook: true,
+            hook_clip_id: None,
+            source_clip_index: None,
+            hook_duration_sec: 0.0,
+            timeline_shift_sec: 0.0,
+            transition_id: None,
+            sfx_id: None,
+            caption_id: None,
+        });
+    }
+    if project.video_track.is_empty() {
+        return Err(RenderError::Timeline(
+            "timeline has no video clips for cold-open hook".to_string(),
+        ));
+    }
+
+    let hook_dur = ((hook_sec.clamp(1.2, 3.0)) * 100.0).round() / 100.0;
+    let before_total = project.total_duration_sec();
+    let n_clips = project.video_track.len();
+
+    let is_still_src = |src: &str| {
+        let ext = Path::new(src)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp")
+    };
+
+    let mut cand_indices: Vec<usize> = if n_clips >= 2 {
+        (n_clips / 2..n_clips)
+            .chain(1..n_clips / 2)
+            .chain(0..1)
+            .collect()
+    } else {
+        vec![0]
+    };
+    cand_indices.dedup();
+
+    let mut src_durs: HashMap<String, f64> = HashMap::new();
+    for clip in &project.video_track {
+        if !src_durs.contains_key(&clip.source) {
+            let d = if is_still_src(&clip.source) {
+                f64::INFINITY
+            } else {
+                probe_media(Path::new(&clip.source))
+                    .map(|i| i.duration_sec)
+                    .unwrap_or(clip.out_sec)
+            };
+            src_durs.insert(clip.source.clone(), d);
+        }
+    }
+
+    let mut picked: Option<(usize, String, f64, f64, FitMode)> = None;
+    for &ci in &cand_indices {
+        let src = project.video_track[ci].source.clone();
+        let fit = project.video_track[ci].fit_mode;
+        let max_d = src_durs.get(&src).copied().unwrap_or(0.0);
+        if max_d.is_infinite() {
+            picked = Some((ci, src, 0.0, hook_dur, fit));
+            break;
+        }
+        if max_d < hook_dur + 0.05 {
+            continue;
+        }
+        let mut used: Vec<(f64, f64)> = project
+            .video_track
+            .iter()
+            .filter(|c| c.source == src)
+            .map(|c| (c.in_sec, c.out_sec))
+            .collect();
+        used.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        let mut free_windows: Vec<(f64, f64)> = Vec::new();
+        let mut cursor = 0.0_f64;
+        for &(us, ue) in &used {
+            let gap_end = (us - 0.35).min(max_d - 0.05);
+            if gap_end - cursor >= hook_dur {
+                free_windows.push((cursor, gap_end));
+            }
+            cursor = cursor.max(ue + 0.35);
+        }
+        let tail_end = max_d - 0.05;
+        if tail_end - cursor >= hook_dur {
+            free_windows.push((cursor, tail_end));
+        }
+
+        if let Some(&(fs, fe)) = free_windows.last() {
+            let cs = ((fs + (fe - fs - hook_dur) * 0.5) * 100.0).round() / 100.0;
+            let ce = ((cs + hook_dur).min(max_d - 0.05) * 100.0).round() / 100.0;
+            if ce - cs >= hook_dur.min(1.0) {
+                picked = Some((ci, src, cs, ce, fit));
+                break;
+            }
+        }
+    }
+
+    if picked.is_none() {
+        let carve_idx = cand_indices
+            .iter()
+            .copied()
+            .filter(|&ci| project.video_track[ci].duration_sec() >= hook_dur + 1.4)
+            .max_by(|&a, &b| {
+                project.video_track[a]
+                    .duration_sec()
+                    .total_cmp(&project.video_track[b].duration_sec())
+            });
+        if let Some(ci) = carve_idx {
+            let src = project.video_track[ci].source.clone();
+            let fit = project.video_track[ci].fit_mode;
+            let old_out = project.video_track[ci].out_sec;
+            let cs = ((old_out - hook_dur) * 100.0).round() / 100.0;
+            let ce = (old_out * 100.0).round() / 100.0;
+            project.video_track[ci].out_sec =
+                ((cs - 0.35).max(project.video_track[ci].in_sec + 0.8) * 100.0).round() / 100.0;
+            picked = Some((ci, src, cs, ce, fit));
+        } else {
+            let ci = cand_indices[0];
+            let src = project.video_track[ci].source.clone();
+            let fit = project.video_track[ci].fit_mode;
+            let max_d = src_durs.get(&src).copied().unwrap_or(hook_dur);
+            let ce = if max_d.is_infinite() {
+                hook_dur
+            } else {
+                hook_dur.min(max_d).max(0.5)
+            };
+            picked = Some((ci, src, 0.0, (ce * 100.0).round() / 100.0, fit));
+        }
+    }
+
+    let (source_clip_index, hook_src, h_in, h_out, h_fit) = picked.expect("picked hook clip");
+    let mut hook_idx = 1_usize;
+    let hook_clip_id = loop {
+        let cand = format!("v_hook_{hook_idx}");
+        if !project.video_track.iter().any(|c| c.id == cand) {
+            break cand;
+        }
+        hook_idx += 1;
+    };
+    let hook_clip = VideoClip {
+        id: hook_clip_id.clone(),
+        source: hook_src,
+        in_sec: h_in,
+        out_sec: h_out,
+        volume: 0.0,
+        mute: true,
+        fit_mode: h_fit,
+        speed: 1.0,
+        speed_end: None,
+        preserve_pitch: true,
+        motion: ClipMotion::ZoomPunchIn,
+        crop_x: 0.0,
+        crop_y: 0.0,
+        brightness: 0.0,
+        contrast: 1.0,
+        saturation: 1.0,
+        optical_flow: false,
+        audio_lead_sec: 0.0,
+        audio_lag_sec: 0.0,
+        keyframes: Vec::new(),
+    };
+    let actual_hook_dur = (h_out - h_in).max(0.0);
+    project.video_track.insert(0, hook_clip);
+
+    for tr in &mut project.transitions {
+        tr.after_clip_index += 1;
+    }
+    let transition_id = if project.video_track.len() >= 2
+        && project.video_track[0].duration_sec() >= 0.8
+        && project.video_track[1].duration_sec() >= 0.8
+    {
+        project
+            .add_transition(0, TransitionKind::FlashCut, 0.22)
+            .ok()
+    } else {
+        None
+    };
+
+    let after_total = project.total_duration_sec();
+    let shift = ((after_total - before_total).max(0.0) * 100.0).round() / 100.0;
+
+    for sub in &mut project.subtitle_track {
+        sub.start_sec = ((sub.start_sec + shift) * 100.0).round() / 100.0;
+        sub.end_sec = ((sub.end_sec + shift) * 100.0).round() / 100.0;
+        for w in &mut sub.words {
+            w.start_sec = ((w.start_sec + shift) * 100.0).round() / 100.0;
+            w.end_sec = ((w.end_sec + shift) * 100.0).round() / 100.0;
+        }
+    }
+    for v in &mut project.vector_overlays {
+        v.start_sec = ((v.start_sec + shift) * 100.0).round() / 100.0;
+        v.end_sec = ((v.end_sec + shift) * 100.0).round() / 100.0;
+    }
+    for fx in &mut project.effects {
+        fx.start_sec = ((fx.start_sec + shift) * 100.0).round() / 100.0;
+    }
+    for sfx in &mut project.sfx_track {
+        sfx.at_sec = ((sfx.at_sec + shift) * 100.0).round() / 100.0;
+    }
+    for m in &mut project.markers {
+        m.time_sec = ((m.time_sec + shift) * 100.0).round() / 100.0;
+    }
+    for ov in &mut project.overlay_track {
+        ov.timeline_start_sec = ((ov.timeline_start_sec + shift) * 100.0).round() / 100.0;
+    }
+    for bed in &mut project.audio_beds {
+        bed.start_sec = ((bed.start_sec + shift) * 100.0).round() / 100.0;
+        if let Some(end) = &mut bed.end_sec {
+            *end = ((*end + shift) * 100.0).round() / 100.0;
+        }
+    }
+    for bgm in &mut project.bgm_track {
+        if bgm.start_sec <= 0.1 && bgm.end_sec.is_some_and(|e| (e - before_total).abs() <= 0.6) {
+            bgm.end_sec = Some(after_total);
+        } else if bgm.start_sec > 0.1 {
+            bgm.start_sec = ((bgm.start_sec + shift) * 100.0).round() / 100.0;
+            if let Some(end) = &mut bgm.end_sec {
+                *end = ((*end + shift) * 100.0).round() / 100.0;
+            }
+        }
+    }
+
+    let sfx_id = if let Some(dir) = sfx_dir {
+        fs::create_dir_all(dir)?;
+        let heavy_wav = dir.join("sfx_cinema_whoosh_heavy.wav");
+        if !heavy_wav.exists() {
+            synthesize_cinema_sfx(dir).map_err(|e| RenderError::Probe(e.to_string()))?;
+        }
+        let hit_sec = analyze_wav(&heavy_wav)
+            .map(|m| m.hit_point_sec)
+            .unwrap_or(0.15);
+        project
+            .add_sfx(
+                heavy_wav.to_string_lossy().as_ref(),
+                shift,
+                hit_sec,
+                0.0,
+                None,
+                -15.5,
+                None,
+            )
+            .ok()
+    } else {
+        None
+    };
+
+    let caption_id = if let Some(txt) = teaser_text.map(str::trim).filter(|s| !s.is_empty()) {
+        let is_vertical = project.canvas.height > project.canvas.width;
+        let cap_end = (shift - 0.12).max(0.6).min(after_total - 0.1);
+        if cap_end > 0.25 {
+            project
+                .add_vector_overlay(
+                    0.15,
+                    cap_end,
+                    0.5,
+                    if is_vertical { 0.32 } else { 0.44 },
+                    VectorOverlayKind::FancyCaption {
+                        text: txt.to_string(),
+                        preset: FancyCaptionPreset::GoldImpact,
+                        font_size: if is_vertical { 54.0 } else { 64.0 },
+                        position: SubtitlePosition::Center,
+                    },
+                )
+                .ok()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let _ = project.add_marker(
+        0.0,
+        "Cold-Open Hook".to_string(),
+        Some("#F59E0B".to_string()),
+        "ai",
+        Some("Prepended climax hook with ZoomPunchIn + FlashCut".to_string()),
+    );
+    crate::grade::clamp_tracks_to_timeline_duration(project);
+
+    Ok(ColdOpenHookReport {
+        applied: true,
+        already_has_hook: false,
+        hook_clip_id: Some(hook_clip_id),
+        source_clip_index: Some(source_clip_index),
+        hook_duration_sec: (actual_hook_dur * 100.0).round() / 100.0,
+        timeline_shift_sec: shift,
+        transition_id,
+        sfx_id,
+        caption_id,
+    })
 }

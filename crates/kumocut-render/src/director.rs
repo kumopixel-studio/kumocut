@@ -457,8 +457,35 @@ pub fn director_auto_edit(
     };
 
     const PACE_WAVE: [f64; 5] = [1.18, 0.78, 1.06, 0.84, 1.14];
-    // Optional bilingual semantic B-roll plan when voiceover segments & multiple clips exist.
-    let semantic_plan: Vec<usize> = if !vo_segments.is_empty() && probed.len() > 1 {
+    // Precompute spoken sentence-final boundaries & full sentence spans (terminal punctuation or >=0.42s breath pause).
+    let mut sentence_ends: Vec<f64> = Vec::new();
+    let mut sentence_spans: Vec<(f64, f64, String)> = Vec::new();
+    let mut sent_start: Option<f64> = None;
+    let mut sent_parts: Vec<&str> = Vec::new();
+    for (i, seg) in vo_segments.iter().enumerate() {
+        if sent_start.is_none() {
+            sent_start = Some(vo_start + seg.start_sec);
+        }
+        sent_parts.push(seg.text.as_str());
+        let is_last = i + 1 == vo_segments.len();
+        let has_pause = vo_segments
+            .get(i + 1)
+            .is_some_and(|next| next.start_sec - seg.end_sec >= 0.42);
+        let has_punct = seg
+            .text
+            .trim_end()
+            .ends_with(['。', '！', '？', '!', '?', '.']);
+        if is_last || has_pause || has_punct {
+            let end_t = vo_start + seg.end_sec + 0.08;
+            sentence_ends.push(end_t);
+            let start_t = sent_start.take().unwrap_or(vo_start + seg.start_sec);
+            sentence_spans.push((start_t, end_t.max(start_t + 0.2), sent_parts.join(" ")));
+            sent_parts.clear();
+        }
+    }
+
+    // Optional bilingual semantic B-roll plan indexed by timeline timestamps.
+    let semantic_spans: Vec<(f64, f64, usize)> = if !vo_segments.is_empty() && probed.len() > 1 {
         let candidates: Vec<crate::broll::BrollCandidate> = probed
             .iter()
             .enumerate()
@@ -471,46 +498,81 @@ pub fn director_auto_edit(
             })
             .collect();
         let mut beats = Vec::new();
-        let mut bt = 0.0_f64;
-        let mut bi = 0_usize;
-        while bt < target_dur - 0.15 && bi < 40 {
-            let slot_dur = (base_shot_len * PACE_WAVE[bi % PACE_WAVE.len()])
-                .max(1.2)
-                .min((target_dur - bt).max(0.5));
-            let b_end = bt + slot_dur;
-            let mut text_joined: String = vo_segments
-                .iter()
-                .filter(|seg| {
-                    let mid = vo_start + (seg.start_sec + seg.end_sec) * 0.5;
-                    mid >= bt && mid < b_end
-                })
-                .map(|seg| seg.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            if text_joined.is_empty()
-                && let Some(nearest) = vo_segments.iter().min_by(|a, b| {
-                    let slot_mid = (bt + b_end) * 0.5;
-                    let da = (vo_start + (a.start_sec + a.end_sec) * 0.5 - slot_mid).abs();
-                    let db = (vo_start + (b.start_sec + b.end_sec) * 0.5 - slot_mid).abs();
-                    da.total_cmp(&db)
-                })
-            {
-                text_joined = nearest.text.clone();
+        if !sentence_spans.is_empty() {
+            let split_thresh = (base_shot_len * 2.2).max(5.0);
+            for (si, (ss, se, txt)) in sentence_spans.iter().enumerate() {
+                let dur = se - ss;
+                if dur > split_thresh {
+                    let mid = (ss + se) * 0.5;
+                    beats.push(crate::broll::BrollBeatQuery {
+                        beat_id: format!("s{si}_a"),
+                        text: txt.clone(),
+                        start_sec: *ss,
+                        end_sec: mid,
+                    });
+                    beats.push(crate::broll::BrollBeatQuery {
+                        beat_id: format!("s{si}_b"),
+                        text: txt.clone(),
+                        start_sec: mid,
+                        end_sec: *se,
+                    });
+                } else {
+                    beats.push(crate::broll::BrollBeatQuery {
+                        beat_id: format!("s{si}"),
+                        text: txt.clone(),
+                        start_sec: *ss,
+                        end_sec: *se,
+                    });
+                }
             }
-            beats.push(crate::broll::BrollBeatQuery {
-                beat_id: format!("b{bi}"),
-                text: text_joined,
-                start_sec: bt,
-                end_sec: b_end,
-            });
-            bt = b_end;
-            bi += 1;
+        } else {
+            let mut bt = 0.0_f64;
+            let mut bi = 0_usize;
+            while bt < target_dur - 0.15 && bi < 40 {
+                let slot_dur = (base_shot_len * PACE_WAVE[bi % PACE_WAVE.len()])
+                    .max(1.2)
+                    .min((target_dur - bt).max(0.5));
+                let b_end = bt + slot_dur;
+                let mut text_joined: String = vo_segments
+                    .iter()
+                    .filter(|seg| {
+                        let mid = vo_start + (seg.start_sec + seg.end_sec) * 0.5;
+                        mid >= bt && mid < b_end
+                    })
+                    .map(|seg| seg.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                if text_joined.is_empty()
+                    && let Some(nearest) = vo_segments.iter().min_by(|a, b| {
+                        let slot_mid = (bt + b_end) * 0.5;
+                        let da = (vo_start + (a.start_sec + a.end_sec) * 0.5 - slot_mid).abs();
+                        let db = (vo_start + (b.start_sec + b.end_sec) * 0.5 - slot_mid).abs();
+                        da.total_cmp(&db)
+                    })
+                {
+                    text_joined = nearest.text.clone();
+                }
+                beats.push(crate::broll::BrollBeatQuery {
+                    beat_id: format!("b{bi}"),
+                    text: text_joined,
+                    start_sec: bt,
+                    end_sec: b_end,
+                });
+                bt = b_end;
+                bi += 1;
+            }
         }
         let matched = crate::broll::match_broll_to_script(&beats, &candidates);
         if matched.iter().any(|a| a.score > 0.0) {
-            matched
-                .into_iter()
-                .filter_map(|a| a.candidate_id.parse::<usize>().ok())
+            beats
+                .iter()
+                .zip(matched)
+                .filter_map(|(b, a)| {
+                    a.candidate_id
+                        .parse::<usize>()
+                        .ok()
+                        .map(|ci| (b.start_sec, b.end_sec, ci))
+                })
                 .collect()
         } else {
             Vec::new()
@@ -518,24 +580,6 @@ pub fn director_auto_edit(
     } else {
         Vec::new()
     };
-
-    // Precompute spoken sentence-final boundaries (terminal punctuation or >=0.42s breath pause).
-    let sentence_ends: Vec<f64> = vo_segments
-        .iter()
-        .enumerate()
-        .filter(|(i, seg)| {
-            let is_last = i + 1 == vo_segments.len();
-            let has_pause = vo_segments
-                .get(i + 1)
-                .is_some_and(|next| next.start_sec - seg.end_sec >= 0.42);
-            let has_punct = seg
-                .text
-                .trim_end()
-                .ends_with(['。', '！', '？', '!', '?', '.']);
-            is_last || has_pause || has_punct
-        })
-        .map(|(_, seg)| vo_start + seg.end_sec + 0.08)
-        .collect();
 
     let mut cur_t = 0.0_f64;
     let mut idx = 0_usize;
@@ -545,7 +589,7 @@ pub fn director_auto_edit(
         vec![None; probed.len()];
     let wordless_montage = vo_segments.is_empty()
         && matches!(opts.genre, DirectorGenre::HypeMontage | DirectorGenre::Tvc);
-    let chronological_montage = wordless_montage && semantic_plan.is_empty() && probed.len() >= 3;
+    let chronological_montage = wordless_montage && semantic_spans.is_empty() && probed.len() >= 3;
     let est_slots = (target_dur / base_shot_len)
         .round()
         .max(probed.len() as f64) as usize;
@@ -623,16 +667,32 @@ pub fn director_auto_edit(
                 }
             }
         }
-        let mut chosen_idx = if let Some(&s_idx) = semantic_plan.get(idx) {
-            s_idx % probed.len()
+        let tentative_len = (base_shot_len * PACE_WAVE[idx % PACE_WAVE.len()])
+            .max(1.2)
+            .min(slot_rem);
+        let semantic_hit = if !semantic_spans.is_empty() {
+            let probe_t = cur_t + tentative_len * 0.45;
+            semantic_spans
+                .iter()
+                .find(|&&(s, e, _)| probe_t >= s && probe_t < e)
+                .or_else(|| {
+                    semantic_spans.iter().min_by(|a, b| {
+                        let da = ((a.0 + a.1) * 0.5 - probe_t).abs();
+                        let db = ((b.0 + b.1) * 0.5 - probe_t).abs();
+                        da.total_cmp(&db)
+                    })
+                })
+                .map(|&(_, _, ci)| ci % probed.len())
+        } else {
+            None
+        };
+        let mut chosen_idx = if let Some(s_idx) = semantic_hit {
+            s_idx
         } else if chronological_montage {
             ((idx * probed.len()) / est_slots.max(probed.len())).min(probed.len() - 1)
         } else {
             idx % probed.len()
         };
-        let tentative_len = (base_shot_len * PACE_WAVE[idx % PACE_WAVE.len()])
-            .max(1.2)
-            .min(slot_rem);
         // Skip stationary/tripod sources that have no remaining perceptually distinct shots.
         if !used_windows[chosen_idx].is_empty() && probed.len() >= 2 {
             let has_vis_cand = |si: usize,
@@ -683,7 +743,8 @@ pub fn director_auto_edit(
                     }
                 }
             }
-            // Soft consecutive same-source guard (<= 3) to keep act pacing energetic.
+            // Soft consecutive same-source guard (<= 3) to keep act pacing energetic,
+            // while honoring an explicit semantic match if that clip has not yet been used.
             let target_src = probed[chosen_idx].0.to_string_lossy();
             let consec = project
                 .video_track
@@ -691,7 +752,9 @@ pub fn director_auto_edit(
                 .rev()
                 .take_while(|c| c.source == target_src.as_ref())
                 .count();
-            if consec >= 3 {
+            let keep_semantic =
+                semantic_hit == Some(chosen_idx) && used_windows[chosen_idx].is_empty();
+            if consec >= 3 && !keep_semantic {
                 for alt in (chosen_idx + 1..probed.len()).chain(0..chosen_idx) {
                     if has_vis_cand(alt, &mut hl_cache) {
                         chosen_idx = alt;
@@ -1271,7 +1334,9 @@ pub fn director_auto_edit(
         })
         .clamp(1.2, 4.2)
         .min((total_dur - 0.8).max(1.2));
-        let title_y = if preset != ProjectPreset::ShortDrama9x16 && !vo_segments.is_empty() {
+        let title_y = if opts.genre == DirectorGenre::ShortDrama {
+            0.22
+        } else if preset != ProjectPreset::ShortDrama9x16 && !vo_segments.is_empty() {
             0.72
         } else {
             0.82
@@ -1288,6 +1353,34 @@ pub fn director_auto_edit(
                 align: kumocut_timeline::NameplateAlign::Left,
             },
         );
+    }
+
+    if opts.genre == DirectorGenre::Explainer
+        && let Some(q) = opts
+            .quote_highlight
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        && total_dur >= 8.0
+    {
+        let card_start = (total_dur * 0.36).max(4.4);
+        let card_end = (total_dur * 0.64).min(total_dur - 1.6);
+        if card_end > card_start + 1.2 {
+            let _ = project.add_vector_overlay(
+                card_start,
+                card_end,
+                0.5,
+                0.22,
+                VectorOverlayKind::InfoCard {
+                    heading: opts
+                        .subtitle_author
+                        .clone()
+                        .unwrap_or_else(|| "核心拆解".to_string()),
+                    body: q.to_string(),
+                    badge: Some("KEY POINT".to_string()),
+                    accent_color: accent.to_string(),
+                },
+            );
+        }
     }
 
     // 5. Subtitles generated from exact VTT voiceover segments (split into crisp readable lines)
@@ -1307,6 +1400,7 @@ pub fn director_auto_edit(
             DirectorGenre::Documentary | DirectorGenre::Vlog | DirectorGenre::ExploreVlog => {
                 SubtitleStyle::Cinema
             }
+            DirectorGenre::ShortDrama => SubtitleStyle::Punch,
             _ => SubtitleStyle::Default,
         };
         let sub_source = if opts.genre == DirectorGenre::ExploreVlog {

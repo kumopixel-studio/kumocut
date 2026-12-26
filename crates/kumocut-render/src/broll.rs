@@ -163,6 +163,20 @@ const BILINGUAL_CONCEPTS: &[(&str, &[&str])] = &[
             "演讲",
         ],
     ),
+    (
+        "concept_data",
+        &[
+            "data", "chart", "graph", "percent", "growth", "metric", "report", "stat", "数据",
+            "增长", "比例", "趋势", "统计", "分析", "对比",
+        ],
+    ),
+    (
+        "concept_drama",
+        &[
+            "drama", "wechat", "chat", "phone", "argue", "cry", "conflict", "短剧", "对话", "吵架",
+            "反转", "质问", "电话", "微信",
+        ],
+    ),
 ];
 
 fn expand_bilingual_concepts(text: &str, terms: &mut BTreeSet<String>) {

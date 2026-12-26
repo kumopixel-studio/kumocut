@@ -124,14 +124,24 @@ pub fn probe_subject_trajectory(
     for f in 0..n_frames {
         let base = f * frame_bytes;
         let rgb = &out.stdout[base..base + frame_bytes];
+        let mut sum_r = 0.0_f32;
+        let mut sum_g = 0.0_f32;
+        let mut sum_b = 0.0_f32;
         for i in 0..(w * h) {
             let r = rgb[i * 3] as f32;
             let g = rgb[i * 3 + 1] as f32;
             let b = rgb[i * 3 + 2] as f32;
+            sum_r += r;
+            sum_g += g;
+            sum_b += b;
             cur_luma[i] = 0.299 * r + 0.587 * g + 0.114 * b;
         }
 
-        let mean_luma = (cur_luma.iter().sum::<f32>()) / (cur_luma.len().max(1) as f32);
+        let inv_px = 1.0 / (cur_luma.len().max(1) as f32);
+        let mean_luma = cur_luma.iter().sum::<f32>() * inv_px;
+        let mean_r = sum_r * inv_px;
+        let mean_g = sum_g * inv_px;
+        let mean_b = sum_b * inv_px;
         let mut col_w_face = vec![0.0_f64; w];
         let mut col_wy_face = vec![0.0_f64; w];
         let mut total_w_face = 0.0_f64;
@@ -189,9 +199,23 @@ pub fn probe_subject_trajectory(
                     total_w_face += wt as f64;
                 }
 
-                // Non-face structural saliency locks onto rockets, towers, trains & landmarks against sky/sea.
+                // Non-face structural + frequency-tuned chromatic rarity saliency locks onto
+                // sunlit rockets, towers, trains & landmarks without rewarding uniform blue sky.
                 let luma_dev = ((cur_luma[idx] - mean_luma).abs() / 55.0).clamp(0.0, 2.2);
-                let swt = (edge * 1.35 + luma_dev * 0.90 + motion * 1.10) * sal_prior_y;
+                let cmax = r.max(g).max(b);
+                let cmin = r.min(g).min(b);
+                let chroma = (cmax - cmin) / 255.0;
+                let dr = r - mean_r;
+                let dg = g - mean_g;
+                let db = b - mean_b;
+                let color_dev = ((dr * dr + dg * dg + db * db).sqrt() / 90.0).clamp(0.0, 2.0);
+                let color_sal = if chroma > 0.25 && color_dev > 0.55 && cur_luma[idx] > 35.0 {
+                    (color_dev * chroma * 1.65).clamp(0.0, 2.2)
+                } else {
+                    0.0
+                };
+                let swt = (edge * 1.25 + luma_dev * 0.85 + color_sal * 1.30 + motion * 1.10)
+                    * sal_prior_y;
                 if swt > 0.45 {
                     col_w_sal[x] += swt as f64;
                     col_wy_sal[x] += (swt * ny_crop) as f64;

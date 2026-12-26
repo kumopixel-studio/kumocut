@@ -4,7 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use kumocut_timeline::{
-    ClipMotion, KeyframeProperty, SubtitlePosition, TimelineProject, TransitionKind,
+    AudioBedKind, ClipMotion, KeyframeProperty, SubtitlePosition, TimelineProject, TransitionKind,
     VectorOverlayItem, VectorOverlayKind,
 };
 
@@ -1630,4 +1630,225 @@ pub fn audit_retention_pacing(
         retention_score_0_100: score.clamp(0, 100) as u32,
         drop_off_risks,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioMixBalanceReport {
+    pub target_lufs: f64,
+    pub has_voiceover: bool,
+    pub has_bgm: bool,
+    pub has_unmuted_camera_audio: bool,
+    pub vo_polish_ratio: f64,
+    pub bgm_ducked: bool,
+    pub original_audio_ducked: bool,
+    pub vo_to_bgm_headroom_db: Option<f64>,
+    pub max_sfx_db: Option<f64>,
+    pub integrated_lufs: Option<f64>,
+    pub true_peak_dbtp: Option<f64>,
+    pub mix_score_0_100: u32,
+    pub warnings: Vec<String>,
+    pub suggestions: Vec<String>,
+}
+
+fn parse_ebur128_summary(stderr: &str) -> (Option<f64>, Option<f64>) {
+    let Some(sum_idx) = stderr.rfind("Summary:") else {
+        return (None, None);
+    };
+    let tail = &stderr[sum_idx..];
+    let mut integrated = None;
+    let mut true_peak = None;
+    for line in tail.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("I:") {
+            integrated = parse_db_token(rest.trim());
+        } else if let Some(rest) = trimmed.strip_prefix("Peak:") {
+            true_peak = parse_db_token(rest.trim());
+        }
+    }
+    (integrated, true_peak)
+}
+
+/// Audits speech/BGM/SFX gain staging, sidechain ducking, voice polish, ambience attenuation,
+/// and optional rendered-file EBU R128 integrated LUFS & true peak (dBTP).
+pub fn audit_audio_mix_balance(
+    project: &TimelineProject,
+    rendered_media: Option<&Path>,
+    genre: Option<crate::director::DirectorGenre>,
+) -> Result<AudioMixBalanceReport, RenderError> {
+    let target_lufs = genre.map(|g| g.default_target_lufs()).unwrap_or(-16.0);
+    let vo_beds: Vec<_> = project
+        .audio_beds
+        .iter()
+        .filter(|b| b.kind == AudioBedKind::Voiceover)
+        .collect();
+    let has_voiceover = !vo_beds.is_empty();
+    let vo_polish_ratio = if vo_beds.is_empty() {
+        1.0
+    } else {
+        let polished = vo_beds.iter().filter(|b| b.voice_polish).count();
+        round2(polished as f64 / vo_beds.len() as f64)
+    };
+    let has_bgm = !project.bgm_track.is_empty();
+    let unmuted_clips: Vec<_> = project
+        .video_track
+        .iter()
+        .filter(|c| !c.mute && c.volume > 0.05)
+        .collect();
+    let has_unmuted_camera_audio = !unmuted_clips.is_empty();
+    let bgm_ducked = has_bgm && !project.ducking.is_empty();
+    let original_audio_ducked = project.original_duck_db.is_some_and(|d| d <= -3.0)
+        || (has_unmuted_camera_audio
+            && unmuted_clips.iter().all(|c| {
+                c.keyframes
+                    .iter()
+                    .any(|k| k.property == KeyframeProperty::VolumeDb && k.value <= -3.0)
+            }));
+
+    let vo_to_bgm_headroom_db = if has_bgm && (has_voiceover || has_unmuted_camera_audio) {
+        let speech_db = if has_voiceover {
+            vo_beds
+                .iter()
+                .map(|b| b.volume_db as f64)
+                .fold(f64::INFINITY, f64::min)
+        } else {
+            let max_vol = unmuted_clips
+                .iter()
+                .map(|c| c.volume as f64)
+                .fold(0.05_f64, f64::max);
+            20.0 * max_vol.log10()
+        };
+        let max_bgm_db = project
+            .bgm_track
+            .iter()
+            .map(|b| b.volume_db as f64)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let duck_extra = if bgm_ducked {
+            project
+                .ducking
+                .iter()
+                .map(|d| (d.duck_depth_db as f64).abs())
+                .fold(0.0_f64, f64::max)
+        } else {
+            0.0
+        };
+        Some(round2(speech_db - (max_bgm_db - duck_extra)))
+    } else {
+        None
+    };
+
+    let max_sfx_db = project
+        .sfx_track
+        .iter()
+        .map(|s| s.volume_db as f64)
+        .reduce(f64::max)
+        .map(round2);
+
+    let (integrated_lufs, true_peak_dbtp) = if let Some(media) = rendered_media {
+        ensure_ffmpeg()?;
+        if !media.exists() {
+            return Err(RenderError::Probe(format!(
+                "rendered media file does not exist: {}",
+                media.display()
+            )));
+        }
+        let out = run_command(
+            "ffmpeg",
+            &[
+                "-nostats".to_string(),
+                "-i".to_string(),
+                media.to_string_lossy().to_string(),
+                "-af".to_string(),
+                "ebur128=peak=true".to_string(),
+                "-vn".to_string(),
+                "-f".to_string(),
+                "null".to_string(),
+                "-".to_string(),
+            ],
+        )?;
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let (il, tp) = parse_ebur128_summary(&stderr);
+        (il.map(round2), tp.map(round2))
+    } else {
+        (None, None)
+    };
+
+    let mut score: i32 = 100;
+    let mut warnings = Vec::new();
+    let mut suggestions = Vec::new();
+
+    if has_bgm && (has_voiceover || has_unmuted_camera_audio) && !bgm_ducked {
+        score -= 18;
+        warnings.push("BGM is not sidechain-ducked under speech/dialogue".to_string());
+        suggestions.push("Add sidechain ducking on BGM under dialogue/voiceover".to_string());
+    }
+    if let Some(h) = vo_to_bgm_headroom_db
+        && h < 12.0
+    {
+        score -= 15;
+        warnings.push(format!(
+            "Speech-to-BGM headroom is tight ({h:.1} dB < 12.0 dB)"
+        ));
+        suggestions.push(
+            "Lower BGM volume_db or deepen duck_depth_db for >= 14 dB speech separation"
+                .to_string(),
+        );
+    }
+    if has_voiceover && has_unmuted_camera_audio && !original_audio_ducked {
+        score -= 14;
+        warnings.push("Unmuted camera ambience is not ducked beneath voiceover".to_string());
+        suggestions.push(
+            "Enable original_duck_db or run timeline duck-ambience so camera ambience doesn't mask voiceover"
+                .to_string(),
+        );
+    }
+    if has_voiceover && vo_polish_ratio < 1.0 {
+        score -= 8;
+        warnings.push(format!(
+            "Only {:.0}% of voiceover beds have voice_polish enabled",
+            vo_polish_ratio * 100.0
+        ));
+        suggestions.push("Enable voice_polish on voiceover audio beds".to_string());
+    }
+    if let Some(sfx_db) = max_sfx_db
+        && sfx_db > -4.0
+    {
+        score -= 10;
+        warnings.push(format!("Hot SFX level detected ({sfx_db:.1} dB > -4.0 dB)"));
+        suggestions
+            .push("Attenuate hot SFX clips below -6 dB to preserve voice headroom".to_string());
+    }
+    if let Some(tp) = true_peak_dbtp
+        && tp > -1.0
+    {
+        score -= 12;
+        warnings.push(format!("True peak exceeds -1.0 dBTP ({tp:.2} dBTP)"));
+        suggestions
+            .push("Re-render with loudnorm target_lufs to keep true peak <= -1.0 dBTP".to_string());
+    }
+    if let Some(il) = integrated_lufs
+        && (il - target_lufs).abs() > 2.5
+    {
+        score -= 10;
+        warnings.push(format!(
+            "Integrated loudness {il:.1} LUFS deviates from target {target_lufs:.1} LUFS"
+        ));
+        suggestions.push("Render with --target-lufs matching genre standard".to_string());
+    }
+
+    Ok(AudioMixBalanceReport {
+        target_lufs,
+        has_voiceover,
+        has_bgm,
+        has_unmuted_camera_audio,
+        vo_polish_ratio,
+        bgm_ducked,
+        original_audio_ducked,
+        vo_to_bgm_headroom_db,
+        max_sfx_db,
+        integrated_lufs,
+        true_peak_dbtp,
+        mix_score_0_100: score.clamp(0, 100) as u32,
+        warnings,
+        suggestions,
+    })
 }

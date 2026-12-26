@@ -7465,3 +7465,264 @@ fn v2069_amber_visualizer_bilingual_broll_saliency_reframe_and_retention_pacing(
         "before={p_before:?} after={p_after:?}"
     );
 }
+
+#[test]
+fn v2073_cold_open_hook_mix_balance_vocal_viz_chromatic_reframe_and_sentence_broll() {
+    use kumocut_render::{
+        DirectorGenre, RenderOptions, audit_audio_mix_balance, audit_retention_pacing,
+        build_cold_open_hook, evaluate_quality_gate, probe_subject_trajectory, render_project,
+    };
+    use kumocut_timeline::{
+        AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, DuckingParams,
+        FitMode, ProjectPreset, SidechainSource, SubtitlePosition, SubtitleStyle, TimelineProject,
+        VoicePolishPreset,
+    };
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Chromatic rarity saliency tracks sunlit orange rocket on right over uniform blue sky
+    let orange_rocket = tmp.path().join("orange_rocket.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x5098f0:size=320x180:rate=24:duration=2.0",
+        "-vf",
+        "drawbox=x=235:y=35:w=48:h=120:color=0xEE7A1A:t=fill",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        orange_rocket.to_str().unwrap(),
+    ]);
+    let r_traj = probe_subject_trajectory(&orange_rocket, 0.0, 2.0, 2.0).unwrap();
+    assert!(!r_traj.samples.is_empty());
+    let avg_rx: f32 =
+        r_traj.samples.iter().map(|s| s.crop_x).sum::<f32>() / r_traj.samples.len() as f32;
+    assert!(
+        avg_rx > 0.20,
+        "expected chromatic saliency reframe to track right orange rocket (crop_x > 0.20), got {avg_rx:.3}"
+    );
+
+    // 2. Vocal-band AudioVisualizer pill darkens bright white backdrop while preserving amber bars
+    let white_tone = tmp.path().join("white_tone.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0xF8F8F8:size=320x180:rate=24:duration=2.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=2.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-y",
+        white_tone.to_str().unwrap(),
+    ]);
+    let mut vp = TimelineProject::new_with_preset("v2073_viz_pill", ProjectPreset::Landscape16x9);
+    vp.canvas.width = 320;
+    vp.canvas.height = 180;
+    vp.add_video_clip(
+        white_tone.to_string_lossy().to_string(),
+        0.0,
+        2.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    vp.audio_visualizer = Some(AudioVisualizerConfig {
+        style: AudioVisualizerStyle::SpectrumBars,
+        x_ratio: 0.10,
+        y_ratio: 0.35,
+        width_ratio: 0.80,
+        height_ratio: 0.35,
+        color: "#F59E0B".to_string(),
+        opacity: 1.0,
+    });
+    let viz_mp4 = tmp.path().join("v2073_viz_out.mp4");
+    render_project(&vp, &RenderOptions::new(&viz_mp4)).unwrap();
+    let frame_out = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-ss",
+            "0.8",
+            "-i",
+            viz_mp4.to_str().unwrap(),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .output()
+        .expect("ffmpeg frame dump");
+    assert!(frame_out.status.success() && frame_out.stdout.len() >= 320 * 180 * 3);
+    let buf = &frame_out.stdout[..320 * 180 * 3];
+    // Pill corner pixel (x=40, y=72) should be darkened below pure white (< 225)
+    let corner_off = (72 * 320 + 40) * 3;
+    let corner_luma =
+        (buf[corner_off] as u32 + buf[corner_off + 1] as u32 + buf[corner_off + 2] as u32) / 3;
+    assert!(
+        corner_luma < 225,
+        "expected translucent dark pill backdrop (< 225), got luma={corner_luma}"
+    );
+    let (mut sr, mut sg, mut sb, mut hits) = (0_u64, 0_u64, 0_u64, 0_u64);
+    for y in 65..124 {
+        for x in 36..284 {
+            let off = (y * 320 + x) * 3;
+            let (r, g, b) = (buf[off] as u64, buf[off + 1] as u64, buf[off + 2] as u64);
+            if r > g + 25 && g > b + 20 && r - b >= 60 {
+                sr += r;
+                sg += g;
+                sb += b;
+                hits += 1;
+            }
+        }
+    }
+    assert!(
+        hits >= 10,
+        "expected amber bars over white backdrop (R>G>B, R-B>=60), got hits={hits} RGB_avg=({sr},{sg},{sb})"
+    );
+
+    // 3. Cold-open hook prepends ZoomPunchIn + FlashCut, shifts subtitles, stays idempotent & passes 100/100 gate
+    let clip_long = tmp.path().join("clip_long.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=480x270:rate=24:duration=14.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=330:sample_rate=48000:duration=14.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-y",
+        clip_long.to_str().unwrap(),
+    ]);
+    let mut hp = TimelineProject::new_with_preset("v2073_hook", ProjectPreset::Landscape16x9);
+    hp.add_video_clip(
+        clip_long.to_string_lossy().to_string(),
+        0.0,
+        6.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    hp.add_subtitle(
+        2.0,
+        4.5,
+        "先看正文开始",
+        SubtitleStyle::Default,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    let pace_before = audit_retention_pacing(&hp, 4.5);
+    assert!(!pace_before.hook_ready, "{pace_before:?}");
+
+    let sfx_dir = tmp.path().join("hook_sfx");
+    let h1 = build_cold_open_hook(&mut hp, 2.0, Some(&sfx_dir), Some("高能预告")).unwrap();
+    assert!(h1.applied && !h1.already_has_hook, "{h1:?}");
+    assert!(h1.transition_id.is_some() && h1.sfx_id.is_some() && h1.caption_id.is_some());
+    assert!(
+        hp.subtitle_track[0].start_sec >= 3.5,
+        "subtitle must shift forward: {:?}",
+        hp.subtitle_track[0]
+    );
+    let h2 = build_cold_open_hook(&mut hp, 2.0, Some(&sfx_dir), Some("高能预告")).unwrap();
+    assert!(!h2.applied && h2.already_has_hook, "{h2:?}");
+    let pace_after = audit_retention_pacing(&hp, 4.5);
+    assert!(pace_after.hook_ready, "{pace_after:?}");
+    let gate = evaluate_quality_gate(&hp, None, 0).unwrap();
+    assert_eq!(gate.score_0_100, 100, "expected 100/100 gate, got {gate:?}");
+
+    // 4. Audio mix balance auditor flags un-ducked hot BGM + un-ducked camera audio, cures to 100, & parses ebur128
+    let mut mp = TimelineProject::new_with_preset("v2073_mix", ProjectPreset::Landscape16x9);
+    mp.add_video_clip(
+        clip_long.to_string_lossy().to_string(),
+        0.0,
+        4.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    mp.add_audio_bed(AudioBedParams {
+        source: white_tone.to_string_lossy().to_string(),
+        kind: AudioBedKind::Voiceover,
+        source_in_sec: 0.0,
+        start_sec: 0.0,
+        end_sec: Some(2.0),
+        volume_db: 0.0,
+        loop_audio: false,
+        fade_in_sec: 0.05,
+        fade_out_sec: 0.05,
+        voice_polish: false,
+        voice_preset: VoicePolishPreset::BroadcastWarm,
+    })
+    .unwrap();
+    let bgm_id = mp
+        .add_bgm(
+            white_tone.to_string_lossy().as_ref(),
+            0.0,
+            Some(4.0),
+            -8.0,
+            true,
+            0.1,
+            0.2,
+            None,
+        )
+        .unwrap();
+    let mix_bad = audit_audio_mix_balance(&mp, None, Some(DirectorGenre::Explainer)).unwrap();
+    assert!(
+        mix_bad.mix_score_0_100 < 80 && !mix_bad.warnings.is_empty(),
+        "{mix_bad:?}"
+    );
+    mp.audio_beds[0].voice_polish = true;
+    mp.bgm_track[0].volume_db = -18.0;
+    mp.original_duck_db = Some(-10.0);
+    mp.add_ducking(DuckingParams {
+        target_bgm_id: Some(bgm_id),
+        sidechain_source: SidechainSource::MainDialogue,
+        threshold_db: -28.0,
+        ratio: 4.5,
+        attack_ms: 14.0,
+        release_ms: 260.0,
+        duck_depth_db: -11.0,
+    })
+    .unwrap();
+    let mix_good = audit_audio_mix_balance(&mp, None, Some(DirectorGenre::Explainer)).unwrap();
+    assert_eq!(mix_good.mix_score_0_100, 100, "{mix_good:?}");
+
+    let mix_mp4 = tmp.path().join("v2073_mix_out.mp4");
+    let mut ropts = RenderOptions::new(&mix_mp4);
+    ropts.target_lufs = Some(-16.0);
+    render_project(&mp, &ropts).unwrap();
+    let mix_meas =
+        audit_audio_mix_balance(&mp, Some(&mix_mp4), Some(DirectorGenre::Explainer)).unwrap();
+    assert!(
+        mix_meas.integrated_lufs.is_some() && mix_meas.true_peak_dbtp.is_some(),
+        "expected parsed ebur128 metrics: {mix_meas:?}"
+    );
+}

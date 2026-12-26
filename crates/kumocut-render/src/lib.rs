@@ -32,12 +32,13 @@ pub use asr::{
     transcribe_media, whisper_model_path,
 };
 pub use audit::{
-    AudioAuditReport, AudioEnergyReport, AudioSection, BeatSnapAdjustment, BeatSnapReport,
-    ClipColorStats, CutContinuityReport, CutJumpInfo, EnergyPoint, PacingRiskZone,
+    AudioAuditReport, AudioEnergyReport, AudioMixBalanceReport, AudioSection, BeatSnapAdjustment,
+    BeatSnapReport, ClipColorStats, CutContinuityReport, CutJumpInfo, EnergyPoint, PacingRiskZone,
     RetentionPacingReport, SilentSpan, SubtitleContrastSample, SubtitleReadabilityReport,
-    analyze_audio_energy, analyze_audio_energy_with_spacing, audit_audio, audit_cut_continuity,
-    audit_retention_pacing, audit_subtitle_readability, estimate_vector_overlay_bbox,
-    probe_clip_color_stats, snap_timeline_to_beats, vector_overlays_collide,
+    analyze_audio_energy, analyze_audio_energy_with_spacing, audit_audio, audit_audio_mix_balance,
+    audit_cut_continuity, audit_retention_pacing, audit_subtitle_readability,
+    estimate_vector_overlay_bbox, probe_clip_color_stats, snap_timeline_to_beats,
+    vector_overlays_collide,
 };
 pub use autocut::{
     AutoCutMode, SceneCutReport, SilenceCutReport, TimeRange, auto_cut_into_project,
@@ -105,14 +106,14 @@ pub use shorts::{
 };
 pub use social::{
     AmbienceDuckClipItem, AmbienceDuckReport, AutoChapterItem, AutoChaptersReport,
-    AutoSfxPlacement, AutoSfxReport, BakedTextReport, FramingBarsReport, GifExportOptions,
-    GifExportReport, PatternInterruptItem, PatternInterruptReport, SmartTransitionPlacement,
-    SmartTransitionReport, SpeechCutAdjustment, SpeechCutAlignReport, StoryboardSheetReport,
-    StoryboardShot, VisualProfileReport, align_cuts_to_speech, apply_smart_transitions,
-    apply_smart_transitions_with_l_cut, auto_generate_chapters, auto_sfx_project,
-    detect_framing_bars, detect_media_baked_text, duck_clip_ambience_for_voiceover,
-    export_animated_preview, export_project_storyboard, export_project_storyboard_with_cover,
-    inject_pattern_interrupts, probe_media_visual_profile,
+    AutoSfxPlacement, AutoSfxReport, BakedTextReport, ColdOpenHookReport, FramingBarsReport,
+    GifExportOptions, GifExportReport, PatternInterruptItem, PatternInterruptReport,
+    SmartTransitionPlacement, SmartTransitionReport, SpeechCutAdjustment, SpeechCutAlignReport,
+    StoryboardSheetReport, StoryboardShot, VisualProfileReport, align_cuts_to_speech,
+    apply_smart_transitions, apply_smart_transitions_with_l_cut, auto_generate_chapters,
+    auto_sfx_project, build_cold_open_hook, detect_framing_bars, detect_media_baked_text,
+    duck_clip_ambience_for_voiceover, export_animated_preview, export_project_storyboard,
+    export_project_storyboard_with_cover, inject_pattern_interrupts, probe_media_visual_profile,
 };
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};
 pub use text_edit::{
