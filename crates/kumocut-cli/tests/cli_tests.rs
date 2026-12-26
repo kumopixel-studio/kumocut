@@ -3040,3 +3040,88 @@ fn cli_v2158_subtitle_hygiene_audit_and_heal() {
     assert_eq!(h2["texts_cleaned"], 0, "{h2}");
     assert_eq!(h2["scrim_enabled"], false, "{h2}");
 }
+
+#[test]
+fn cli_v2162_blank_frames_audit_and_clean() {
+    let dir = TempDir::new().unwrap();
+    let slate = dir.path().join("slate_v2162.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:size=320x180:rate=24:duration=3.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24:duration=3.0",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&slate)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let proj_path = dir.path().join("v2162_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2162_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &slate.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "2.0",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &slate.to_string_lossy(),
+        "--in",
+        "3.2",
+        "--out",
+        "5.8",
+    ]);
+
+    let bad = run_cli_json(&["audit", "blank-frames", &proj]);
+    assert_eq!(bad["dead_black_clips"], 1, "{bad}");
+    assert_eq!(bad["blank_frame_score_0_100"], 75, "{bad}");
+
+    let c1 = run_cli_json(&["timeline", "clean-blanks", &proj]);
+    assert_eq!(c1["after_score_0_100"], 100, "{c1}");
+
+    let c2 = run_cli_json(&["timeline", "clean-blanks", &proj]);
+    assert_eq!(
+        c2["clips_trimmed"].as_u64().unwrap()
+            + c2["clips_relocated"].as_u64().unwrap()
+            + c2["clips_removed"].as_u64().unwrap(),
+        0,
+        "{c2}"
+    );
+}

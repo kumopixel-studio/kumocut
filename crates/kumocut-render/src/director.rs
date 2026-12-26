@@ -2825,11 +2825,6 @@ pub fn director_master_finish(
             if vector_sfx_added > 0 {
                 steps_applied.push(format!("spotted {vector_sfx_added} tactile vector SFX"));
             }
-            let sr = crate::social::inject_climax_stings(project, sfx_dir, genre, 2, true)?;
-            climax_stings_added = sr.stings_added;
-            if climax_stings_added > 0 {
-                steps_applied.push(format!("injected {climax_stings_added} climax sting(s)"));
-            }
             let saved_ramp_track = project.video_track.clone();
             let saved_ramp_markers = project.markers.clone();
             let pre_ramp_gate = crate::grade::evaluate_quality_gate(project, None, 0)
@@ -2849,6 +2844,11 @@ pub fn director_master_finish(
                     project.video_track = saved_ramp_track;
                     project.markers = saved_ramp_markers;
                 }
+            }
+            let sr = crate::social::inject_climax_stings(project, sfx_dir, genre, 2, true)?;
+            climax_stings_added = sr.stings_added;
+            if climax_stings_added > 0 {
+                steps_applied.push(format!("injected {climax_stings_added} climax sting(s)"));
             }
         }
         DirectorGenre::PodcastClip => {
