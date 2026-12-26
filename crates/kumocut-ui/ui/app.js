@@ -85,6 +85,8 @@
     btnCleanBoundaries: document.getElementById("btn-clean-boundaries"),
     btnAuditColor: document.getElementById("btn-audit-color"),
     btnMatchColor: document.getElementById("btn-match-color"),
+    btnAuditBakedText: document.getElementById("btn-audit-baked-text"),
+    btnCleanBakedText: document.getElementById("btn-clean-baked-text"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2747,6 +2749,44 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`多机位色彩自动匹配失败：${err}`, "error"); }
       finally { els.btnMatchColor.disabled = false; }
+    });
+
+    els.btnAuditBakedText?.addEventListener("click", async () => {
+      els.btnAuditBakedText.disabled = true;
+      showToast("正在检测素材内嵌字幕与遮挡冲突…");
+      try {
+        const res = await rpc("audit_baked_text", "POST", "/audit/baked-text", {
+          samples_per_clip: 3,
+        });
+        const r = res?.report || {};
+        const msg = `内嵌字幕体检：${r.baked_text_score_0_100 ?? 0}/100 · 检出 ${r.baked_text_clips ?? 0} · 遮挡冲突 ${r.overlay_collisions ?? 0}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
+      } catch (err) { showToast(`素材内嵌字幕体检失败：${err}`, "error"); }
+      finally { els.btnAuditBakedText.disabled = false; }
+    });
+
+    els.btnCleanBakedText?.addEventListener("click", async () => {
+      els.btnCleanBakedText.disabled = true;
+      showToast("正在将含内嵌字幕片段滑移至同素材干净窗口…");
+      try {
+        const res = await rpc("clean_baked_text", "POST", "/director/clean-baked-text", {
+          samples_per_clip: 3,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `内嵌字幕清理：清理 ${r.clips_cleaned ?? 0} 段 (${r.before_score_0_100 ?? 0}→${r.after_score_0_100 ?? 0})`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`内嵌字幕避让滑移失败：${err}`, "error"); }
+      finally { els.btnCleanBakedText.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

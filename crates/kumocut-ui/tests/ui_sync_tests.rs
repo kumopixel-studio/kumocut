@@ -4471,3 +4471,127 @@ fn ui_v2147_color_consistency_and_match_routes() {
     assert_eq!(ac2, 200, "{arep2}");
     assert_eq!(arep2["report"]["color_score_0_100"], 100, "{arep2}");
 }
+
+#[test]
+fn ui_v2151_baked_text_audit_and_clean() {
+    let dir = TempDir::new().unwrap();
+    let baked = dir.path().join("baked_intro.mp4");
+    let font = kumocut_render::find_default_font().expect("system font required");
+    let font_esc = kumocut_render::escape_ffmpeg_filter_path(&font);
+    let vf = format!(
+        "[0:v]drawtext=fontfile='{font_esc}':text='2026 TOTAL SOLAR ECLIPSE LIVE':fontsize=24:fontcolor=white:x=24:y=h-62[s0];\
+         [1:v]drawbox=x=100:y=40:w=120:h=80:color=0xE8B84A:t=fill[s1];\
+         [s0][s1]concat=n=2:v=1:a=0[v]"
+    );
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x0b0d12:size=640x360:rate=24:duration=2.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x305878:size=640x360:rate=24:duration=3.5",
+                "-filter_complex",
+                &vf,
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&baked)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let project_path = dir.path().join("v2151_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2151_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            baked.to_string_lossy().to_string(),
+            0.0,
+            2.2,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_vector_overlay(
+            0.1,
+            2.1,
+            0.22,
+            0.74,
+            kumocut_timeline::VectorOverlayKind::LowerThird {
+                title: "光影瞬变之间".to_string(),
+                subtitle: String::new(),
+                accent_color: "#F59E0B".to_string(),
+                align: kumocut_timeline::NameplateAlign::Left,
+            },
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let html = std::process::Command::new("curl")
+        .args(["-s", &format!("{base}/")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    assert!(html.contains("btn-audit-baked-text"));
+    assert!(html.contains("btn-clean-baked-text"));
+
+    let (ac1, arep1) = http_request(
+        &base,
+        "POST",
+        "/audit/baked-text",
+        Some(&json!({ "samples_per_clip": 3 }).to_string()),
+    );
+    assert_eq!(ac1, 200, "{arep1}");
+    assert_eq!(arep1["report"]["baked_text_clips"], 1, "{arep1}");
+    assert_eq!(arep1["report"]["overlay_collisions"], 1, "{arep1}");
+    assert_eq!(arep1["report"]["baked_text_score_0_100"], 75, "{arep1}");
+
+    let (cc1, crep1) = http_request(
+        &base,
+        "POST",
+        "/director/clean-baked-text",
+        Some(&json!({ "samples_per_clip": 3 }).to_string()),
+    );
+    assert_eq!(cc1, 200, "{crep1}");
+    assert_eq!(crep1["report"]["clips_cleaned"], 1, "{crep1}");
+    assert_eq!(crep1["report"]["after_score_0_100"], 100, "{crep1}");
+
+    let (cc2, crep2) = http_request(
+        &base,
+        "POST",
+        "/director/clean-baked-text",
+        Some(&json!({ "samples_per_clip": 3 }).to_string()),
+    );
+    assert_eq!(cc2, 200, "{crep2}");
+    assert_eq!(crep2["report"]["clips_cleaned"], 0, "{crep2}");
+
+    let (ac2, arep2) = http_request(
+        &base,
+        "POST",
+        "/audit/baked-text",
+        Some(&json!({ "samples_per_clip": 3 }).to_string()),
+    );
+    assert_eq!(ac2, 200, "{arep2}");
+    assert_eq!(arep2["report"]["baked_text_score_0_100"], 100, "{arep2}");
+}
