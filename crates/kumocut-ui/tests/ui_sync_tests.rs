@@ -3524,3 +3524,168 @@ fn v2115_http_story_coherence_and_end_card() {
     assert_eq!(ec2, 200);
     assert_eq!(erep2["report"]["replaced_existing"], true, "{erep2}");
 }
+
+#[test]
+fn v2119_ui_balance_ambience_and_audit_overlays_endpoints() {
+    let dir = TempDir::new().unwrap();
+    let train = dir.path().join("tokyo_yamanote.mp4");
+    let crowd = dir.path().join("carnival_crowd.mp4");
+    let vo_wav = dir.path().join("vo.wav");
+    for (p, col, amp, dur) in [
+        (&train, "0x1e293b", 0.45_f64, 3.0_f64),
+        (&crowd, "0x7c2d12", 3.20_f64, 3.2_f64),
+    ] {
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=320x180:r=24:d={dur:.2}"),
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency=440:sample_rate=48000:d={dur:.2}"),
+                "-af",
+                &format!("volume={amp:.2}"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let vo_st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=520:sample_rate=48000:d=5.8",
+            "-af",
+            "volume=0.25",
+            "-c:a",
+            "pcm_s16le",
+            vo_wav.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(vo_st.success());
+
+    let project_path = dir.path().join("v2119_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2119_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            train.to_string_lossy().to_string(),
+            0.0,
+            3.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            crowd.to_string_lossy().to_string(),
+            0.0,
+            3.2,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_audio_bed(kumocut_timeline::AudioBedParams {
+            source: vo_wav.to_string_lossy().to_string(),
+            kind: kumocut_timeline::AudioBedKind::Voiceover,
+            start_sec: 0.0,
+            end_sec: Some(5.8),
+            volume_db: 0.0,
+            voice_polish: true,
+            ..kumocut_timeline::AudioBedParams::default()
+        })
+        .unwrap();
+    project
+        .add_vector_overlay(
+            1.0,
+            5.5,
+            0.5,
+            0.5,
+            kumocut_timeline::VectorOverlayKind::QuoteCard {
+                quote: "克制留白".to_string(),
+                author: "KumoCut".to_string(),
+                badge: None,
+                accent_color: "#D6A35D".to_string(),
+                theme: kumocut_timeline::WeChatTheme::Dark,
+            },
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (oc1, orep1) = http_request(&base, "POST", "/audit/overlays", Some("{}"));
+    assert_eq!(oc1, 200, "{orep1}");
+    assert_eq!(orep1["report"]["cross_cut_cards"], 1, "{orep1}");
+    assert!(
+        orep1["report"]["overlay_score_0_100"].as_u64().unwrap() < 100,
+        "{orep1}"
+    );
+
+    let (sc, _) = http_request(
+        &base,
+        "POST",
+        "/director/snap-overlays",
+        Some(&json!({ "max_snap_sec": 3.2 }).to_string()),
+    );
+    assert_eq!(sc, 200);
+    let (oc2, orep2) = http_request(&base, "POST", "/audit/overlays", Some("{}"));
+    assert_eq!(oc2, 200, "{orep2}");
+    assert_eq!(orep2["report"]["cross_cut_cards"], 0, "{orep2}");
+    assert_eq!(orep2["report"]["overlay_score_0_100"], 100, "{orep2}");
+
+    let (bc1, brep1) = http_request(
+        &base,
+        "POST",
+        "/director/balance-ambience",
+        Some(&json!({ "target_ambience_db": -24.0 }).to_string()),
+    );
+    assert_eq!(bc1, 200, "{brep1}");
+    assert_eq!(brep1["report"]["clips_analyzed"], 2, "{brep1}");
+    assert!(
+        brep1["report"]["clips_leveled"].as_u64().unwrap() >= 1,
+        "{brep1}"
+    );
+    assert!(
+        brep1["report"]["recommended_original_duck_db"]
+            .as_f64()
+            .unwrap()
+            <= -13.5,
+        "{brep1}"
+    );
+    let (bc2, brep2) = http_request(
+        &base,
+        "POST",
+        "/director/balance-ambience",
+        Some(&json!({ "target_ambience_db": -24.0 }).to_string()),
+    );
+    assert_eq!(bc2, 200, "{brep2}");
+    assert_eq!(brep2["report"]["clips_leveled"], 0, "{brep2}");
+}

@@ -69,6 +69,8 @@
     btnChapterCards: document.getElementById("btn-chapter-cards"),
     btnAuditStory: document.getElementById("btn-audit-story"),
     btnEndCard: document.getElementById("btn-end-card"),
+    btnBalanceAmbience: document.getElementById("btn-balance-ambience"),
+    btnAuditOverlays: document.getElementById("btn-audit-overlays"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2436,6 +2438,42 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`电影片尾落版失败：${err}`, "error"); }
       finally { els.btnEndCard.disabled = false; }
+    });
+
+    els.btnBalanceAmbience?.addEventListener("click", async () => {
+      els.btnBalanceAmbience.disabled = true;
+      showToast("正在检测现场音 RMS 并智能平衡音量与闪避深度…");
+      try {
+        const res = await rpc("balance_ambience", "POST", "/director/balance-ambience", {
+          target_ambience_db: -24.0,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `现场音平衡：检测 ${r.clips_analyzed ?? 0} 段 · 调节 ${r.clips_leveled ?? 0} 段 · 闪避 ${r.recommended_original_duck_db ?? "—"} dB`;
+        if (els.mixStatus) {
+          els.mixStatus.textContent = msg;
+          els.mixStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`现场音智能平衡失败：${err}`, "error"); }
+      finally { els.btnBalanceAmbience.disabled = false; }
+    });
+
+    els.btnAuditOverlays?.addEventListener("click", async () => {
+      els.btnAuditOverlays.disabled = true;
+      showToast("正在体检视觉图层跨切点、章节偏移与密度…");
+      try {
+        const res = await rpc("audit_overlays", "POST", "/audit/overlays", {});
+        const r = res?.report || {};
+        const msg = `视觉图层体检：${r.overlay_score_0_100 ?? 0}/100 · 跨切点 ${r.cross_cut_cards ?? 0} · 章节偏移 ${r.chapter_cut_drifts ?? 0}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
+      } catch (err) { showToast(`视觉图层切点体检失败：${err}`, "error"); }
+      finally { els.btnAuditOverlays.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {
