@@ -1511,54 +1511,12 @@ pub fn director_auto_edit(
     };
 
     if !resolved_chapters.is_empty() && total_dur >= 6.0 {
-        let ch_count = resolved_chapters.len();
-        let ch_dur = ((total_dur - 1.6).max(3.0)) / ch_count as f64;
-        let ch_y = if preset == ProjectPreset::ShortDrama9x16 {
-            0.08
-        } else {
-            0.06
-        };
-        let cut_bounds: Vec<f64> = project
-            .inspect()
-            .video_clips
-            .iter()
-            .map(|c| c.timeline_end_sec)
-            .collect();
-        let mut bounds = Vec::with_capacity(ch_count + 1);
-        bounds.push(0.20_f64);
-        for ci in 1..ch_count {
-            let raw_t = (0.20 + ci as f64 * ch_dur).min(total_dur - 0.8);
-            let prev_t = *bounds.last().unwrap_or(&0.20);
-            let snapped = cut_bounds
-                .iter()
-                .copied()
-                .filter(|&ct| {
-                    (ct - raw_t).abs() <= 2.5 && ct > prev_t + 1.0 && ct < total_dur - 0.8
-                })
-                .min_by(|a, b| (a - raw_t).abs().total_cmp(&(b - raw_t).abs()))
-                .unwrap_or(raw_t);
-            bounds.push(snapped.max(prev_t + 0.5));
-        }
-        bounds.push((total_dur - 0.4).max(bounds.last().copied().unwrap_or(0.20) + 0.5));
-
-        for ci in 0..ch_count {
-            let s = bounds[ci].min(total_dur - 0.5);
-            let e = bounds[ci + 1].min(total_dur - 0.4);
-            if e > s + 0.4 {
-                let _ = project.add_vector_overlay(
-                    s,
-                    e,
-                    0.5,
-                    ch_y,
-                    VectorOverlayKind::ChapterBar {
-                        chapters: resolved_chapters.clone(),
-                        active_index: ci,
-                        accent_color: accent.to_string(),
-                        theme: WeChatTheme::Dark,
-                    },
-                );
-            }
-        }
+        let _ = crate::social::build_chapter_cards(
+            &mut project,
+            Some(&resolved_chapters.join("\n")),
+            false,
+            Some(accent),
+        );
     }
 
     if opts.genre == DirectorGenre::PodcastClip {
@@ -1621,9 +1579,48 @@ pub fn director_auto_edit(
         }
     } else if opts.genre == DirectorGenre::Documentary {
         if let Some(q) = opts.quote_highlight.as_deref() {
+            let clips = project.inspect().video_clips;
+            let best_shot = clips
+                .iter()
+                .filter(|c| {
+                    let dur = c.timeline_end_sec - c.timeline_start_sec;
+                    dur >= 2.2
+                        && c.timeline_start_sec >= 0.10 * total_dur
+                        && c.timeline_end_sec <= 0.78 * total_dur
+                })
+                .max_by(|a, b| {
+                    (a.timeline_end_sec - a.timeline_start_sec)
+                        .total_cmp(&(b.timeline_end_sec - b.timeline_start_sec))
+                })
+                .or_else(|| {
+                    clips
+                        .iter()
+                        .filter(|c| (c.timeline_end_sec - c.timeline_start_sec) >= 2.2)
+                        .max_by(|a, b| {
+                            (a.timeline_end_sec - a.timeline_start_sec)
+                                .total_cmp(&(b.timeline_end_sec - b.timeline_start_sec))
+                        })
+                });
+            let (q_start, q_end) = if let Some(shot) = best_shot {
+                let qs = (shot.timeline_start_sec + 0.15).max(0.8);
+                let qe = (shot.timeline_end_sec - 0.12).min(qs + 3.8);
+                if qe >= qs + 1.8 {
+                    (qs, qe)
+                } else {
+                    (
+                        (total_dur * 0.15).max(0.8),
+                        (total_dur * 0.15 + 3.6).min(total_dur - 2.0),
+                    )
+                }
+            } else {
+                (
+                    (total_dur * 0.15).max(0.8),
+                    (total_dur * 0.15 + 3.6).min(total_dur - 2.0),
+                )
+            };
             let _ = project.add_vector_overlay(
-                (total_dur * 0.15).max(0.8),
-                (total_dur * 0.45).min(total_dur - 2.0),
+                q_start,
+                q_end,
                 0.5,
                 0.48,
                 VectorOverlayKind::QuoteCard {
@@ -2782,6 +2779,40 @@ pub fn director_master_finish(
                     ));
                 }
             }
+        }
+    }
+
+    // 3.5. Re-lock ChapterBars & editorial overlays to post-transition/post-curve shot cuts
+    if !project.vector_overlays.is_empty() {
+        let ch_info = project.vector_overlays.iter().find_map(|v| match &v.kind {
+            VectorOverlayKind::ChapterBar {
+                chapters,
+                accent_color,
+                ..
+            } if !chapters.is_empty() => Some((chapters.clone(), accent_color.clone())),
+            _ => None,
+        });
+        let has_progress = project
+            .vector_overlays
+            .iter()
+            .any(|v| matches!(v.kind, VectorOverlayKind::ProgressTracker { .. }));
+        if let Some((ch_list, ch_accent)) = ch_info
+            && crate::social::build_chapter_cards(
+                project,
+                Some(&ch_list.join("\n")),
+                has_progress,
+                Some(&ch_accent),
+            )
+            .is_ok()
+        {
+            steps_applied.push("re-aligned ChapterBar steps to semantic act cuts".to_string());
+        }
+        let post_snap = crate::social::snap_overlays_to_cuts(project, 3.2);
+        if post_snap.overlays_snapped > 0 {
+            steps_applied.push(format!(
+                "re-snapped {} overlay(s) after transitions/pacing curves",
+                post_snap.overlays_snapped
+            ));
         }
     }
 

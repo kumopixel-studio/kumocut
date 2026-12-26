@@ -2029,3 +2029,214 @@ pub fn audit_story_coherence(
         mismatches,
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisualOverlayIssue {
+    pub overlay_id: String,
+    pub kind: String,
+    pub code: String,
+    pub time_sec: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisualOverlayAuditReport {
+    pub overlays_total: usize,
+    pub cross_cut_cards: usize,
+    pub chapter_cut_drifts: usize,
+    pub max_simultaneous_editorial_cards: usize,
+    pub out_of_bounds_count: usize,
+    pub overlay_score_0_100: u32,
+    pub issues: Vec<VisualOverlayIssue>,
+    pub suggestions: Vec<String>,
+}
+
+fn editorial_overlay_kind_name(kind: &VectorOverlayKind) -> Option<&'static str> {
+    match kind {
+        VectorOverlayKind::InfoCard { .. } => Some("info_card"),
+        VectorOverlayKind::LowerThird { .. } => Some("lower_third"),
+        VectorOverlayKind::StatCallout { .. } => Some("stat_callout"),
+        VectorOverlayKind::QuoteCard { .. } => Some("quote_card"),
+        VectorOverlayKind::LocationStamp { .. } => Some("location_stamp"),
+        VectorOverlayKind::CompareLabel { .. } => Some("compare_label"),
+        VectorOverlayKind::CalloutPointer { .. } => Some("callout_pointer"),
+        VectorOverlayKind::HighlightBox { .. } => Some("highlight_box"),
+        VectorOverlayKind::CharacterNameplate { .. } => Some("character_nameplate"),
+        VectorOverlayKind::WeChatPopup { .. } => Some("wechat_popup"),
+        _ => None,
+    }
+}
+
+/// Audits visual overlay timing hygiene: out-of-bounds spans, editorial cards awkwardly crossing
+/// shot cuts, `ChapterBar` step drift relative to source-change cuts, and simultaneous card density.
+pub fn audit_visual_overlays(project: &TimelineProject) -> VisualOverlayAuditReport {
+    let total_dur = project.total_duration_sec();
+    let clips = project.inspect().video_clips;
+    let mut diff_cuts: Vec<f64> = Vec::new();
+    let mut diff_cut_pairs: Vec<(f64, f64)> = Vec::new();
+    for i in 0..clips.len().saturating_sub(1) {
+        if clips[i].source != clips[i + 1].source {
+            diff_cuts.push(clips[i].timeline_end_sec);
+            diff_cut_pairs.push((clips[i].timeline_end_sec, clips[i + 1].timeline_start_sec));
+        }
+    }
+
+    let mut out_of_bounds_count = 0_usize;
+    let mut cross_cut_cards = 0_usize;
+    let mut chapter_cut_drifts = 0_usize;
+    let mut issues = Vec::new();
+    let mut suggestions = Vec::new();
+    let mut editorial_spans: Vec<(f64, f64)> = Vec::new();
+
+    for ov in &project.vector_overlays {
+        let kind_label = editorial_overlay_kind_name(&ov.kind).unwrap_or(match &ov.kind {
+            VectorOverlayKind::ChapterBar { .. } => "chapter_bar",
+            VectorOverlayKind::ProgressTracker { .. } => "progress_tracker",
+            VectorOverlayKind::HookTitleCard { .. } => "hook_title_card",
+            _ => "overlay",
+        });
+
+        if ov.end_sec > total_dur + 0.15 || ov.start_sec < -0.05 {
+            out_of_bounds_count += 1;
+            issues.push(VisualOverlayIssue {
+                overlay_id: ov.id.clone(),
+                kind: kind_label.to_string(),
+                code: "out_of_bounds".to_string(),
+                time_sec: round2(ov.start_sec),
+                message: format!(
+                    "{kind_label} [{:.2}..{:.2}s] exceeds timeline bounds [0..{total_dur:.2}s]",
+                    ov.start_sec, ov.end_sec
+                ),
+            });
+        }
+
+        if let Some(ed_name) = editorial_overlay_kind_name(&ov.kind) {
+            editorial_spans.push((ov.start_sec, ov.end_sec));
+            let crossed = diff_cuts
+                .iter()
+                .filter(|&&ct| ct > ov.start_sec + 0.25 && ct < ov.end_sec - 0.25)
+                .count();
+            let has_long_overlap_clip = clips.iter().any(|c| {
+                c.timeline_end_sec > ov.start_sec + 0.1
+                    && c.timeline_start_sec < ov.end_sec - 0.1
+                    && (c.timeline_end_sec - c.timeline_start_sec) >= 2.0
+            });
+            if crossed >= 1 && (has_long_overlap_clip || crossed >= 2) {
+                cross_cut_cards += 1;
+                issues.push(VisualOverlayIssue {
+                    overlay_id: ov.id.clone(),
+                    kind: ed_name.to_string(),
+                    code: "cross_cut_card".to_string(),
+                    time_sec: round2(ov.start_sec),
+                    message: format!(
+                        "{ed_name} [{:.2}..{:.2}s] crosses {crossed} source-change cut(s)",
+                        ov.start_sec, ov.end_sec
+                    ),
+                });
+            }
+        } else if let VectorOverlayKind::ChapterBar { active_index, .. } = &ov.kind
+            && *active_index > 0
+            && !diff_cut_pairs.is_empty()
+        {
+            let nearest_dist = diff_cut_pairs
+                .iter()
+                .map(|&(end_a, start_b)| {
+                    (end_a - ov.start_sec)
+                        .abs()
+                        .min((start_b - ov.start_sec).abs())
+                })
+                .fold(f64::INFINITY, f64::min);
+            if nearest_dist > 0.35 && nearest_dist <= 3.0 {
+                chapter_cut_drifts += 1;
+                issues.push(VisualOverlayIssue {
+                    overlay_id: ov.id.clone(),
+                    kind: "chapter_bar".to_string(),
+                    code: "chapter_cut_drift".to_string(),
+                    time_sec: round2(ov.start_sec),
+                    message: format!(
+                        "ChapterBar step {active_index} starts at {:.2}s ({nearest_dist:.2}s away from nearest source-change cut)",
+                        ov.start_sec
+                    ),
+                });
+            }
+        }
+    }
+
+    // Sweep simultaneous editorial cards over intervals > 0.25s
+    let mut edges: Vec<f64> = Vec::with_capacity(editorial_spans.len() * 2);
+    for &(s, e) in &editorial_spans {
+        edges.push(s);
+        edges.push(e);
+    }
+    edges.sort_by(|a, b| a.total_cmp(b));
+    let mut max_simultaneous_editorial_cards = 0_usize;
+    for win in edges.windows(2) {
+        let a = win[0];
+        let b = win[1];
+        if b - a <= 0.25 {
+            continue;
+        }
+        let mid = (a + b) * 0.5;
+        let active = editorial_spans
+            .iter()
+            .filter(|&&(s, e)| mid >= s && mid <= e)
+            .count();
+        if active > max_simultaneous_editorial_cards {
+            max_simultaneous_editorial_cards = active;
+        }
+    }
+    if max_simultaneous_editorial_cards >= 3 {
+        issues.push(VisualOverlayIssue {
+            overlay_id: "density".to_string(),
+            kind: "editorial_cards".to_string(),
+            code: "density_overload".to_string(),
+            time_sec: 0.0,
+            message: format!(
+                "{max_simultaneous_editorial_cards} editorial cards appear simultaneously (> 2 max)"
+            ),
+        });
+    }
+
+    let mut penalty = 0_i32;
+    penalty += (out_of_bounds_count as i32) * 15;
+    penalty += ((cross_cut_cards as i32) * 12).min(36);
+    penalty += ((chapter_cut_drifts as i32) * 10).min(20);
+    if max_simultaneous_editorial_cards >= 3 {
+        penalty += 10;
+    }
+
+    if cross_cut_cards > 0 {
+        suggestions.push(
+            "Run `timeline snap-overlays` to anchor editorial cards inside single shots."
+                .to_string(),
+        );
+    }
+    if chapter_cut_drifts > 0 {
+        suggestions.push(
+            "Run `timeline chapter-cards` to lock ChapterBar steps to source-change cuts."
+                .to_string(),
+        );
+    }
+    if out_of_bounds_count > 0 {
+        suggestions.push(
+            "Run `timeline auto-fix-gate` to clamp out-of-bounds overlays to timeline end."
+                .to_string(),
+        );
+    }
+    if max_simultaneous_editorial_cards >= 3 {
+        suggestions.push(
+            "Stagger overlapping editorial cards so at most 2 appear simultaneously.".to_string(),
+        );
+    }
+
+    VisualOverlayAuditReport {
+        overlays_total: project.vector_overlays.len(),
+        cross_cut_cards,
+        chapter_cut_drifts,
+        max_simultaneous_editorial_cards,
+        out_of_bounds_count,
+        overlay_score_0_100: (100 - penalty).clamp(0, 100) as u32,
+        issues,
+        suggestions,
+    }
+}

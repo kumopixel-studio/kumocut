@@ -10066,3 +10066,217 @@ fn v2113_semantic_cut_switches_story_coherence_end_card_and_podcast_grade_s() {
     assert_eq!(pod_mf.climax_stings_added, 0, "{pod_mf:?}");
     assert_eq!(pod_mf.after_pacing_score, 100, "{pod_mf:?}");
 }
+
+#[test]
+fn v2117_live_ambience_semantic_chapters_metaphor_story_and_overlay_audit() {
+    use kumocut_render::{
+        audit_story_coherence, audit_visual_overlays, balance_live_ambience, build_chapter_cards,
+        snap_overlays_to_cuts,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let train_mp4 = tmp.path().join("tokyo_yamanote.mp4");
+    let ocean_mp4 = tmp.path().join("pacific_ocean.mp4");
+    let crowd_mp4 = tmp.path().join("carnival_crowd.mp4");
+    let vo_wav = tmp.path().join("vo.wav");
+
+    let mk_av = |p: &std::path::Path, col: &str, freq: u32, amp: f64, dur: f64| {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={col}:size=320x180:rate=24:duration={dur:.2}"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency={freq}:sample_rate=48000:duration={dur:.2}"),
+            "-af",
+            &format!("volume={amp:.4}"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "96k",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    };
+
+    // FFmpeg sine defaults to ~-21.07 dB RMS: 0.45 (~-28 dB), 0.71 (~-24 dB), 3.20 (~-11 dB hot crowd)
+    mk_av(&train_mp4, "#1e293b", 220, 0.45, 2.6);
+    mk_av(&ocean_mp4, "#0f4c81", 330, 0.71, 5.2);
+    mk_av(&crowd_mp4, "#7c2d12", 440, 3.20, 3.0);
+
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=520:sample_rate=48000:duration=10.5",
+        "-af",
+        "volume=0.25",
+        "-c:a",
+        "pcm_s16le",
+        "-y",
+        vo_wav.to_str().unwrap(),
+    ]);
+
+    let mut proj = TimelineProject::new_with_preset("v2117_test", ProjectPreset::Landscape16x9);
+    proj.add_video_clip(
+        train_mp4.to_string_lossy().to_string(),
+        0.0,
+        2.6,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_video_clip(
+        ocean_mp4.to_string_lossy().to_string(),
+        0.0,
+        5.2,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_video_clip(
+        crowd_mp4.to_string_lossy().to_string(),
+        0.0,
+        3.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_audio_bed(kumocut_timeline::AudioBedParams {
+        source: vo_wav.to_string_lossy().to_string(),
+        kind: kumocut_timeline::AudioBedKind::Voiceover,
+        start_sec: 0.0,
+        end_sec: Some(10.5),
+        volume_db: 0.0,
+        voice_polish: true,
+        fade_in_sec: 0.1,
+        fade_out_sec: 0.1,
+        ..kumocut_timeline::AudioBedParams::default()
+    })
+    .unwrap();
+
+    // 1. balance_live_ambience levels loud carnival_crowd (< 0.5), deepens original_duck_db <= -13.5, and is idempotent
+    let r1 = balance_live_ambience(&mut proj, -24.0).unwrap();
+    assert_eq!(r1.clips_analyzed, 3, "{r1:?}");
+    assert!(r1.clips_leveled >= 1, "{r1:?}");
+    assert!(
+        proj.video_track[2].volume < 0.5,
+        "expected loud crowd clip lowered < 0.5, got {}",
+        proj.video_track[2].volume
+    );
+    assert!(
+        proj.original_duck_db.is_some_and(|d| d <= -13.5),
+        "expected original_duck_db <= -13.5, got {:?}",
+        proj.original_duck_db
+    );
+    let r2 = balance_live_ambience(&mut proj, -24.0).unwrap();
+    assert_eq!(r2.clips_leveled, 0, "expected idempotent 2nd pass: {r2:?}");
+
+    // 2. build_chapter_cards aligns chapters semantically to source-change act cuts
+    let ch =
+        build_chapter_cards(&mut proj, Some("抵达东京\n海岸停留\n夜色狂欢"), true, None).unwrap();
+    assert_eq!(ch.chapter_bars_written, 3, "{ch:?}");
+    let bars: Vec<(usize, f64)> = proj
+        .vector_overlays
+        .iter()
+        .filter_map(|v| match &v.kind {
+            kumocut_timeline::VectorOverlayKind::ChapterBar { active_index, .. } => {
+                Some((*active_index, v.start_sec))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bars.len(), 3, "{bars:?}");
+    let ch1_t = bars.iter().find(|(i, _)| *i == 1).unwrap().1;
+    let ch2_t = bars.iter().find(|(i, _)| *i == 2).unwrap().1;
+    assert!(
+        (ch1_t - 2.6).abs() <= 0.10,
+        "expected ch1 near 2.6s ocean cut, got {ch1_t}"
+    );
+    assert!(
+        (ch2_t - 7.8).abs() <= 0.10,
+        "expected ch2 near 7.8s crowd cut, got {ch2_t}"
+    );
+
+    // 3. Metaphor-safe audit_story_coherence ignores 观众/出发 while still catching 列车 over ocean
+    proj.add_subtitle(
+        0.0,
+        2.6,
+        "观众在东京出发，看见列车穿过清晨。",
+        kumocut_timeline::SubtitleStyle::Cinema,
+        kumocut_timeline::SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    proj.add_subtitle(
+        2.6,
+        7.8,
+        "观众看着海浪出发，聆听礁石潮汐。",
+        kumocut_timeline::SubtitleStyle::Cinema,
+        kumocut_timeline::SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    proj.add_subtitle(
+        7.8,
+        10.8,
+        "在人群与鼓点里狂欢。",
+        kumocut_timeline::SubtitleStyle::Cinema,
+        kumocut_timeline::SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    let sc_ok = audit_story_coherence(&proj, &[]);
+    assert_eq!(sc_ok.story_score_0_100, 100, "{sc_ok:?}");
+    assert!(sc_ok.mismatches.is_empty(), "{sc_ok:?}");
+
+    // Confirm real mismatch ("列车" over ocean) is still caught
+    let mut bad_proj = proj.clone();
+    bad_proj.subtitle_track.clear();
+    bad_proj
+        .add_subtitle(
+            3.0,
+            6.5,
+            "列车驶过高架桥",
+            kumocut_timeline::SubtitleStyle::Cinema,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    let sc_bad = audit_story_coherence(&bad_proj, &[]);
+    assert!(sc_bad.story_score_0_100 < 100, "{sc_bad:?}");
+    assert!(!sc_bad.mismatches.is_empty(), "{sc_bad:?}");
+
+    // 4. audit_visual_overlays catches cross-cut QuoteCard, snap_overlays_to_cuts fixes it to 100/100
+    proj.add_vector_overlay(
+        1.5,
+        9.0,
+        0.5,
+        0.5,
+        kumocut_timeline::VectorOverlayKind::QuoteCard {
+            quote: "克制与留白".to_string(),
+            author: "KumoCut".to_string(),
+            badge: None,
+            accent_color: "#D6A35D".to_string(),
+            theme: kumocut_timeline::WeChatTheme::Dark,
+        },
+    )
+    .unwrap();
+    let ov_bad = audit_visual_overlays(&proj);
+    assert_eq!(ov_bad.cross_cut_cards, 1, "{ov_bad:?}");
+    assert!(ov_bad.overlay_score_0_100 < 100, "{ov_bad:?}");
+
+    let snap = snap_overlays_to_cuts(&mut proj, 3.2);
+    assert!(snap.overlays_snapped >= 1, "{snap:?}");
+    let ov_ok = audit_visual_overlays(&proj);
+    assert_eq!(ov_ok.cross_cut_cards, 0, "{ov_ok:?}");
+    assert_eq!(ov_ok.chapter_cut_drifts, 0, "{ov_ok:?}");
+    assert_eq!(ov_ok.overlay_score_0_100, 100, "{ov_ok:?}");
+}

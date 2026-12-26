@@ -1019,6 +1019,21 @@ pub fn auto_balance_audio_mix(
         }
     }
 
+    if before.has_voiceover && before.has_unmuted_camera_audio {
+        let prev_duck = project.original_duck_db;
+        if let Ok(amb) = crate::social::balance_live_ambience(project, -24.0)
+            && (amb.clips_leveled > 0 || project.original_duck_db != prev_duck)
+        {
+            if project.original_duck_db != prev_duck {
+                original_duck_set = true;
+            }
+            fixes_applied.push(format!(
+                "balanced {} live ambience clip(s) (original_duck_db={:?})",
+                amb.clips_leveled, amb.recommended_original_duck_db
+            ));
+        }
+    }
+
     for sfx in &mut project.sfx_track {
         if sfx.volume_db > -6.0 {
             sfx.volume_db = -8.0;

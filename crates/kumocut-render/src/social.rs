@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::Path;
 
@@ -4293,6 +4293,42 @@ pub fn snap_overlays_to_cuts(
             }
         }
 
+        // 3. Multi-cut / unresolved cross-cut single-shot anchor
+        let crossings = cut_boundaries
+            .iter()
+            .filter(|&&(ct, diff_src)| diff_src && ct > new_s + 0.15 && ct < new_e - 0.15)
+            .count();
+        if crossings >= 1
+            && let Some((cs, ce)) = clips
+                .iter()
+                .filter(|&&(cs, ce, _)| {
+                    ce > old_s + 0.1 && cs < old_e - 0.1 && (ce - 0.10) - (cs + 0.12) >= min_dur
+                })
+                .max_by(|a, b| {
+                    let ov_a = (old_e.min(a.1) - old_s.max(a.0)).max(0.0);
+                    let ov_b = (old_e.min(b.1) - old_s.max(b.0)).max(0.0);
+                    ov_a.total_cmp(&ov_b)
+                        .then_with(|| (a.1 - a.0).total_cmp(&(b.1 - b.0)))
+                })
+                .map(|&(cs, ce, _)| (cs, ce))
+        {
+            let cand_s = r2(cs + 0.12);
+            let max_dur = if matches!(
+                ov.kind,
+                VectorOverlayKind::QuoteCard { .. } | VectorOverlayKind::InfoCard { .. }
+            ) {
+                4.4
+            } else {
+                (old_e - old_s).max(min_dur)
+            };
+            let cand_e = r2((ce - 0.10).min(cand_s + max_dur));
+            if cand_e - cand_s >= min_dur {
+                new_s = cand_s;
+                new_e = cand_e;
+                reasons.push(format!("shot_anchor@{cs:.2}..{ce:.2}s"));
+            }
+        }
+
         if (new_s - old_s).abs() > 0.02 || (new_e - old_e).abs() > 0.02 {
             ov.start_sec = new_s;
             ov.end_sec = new_e;
@@ -4811,25 +4847,94 @@ pub fn build_chapter_cards(
         )
     });
 
-    let cut_bounds: Vec<f64> = project
-        .inspect()
-        .video_clips
-        .iter()
-        .map(|c| c.timeline_end_sec)
-        .collect();
+    let insp_clips = project.inspect().video_clips;
+    let cut_bounds: Vec<f64> = insp_clips.iter().map(|c| c.timeline_end_sec).collect();
+
+    // Build source-change act starts + bilingual semantic terms (file stem + overlapping subtitles)
+    let mut act_starts: Vec<(f64, String)> = Vec::new();
+    let mut prev_src: Option<&str> = None;
+    for c in &insp_clips {
+        if prev_src != Some(c.source.as_str()) {
+            act_starts.push((c.timeline_start_sec, c.source.clone()));
+            prev_src = Some(c.source.as_str());
+        }
+    }
+    let mut acts: Vec<(f64, BTreeSet<String>)> = Vec::with_capacity(act_starts.len());
+    for (ai, (act_t, src)) in act_starts.iter().enumerate() {
+        let act_end = act_starts.get(ai + 1).map(|x| x.0).unwrap_or(total_dur);
+        let stem = Path::new(src)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let mut terms = crate::broll::extract_bilingual_terms(stem);
+        for sub in &project.subtitle_track {
+            if sub.end_sec > *act_t + 0.05 && sub.start_sec < act_end - 0.05 {
+                terms.extend(crate::broll::extract_bilingual_terms(&sub.text));
+            }
+        }
+        acts.push((*act_t, terms));
+    }
+
     let ch_dur = ((total_dur - 1.2).max(1.5)) / ch_count as f64;
     let mut bounds = Vec::with_capacity(ch_count + 1);
     bounds.push(0.20_f64.min(total_dur * 0.1));
-    for ci in 1..ch_count {
+    for (ci, ch_title) in chapters.iter().enumerate().take(ch_count).skip(1) {
         let raw_t = (bounds[0] + ci as f64 * ch_dur).min(total_dur - 0.6);
         let prev_t = *bounds.last().unwrap_or(&0.20);
-        let snapped = cut_bounds
+        let min_t = prev_t + 0.85;
+        let max_t = (total_dur - 0.55 - (ch_count - 1 - ci) as f64 * 0.90).max(min_t + 0.1);
+
+        let ch_terms = crate::broll::extract_bilingual_terms(ch_title);
+        let ch_concepts: Vec<&String> = ch_terms
             .iter()
-            .copied()
-            .filter(|&ct| (ct - raw_t).abs() <= 2.5 && ct > prev_t + 0.8 && ct < total_dur - 0.6)
-            .min_by(|a, b| (a - raw_t).abs().total_cmp(&(b - raw_t).abs()))
-            .unwrap_or(raw_t);
-        bounds.push(snapped.max(prev_t + 0.4));
+            .filter(|t| t.starts_with("concept_"))
+            .collect();
+
+        // Priority 1: semantic match to source-change act (concept match weighted 4x)
+        let semantic_pick = acts
+            .iter()
+            .filter(|(t, _)| *t >= min_t && *t <= max_t)
+            .map(|(t, act_terms)| {
+                let concept_hits = ch_concepts
+                    .iter()
+                    .filter(|c| act_terms.contains(c.as_str()))
+                    .count();
+                let term_hits = ch_terms
+                    .iter()
+                    .filter(|term| {
+                        !term.starts_with("concept_") && act_terms.contains(term.as_str())
+                    })
+                    .count();
+                let score = concept_hits * 4 + term_hits;
+                (*t, score)
+            })
+            .filter(|&(_, score)| score > 0)
+            .max_by(|a, b| {
+                a.1.cmp(&b.1)
+                    .then_with(|| (b.0 - raw_t).abs().total_cmp(&(a.0 - raw_t).abs()))
+            })
+            .map(|(t, _)| t);
+
+        let chosen = if let Some(t) = semantic_pick {
+            t
+        } else if acts.len() >= 2
+            && let Some((t, _)) = acts
+                .iter()
+                .filter(|(t, _)| *t >= min_t && *t <= max_t && (*t - raw_t).abs() <= 3.5)
+                .min_by(|a, b| (a.0 - raw_t).abs().total_cmp(&(b.0 - raw_t).abs()))
+        {
+            // Priority 2: nearest source-change act cut within +/- 3.5s
+            *t
+        } else {
+            // Priority 3: nearest clip cut within +/- 2.5s, else raw proportional split
+            cut_bounds
+                .iter()
+                .copied()
+                .filter(|&ct| (ct - raw_t).abs() <= 2.5 && ct >= min_t && ct <= max_t)
+                .min_by(|a, b| (a - raw_t).abs().total_cmp(&(b - raw_t).abs()))
+                .unwrap_or_else(|| raw_t.clamp(min_t, max_t))
+        };
+        bounds.push(chosen.max(prev_t + 0.4));
     }
     bounds.push((total_dur - 0.3).max(bounds.last().copied().unwrap_or(0.20) + 0.4));
 
@@ -5039,5 +5144,171 @@ pub fn apply_breathing_end_card(
         fade_out_added,
         bgm_fade_smoothed,
         replaced_existing,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveAmbienceClipItem {
+    pub clip_id: String,
+    pub source_name: String,
+    pub measured_mean_db: f64,
+    pub old_volume: f32,
+    pub new_volume: f32,
+    pub delta_db: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveAmbienceBalanceReport {
+    pub clips_analyzed: usize,
+    pub clips_leveled: usize,
+    pub loudest_source_mean_db: Option<f64>,
+    pub recommended_original_duck_db: Option<f32>,
+    pub target_ambience_db: f64,
+    pub items: Vec<LiveAmbienceClipItem>,
+}
+
+fn measure_clip_mean_volume_db(path: &Path, in_sec: f64, dur_sec: f64) -> Option<f64> {
+    if !path.exists() || ensure_ffmpeg().is_err() {
+        return None;
+    }
+    let eff_in = in_sec.max(0.0);
+    let eff_dur = dur_sec.clamp(0.1, 30.0);
+    let args = vec![
+        "-ss".to_string(),
+        format!("{eff_in:.3}"),
+        "-t".to_string(),
+        format!("{eff_dur:.3}"),
+        "-i".to_string(),
+        path.to_string_lossy().to_string(),
+        "-af".to_string(),
+        "volumedetect".to_string(),
+        "-vn".to_string(),
+        "-f".to_string(),
+        "null".to_string(),
+        "-".to_string(),
+    ];
+    let out = run_command("ffmpeg", &args).ok()?;
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    for line in stderr.lines() {
+        if let Some(idx) = line.find("mean_volume:") {
+            let tail = line[idx + "mean_volume:".len()..].trim();
+            let tok = tail.split_whitespace().next()?;
+            if tok.contains("inf") || tok.contains("INF") {
+                return None;
+            }
+            if let Ok(v) = tok.parse::<f64>()
+                && v.is_finite()
+            {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Measures unmuted video clip RMS (`mean_volume`) via FFmpeg `volumedetect`, idempotently
+/// trims overly loud live camera audio (e.g. festival drums / crowds) toward `target_ambience_db`
+/// with a `±1.2 dB` deadband, and deepens `original_duck_db` when voiceover coexists with loud
+/// native audio. Silent or missing-audio clips are skipped gracefully.
+pub fn balance_live_ambience(
+    project: &mut TimelineProject,
+    target_ambience_db: f64,
+) -> Result<LiveAmbienceBalanceReport, RenderError> {
+    let target_db = target_ambience_db.clamp(-32.0, -16.0);
+    let mut cache: HashMap<(String, i64, i64), Option<f64>> = HashMap::new();
+    let mut clips_analyzed = 0_usize;
+    let mut clips_leveled = 0_usize;
+    let mut loudest_source_mean_db: Option<f64> = None;
+    let mut items = Vec::new();
+
+    for clip in &mut project.video_track {
+        if clip.mute || clip.volume <= 0.01 {
+            continue;
+        }
+        let dur = clip.out_sec - clip.in_sec;
+        if dur <= 0.08 {
+            continue;
+        }
+        let cache_key = (
+            clip.source.clone(),
+            (clip.in_sec * 10.0).round() as i64,
+            (dur * 10.0).round() as i64,
+        );
+        let raw_mean_opt = *cache.entry(cache_key).or_insert_with(|| {
+            measure_clip_mean_volume_db(Path::new(&clip.source), clip.in_sec, dur)
+        });
+        let Some(raw_mean_db) = raw_mean_opt else {
+            continue;
+        };
+        clips_analyzed += 1;
+        loudest_source_mean_db = Some(
+            loudest_source_mean_db
+                .map(|cur| cur.max(raw_mean_db))
+                .unwrap_or(raw_mean_db),
+        );
+
+        let old_vol = clip.volume;
+        let effective_db = raw_mean_db + 20.0 * (old_vol as f64).log10();
+        let delta_db = if effective_db > target_db + 1.2 {
+            (target_db - effective_db).clamp(-16.0, 0.0)
+        } else if effective_db < target_db - 10.0 && raw_mean_db > -45.0 && old_vol < 0.95 {
+            (target_db - 6.0 - effective_db).clamp(0.0, 3.5)
+        } else {
+            0.0
+        };
+        if delta_db.abs() < 0.01 {
+            continue;
+        }
+        let new_vol_f64 = ((old_vol as f64) * 10_f64.powf(delta_db / 20.0)).clamp(0.16, 1.0);
+        let new_vol = ((new_vol_f64 * 1000.0).round() / 1000.0) as f32;
+        if (new_vol - old_vol).abs() >= 0.015 {
+            clip.volume = new_vol;
+            clips_leveled += 1;
+            let source_name = Path::new(&clip.source)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&clip.source)
+                .to_string();
+            items.push(LiveAmbienceClipItem {
+                clip_id: clip.id.clone(),
+                source_name,
+                measured_mean_db: (raw_mean_db * 100.0).round() / 100.0,
+                old_volume: old_vol,
+                new_volume: new_vol,
+                delta_db: (delta_db * 100.0).round() / 100.0,
+            });
+        }
+    }
+
+    let has_vo = project
+        .audio_beds
+        .iter()
+        .any(|b| b.kind == AudioBedKind::Voiceover);
+    let recommended_original_duck_db = if has_vo && let Some(loudest) = loudest_source_mean_db {
+        let rec_duck = if loudest >= -18.0 {
+            -13.5_f32
+        } else if loudest >= -22.0 {
+            -12.0_f32
+        } else {
+            -11.0_f32
+        };
+        project.original_duck_db = Some(
+            project
+                .original_duck_db
+                .map(|cur| cur.min(rec_duck))
+                .unwrap_or(rec_duck),
+        );
+        project.original_duck_db
+    } else {
+        None
+    };
+
+    Ok(LiveAmbienceBalanceReport {
+        clips_analyzed,
+        clips_leveled,
+        loudest_source_mean_db: loudest_source_mean_db.map(|v| (v * 100.0).round() / 100.0),
+        recommended_original_duck_db,
+        target_ambience_db: target_db,
+        items,
     })
 }
