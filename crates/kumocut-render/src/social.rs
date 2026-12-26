@@ -6309,7 +6309,7 @@ pub fn upgrade_closing_hero_shot(
                 continue;
             }
             let asc_bonus = if !prev_windows.is_empty() && cs >= max_prev_out {
-                3.0
+                8.0
             } else {
                 0.0
             };

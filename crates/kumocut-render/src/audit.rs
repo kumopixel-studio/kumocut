@@ -3574,17 +3574,37 @@ pub fn audit_eyetrace_framing(
             });
         }
 
-        // 3. Focal horizontal entry/exit estimates for hard-cut eye-trace whiplash
-        let map_fx = |raw_fx: f32, local_t: f64| -> f32 {
-            if is_portrait
+        // 3. Focal horizontal entry/exit estimates computed directly inside the visible crop window
+        let cropped_focal_x = |rgba: &[u8], w: u32, h: u32, local_t: f64| -> f32 {
+            let (xl, xr) = if is_portrait
                 && clip.fit_mode == kumocut_timeline::FitMode::Cover
                 && src_ar > can_ar + 0.15
             {
                 let cx = eval_clip_crop_x(clip, local_t);
-                let (xl, xr) = crate::reframe::portrait_visible_x_range(cx, src_ar, can_ar);
-                ((raw_fx - xl) / (xr - xl).max(0.05)).clamp(0.0, 1.0)
+                crate::reframe::portrait_visible_x_range(cx, src_ar, can_ar)
             } else {
-                raw_fx
+                (0.0, 1.0)
+            };
+            if xl <= 0.01 && xr >= 0.99 {
+                return crate::social::estimate_focal_center(rgba, w, h).0 as f32;
+            }
+            let x0 = ((xl * w as f32).floor() as u32).min(w.saturating_sub(8));
+            let x1 = ((xr * w as f32).ceil() as u32).clamp(x0 + 8, w);
+            let cw = x1 - x0;
+            let mut sub = Vec::with_capacity((cw * h * 4) as usize);
+            let stride = (w * 4) as usize;
+            let bx0 = (x0 * 4) as usize;
+            let bx1 = (x1 * 4) as usize;
+            for y in 0..(h as usize) {
+                let row = y * stride;
+                if row + bx1 <= rgba.len() {
+                    sub.extend_from_slice(&rgba[row + bx0..row + bx1]);
+                }
+            }
+            if sub.len() == (cw * h * 4) as usize {
+                crate::social::estimate_focal_center(&sub, cw, h).0 as f32
+            } else {
+                crate::social::estimate_focal_center(rgba, w, h).0 as f32
             }
         };
         let t_in = (clip.in_sec + 0.15).min(clip.out_sec - 0.05);
@@ -3593,14 +3613,12 @@ pub fn audit_eyetrace_framing(
             crate::storyboard::extract_scaled_rgba_frame(path, t_in, 160, 90),
             crate::storyboard::extract_scaled_rgba_frame(path, t_out, 160, 90),
         ) {
-            let (fx_in, _) = crate::social::estimate_focal_center(&fi, 160, 90);
-            let (fx_out, _) = crate::social::estimate_focal_center(&fo, 160, 90);
             focal_pairs.push((
                 idx,
                 clip.id.clone(),
                 te,
-                map_fx(fx_in as f32, t_in - clip.in_sec),
-                map_fx(fx_out as f32, t_out - clip.in_sec),
+                cropped_focal_x(&fi, 160, 90, t_in - clip.in_sec),
+                cropped_focal_x(&fo, 160, 90, t_out - clip.in_sec),
             ));
         }
     }
