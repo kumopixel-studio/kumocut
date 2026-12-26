@@ -16,7 +16,8 @@ pub use model::{
     SidechainSource, SplitScreenLayout, SubtitleAnimation, SubtitleItem, SubtitlePosition,
     SubtitleStyle, TIMELINE_SCHEMA_VERSION, TimedWord, TimelineMarker, TimelineProject,
     TimelineTransition, TransitionKind, VectorOverlayItem, VectorOverlayKind, VideoClip,
-    VideoEffect, WeChatTheme, effective_transition_overlap_sec, evaluate_keyframes,
+    VideoEffect, VoicePolishPreset, WeChatTheme, effective_transition_overlap_sec,
+    evaluate_keyframes,
 };
 pub use ops::{
     AudioBedParams, ClipSpan, DuckingParams, OverlayParams, SfxPlacement, TimelineBatchOp,

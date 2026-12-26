@@ -26,10 +26,10 @@ use kumocut_render::{
     auto_grade_project, auto_reframe_project, auto_reframe_project_with_mode,
     build_editable_transcript, build_editable_transcript_from_subtitles, detect_faces_in_clip,
     detect_scene_cuts, detect_silence_gaps, director_auto_edit, director_polish,
-    director_review_pack, download_face_model, download_whisper_model, ensure_ffmpeg,
-    generate_contact_sheet, ingest_media, probe_clip_color_stats, probe_media,
-    probe_subject_trajectory, render_project, snap_range_to_cuts, snap_timeline_to_beats,
-    synthesize_voiceover, transcribe_media, whisper_model_path,
+    director_review_pack, download_face_model, download_whisper_model, enhance_speech_file,
+    ensure_ffmpeg, generate_contact_sheet, ingest_media, probe_clip_color_stats, probe_media,
+    probe_subject_trajectory, remix_bgm_to_duration, render_project, snap_range_to_cuts,
+    snap_timeline_to_beats, synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -37,9 +37,10 @@ use kumocut_timeline::{
     EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty, LutConfig,
     MacroParams, NameplateAlign, OverlayKind, OverlayLayer, OverlayParams, ProjectPreset,
     SidechainSource, SplitScreenLayout, SubtitleAnimation, SubtitlePosition, SubtitleStyle,
-    TimelineBatchOp, TimelineProject, TransitionKind, VectorOverlayKind, WeChatTheme, apply_macro,
-    load_or_init_preview_state, load_project, mutate_preview_state_locked, push_undo_snapshot,
-    redo, save_project, touch_preview_state, undo, validate_project, with_project_lock,
+    TimelineBatchOp, TimelineProject, TransitionKind, VectorOverlayKind, VoicePolishPreset,
+    WeChatTheme, apply_macro, load_or_init_preview_state, load_project,
+    mutate_preview_state_locked, push_undo_snapshot, redo, save_project, touch_preview_state, undo,
+    validate_project, with_project_lock,
 };
 
 #[derive(Debug, Parser)]
@@ -657,6 +658,11 @@ enum Commands {
     Transcript {
         #[command(subcommand)]
         action: Box<TranscriptCommands>,
+    },
+    /// Studio audio tools (smart BGM auto-remix to exact duration & broadcast voice enhancement).
+    Audio {
+        #[command(subcommand)]
+        action: Box<AudioCommands>,
     },
     /// Render a timeline project into an MP4 video via FFmpeg or GPU shader pipeline.
     Render(Box<RenderArgs>),
@@ -1826,6 +1832,7 @@ fn real_main() -> Result<()> {
         Commands::Voice { action } => handle_voice(json_mode, *action),
         Commands::Director { action } => handle_director(json_mode, *action),
         Commands::Transcript { action } => handle_transcript(json_mode, *action),
+        Commands::Audio { action } => handle_audio(json_mode, *action),
         Commands::Render(args) => handle_render(json_mode, *args),
         Commands::Mcp => run_stdio_server(),
     }
@@ -2959,6 +2966,7 @@ fn handle_tl_add_audio_bed(json_mode: bool, args: AddAudioBedArgs) -> Result<()>
         fade_in_sec: fade_in,
         fade_out_sec: fade_out,
         voice_polish,
+        ..Default::default()
     };
     let (id, p) = mutate_and_save(&project, |p| Ok(p.add_audio_bed(params)?))?;
     let payload = json!({ "added_id": id, "timeline": p.inspect() });
@@ -4221,6 +4229,85 @@ fn handle_transcript(json_mode: bool, action: TranscriptCommands) -> Result<()> 
                     report.saved_sec,
                     report.clips_created,
                     report.subtitles_rebuilt
+                ),
+            )
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum AudioCommands {
+    /// Smart bar-aligned BGM remix (shorten with authentic outro or extend with seamless loop).
+    RemixBgm {
+        bgm: PathBuf,
+        #[arg(long)]
+        target_duration: f64,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        apply_to: Option<PathBuf>,
+        #[arg(long, default_value_t = -14.0, allow_hyphen_values = true)]
+        volume_db: f32,
+    },
+    /// Apply broadcast vocal DSP polish (standard, podcast-studio, voice-isolation, broadcast-warm).
+    EnhanceSpeech {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value = "broadcast-warm")]
+        preset: String,
+    },
+}
+
+#[inline(never)]
+fn handle_audio(json_mode: bool, action: AudioCommands) -> Result<()> {
+    match action {
+        AudioCommands::RemixBgm {
+            bgm,
+            target_duration,
+            out,
+            apply_to,
+            volume_db,
+        } => {
+            let report = remix_bgm_to_duration(&bgm, target_duration, &out)?;
+            if let Some(proj_path) = apply_to {
+                let (_, _) = mutate_and_save(&proj_path, |p| {
+                    p.bgm_track.clear();
+                    p.add_bgm(
+                        &report.output_path,
+                        0.0,
+                        Some(report.output_duration_sec),
+                        volume_db,
+                        false,
+                        0.8,
+                        1.4,
+                        None,
+                    )?;
+                    Ok(())
+                })?;
+            }
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Remixed BGM ({}) {:.2}s -> {:.2}s (target {:.2}s) to {}",
+                    report.method,
+                    report.input_duration_sec,
+                    report.output_duration_sec,
+                    report.target_duration_sec,
+                    report.output_path
+                ),
+            )
+        }
+        AudioCommands::EnhanceSpeech { input, out, preset } => {
+            let vp: VoicePolishPreset = preset.parse().map_err(|e: String| anyhow!(e))?;
+            let report = enhance_speech_file(&input, &out, vp)?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Enhanced speech ({}) {:.2}s -> {}",
+                    report.preset, report.duration_sec, report.output_path
                 ),
             )
         }

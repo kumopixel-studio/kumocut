@@ -206,6 +206,9 @@ pub struct VideoClip {
     /// Playback speed multiplier (`0.25..=4.0`, default `1.0`).
     #[serde(default = "default_clip_speed")]
     pub speed: f64,
+    /// Preserve natural vocal pitch when playing at constant speed != 1.0 (uses `rubberband`).
+    #[serde(default = "default_true")]
+    pub preserve_pitch: bool,
     /// Optional ending playback speed for exponential speed ramping (`0.25..=4.0`).
     #[serde(default)]
     pub speed_end: Option<f64>,
@@ -493,6 +496,32 @@ pub enum AudioBedKind {
     MusicStem,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VoicePolishPreset {
+    #[default]
+    Standard,
+    PodcastStudio,
+    VoiceIsolation,
+    BroadcastWarm,
+}
+
+impl std::str::FromStr for VoicePolishPreset {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "standard" | "default" => Ok(Self::Standard),
+            "podcast_studio" | "podcast" => Ok(Self::PodcastStudio),
+            "voice_isolation" | "isolation" | "isolate" => Ok(Self::VoiceIsolation),
+            "broadcast_warm" | "broadcast" | "warm" => Ok(Self::BroadcastWarm),
+            other => Err(format!(
+                "unknown voice preset '{other}' (expected standard, podcast_studio, voice_isolation, or broadcast_warm)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioBedClip {
     pub id: String,
@@ -515,6 +544,8 @@ pub struct AudioBedClip {
     pub fade_out_sec: f64,
     #[serde(default)]
     pub voice_polish: bool,
+    #[serde(default)]
+    pub voice_preset: VoicePolishPreset,
     #[serde(default)]
     pub keyframes: Vec<Keyframe>,
 }
@@ -1128,6 +1159,9 @@ pub struct TimelineProject {
     pub vector_overlays: Vec<VectorOverlayItem>,
     #[serde(default)]
     pub audio_visualizer: Option<AudioVisualizerConfig>,
+    /// Optional subtle pink-filtered room tone floor in dB (e.g. `-48.0`) to eliminate dead silence.
+    #[serde(default)]
+    pub room_tone_db: Option<f32>,
     #[serde(default)]
     pub markers: Vec<TimelineMarker>,
 }

@@ -3956,3 +3956,99 @@ fn v203_yunet_face_landmarks_and_active_speaker_reframe() {
     .unwrap();
     assert!(!traj.samples.is_empty());
 }
+
+#[test]
+fn v204_studio_audio_remix_enhance_and_rubberband() {
+    use kumocut_render::{audit_audio, enhance_speech_file, remix_bgm_to_duration};
+    use kumocut_timeline::VoicePolishPreset;
+
+    let dir = TempDir::new().unwrap();
+    let bgm_wav = dir.path().join("bgm_src.wav");
+    // Synthesize a 14s rhythmic stereo track
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:sample_rate=48000:duration=14.0",
+            "-ac",
+            "2",
+            bgm_wav.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    // 1. Shorten 14s -> 8.0s
+    let short_wav = dir.path().join("bgm_short.wav");
+    let r_short = remix_bgm_to_duration(&bgm_wav, 8.0, &short_wav).unwrap();
+    assert_eq!(r_short.method, "shorten_bar_splice");
+    assert!((r_short.output_duration_sec - 8.0).abs() <= 0.35);
+    assert!(
+        !audit_audio(&short_wav, -40.0, 0.8)
+            .unwrap()
+            .clipping_warning
+    );
+
+    // 2. Extend 14s -> 22.0s
+    let long_wav = dir.path().join("bgm_long.wav");
+    let r_long = remix_bgm_to_duration(&bgm_wav, 22.0, &long_wav).unwrap();
+    assert_eq!(r_long.method, "extend_bar_loop");
+    assert!((r_long.output_duration_sec - 22.0).abs() <= 0.35);
+    assert!(!audit_audio(&long_wav, -40.0, 0.8).unwrap().clipping_warning);
+
+    // 3. Studio voice enhancement presets
+    let enh_wav = dir.path().join("enh_podcast.wav");
+    let e_rep = enhance_speech_file(&bgm_wav, &enh_wav, VoicePolishPreset::PodcastStudio).unwrap();
+    assert_eq!(e_rep.preset, "podcast_studio");
+    assert!(enh_wav.exists());
+
+    // 4. Pitch-safe rubberband speed (1.22x) + room_tone_db render
+    let clip = dir.path().join("talk.mp4");
+    let cs = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e293b:s=320x180:d=3.0:r=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=330:sample_rate=48000:duration=3.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-shortest",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(cs.success());
+
+    let mut proj = TimelineProject::new_with_preset("v204_rb", ProjectPreset::Landscape16x9);
+    proj.canvas.width = 320;
+    proj.canvas.height = 180;
+    proj.room_tone_db = Some(-48.0);
+    proj.add_video_clip(clip.to_str().unwrap(), 0.0, 3.0, 1.0, false, FitMode::Cover)
+        .unwrap();
+    proj.video_track[0].speed = 1.22;
+    proj.video_track[0].preserve_pitch = true;
+
+    let out_mp4 = dir.path().join("v204_rb.mp4");
+    let rr = render_project(
+        &proj,
+        &RenderOptions {
+            output_path: out_mp4.clone(),
+            backend: RenderBackend::Ffmpeg,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(rr.duration_sec > 2.1 && rr.duration_sec < 2.8);
+    assert!(out_mp4.exists());
+}

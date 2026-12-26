@@ -532,6 +532,7 @@ pub struct AudioBedParams {
     pub fade_in_sec: f64,
     pub fade_out_sec: f64,
     pub voice_polish: bool,
+    pub voice_preset: crate::model::VoicePolishPreset,
 }
 
 impl Default for AudioBedParams {
@@ -547,6 +548,7 @@ impl Default for AudioBedParams {
             fade_in_sec: 0.05,
             fade_out_sec: 0.12,
             voice_polish: true,
+            voice_preset: crate::model::VoicePolishPreset::Standard,
         }
     }
 }
@@ -596,6 +598,7 @@ impl TimelineProject {
             ducking: Vec::new(),
             vector_overlays: Vec::new(),
             audio_visualizer: None,
+            room_tone_db: None,
             markers: Vec::new(),
         }
     }
@@ -687,6 +690,7 @@ impl TimelineProject {
             mute,
             fit_mode,
             speed: 1.0,
+            preserve_pitch: true,
             speed_end: None,
             motion: ClipMotion::None,
             brightness: 0.0,
@@ -1338,6 +1342,7 @@ impl TimelineProject {
             fade_in_sec: params.fade_in_sec,
             fade_out_sec: params.fade_out_sec,
             voice_polish: params.voice_polish,
+            voice_preset: params.voice_preset,
             keyframes: Vec::new(),
         });
         Ok(id)
@@ -2163,6 +2168,7 @@ impl TimelineProject {
                         fade_in_sec: *fade_in_sec,
                         fade_out_sec: *fade_out_sec,
                         voice_polish: *voice_polish,
+                        ..Default::default()
                     })?;
                     for kf in keyframes {
                         self.add_keyframe(&id, kf.clone())?;

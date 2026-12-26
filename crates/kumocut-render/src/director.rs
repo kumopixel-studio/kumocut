@@ -409,6 +409,15 @@ pub fn director_auto_edit(
                 fade_in_sec: 0.05,
                 fade_out_sec: 0.14,
                 voice_polish: true,
+                voice_preset: match opts.genre {
+                    DirectorGenre::PodcastClip => {
+                        kumocut_timeline::VoicePolishPreset::PodcastStudio
+                    }
+                    DirectorGenre::Documentary | DirectorGenre::Vlog => {
+                        kumocut_timeline::VoicePolishPreset::BroadcastWarm
+                    }
+                    _ => kumocut_timeline::VoicePolishPreset::BroadcastWarm,
+                },
             })
             .map_err(|e| RenderError::Timeline(e.to_string()))?;
     }

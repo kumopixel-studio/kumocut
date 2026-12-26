@@ -6,6 +6,7 @@ pub mod face;
 pub mod ffmpeg;
 pub mod grade;
 pub mod ingest;
+pub mod music_remix;
 pub mod preview;
 pub mod probe;
 pub mod reframe;
@@ -47,6 +48,10 @@ pub use ffmpeg::{
 };
 pub use grade::{AutoGradeClipResult, AutoGradeReport, auto_grade_project};
 pub use ingest::{IngestOptions, IngestResult, ingest_media};
+pub use music_remix::{
+    BgmRemixReport, EnhanceSpeechReport, enhance_speech_file, remix_bgm_to_duration,
+    voice_preset_filter,
+};
 pub use preview::{ContactSheetOptions, ContactSheetResult, generate_contact_sheet};
 pub use probe::{MediaProbeInfo, probe_media};
 pub use reframe::{

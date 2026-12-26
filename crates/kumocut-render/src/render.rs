@@ -1903,6 +1903,19 @@ fn delay_pad_trim_suffix(delay_ms: u64, total_dur: f64) -> String {
     }
 }
 
+/// Builds a pitch-safe speed filter (`rubberband` when `preserve_pitch` is true, else `atempo`).
+fn build_speed_audio_chain(speed: f64, preserve_pitch: bool) -> String {
+    let rem = speed.clamp(0.25, 4.0);
+    if (rem - 1.0).abs() <= 1e-4 {
+        return String::new();
+    }
+    if preserve_pitch {
+        format!("rubberband=tempo={rem:.4}:transients=mixed")
+    } else {
+        build_atempo_chain(rem)
+    }
+}
+
 /// Decomposes any playback speed in `0.25..=4.0` into chained FFmpeg `atempo` filters
 /// (each stage strictly inside `[0.5, 2.0]`).
 fn build_atempo_chain(speed: f64) -> String {
@@ -1962,7 +1975,10 @@ fn build_main_audio_graph(
                 } else {
                     clip.effective_speed()
                 };
-                let atempo = build_atempo_chain(avg_speed);
+                let atempo = build_speed_audio_chain(
+                    avg_speed,
+                    clip.preserve_pitch && !clip.has_speed_ramp(),
+                );
                 let atempo_seg = if atempo.is_empty() {
                     String::new()
                 } else {
@@ -2124,7 +2140,7 @@ fn build_main_audio_graph(
             format!("atrim=start={a_in:.4}:end={a_out:.4}"),
             "asetpts=PTS-STARTPTS".to_string(),
         ];
-        let atempo = build_atempo_chain(speed);
+        let atempo = build_speed_audio_chain(speed, clip.preserve_pitch && !clip.has_speed_ramp());
         if !atempo.is_empty() {
             chain.push(atempo);
         }
@@ -2262,7 +2278,7 @@ fn append_audio_mix_and_ducking(
             "asetpts=PTS-STARTPTS".to_string(),
         ];
         if bed.voice_polish {
-            chain.push("highpass=f=85,afftdn=nf=-25,equalizer=f=3200:t=q:w=1.2:g=2.5,acompressor=threshold=-18dB:ratio=3:attack=8:release=120".to_string());
+            chain.push(crate::music_remix::voice_preset_filter(bed.voice_preset).to_string());
         }
         if bed.fade_in_sec > 0.0 {
             chain.push(format!(
@@ -2449,6 +2465,16 @@ fn append_audio_mix_and_ducking(
         if let Some(lbl) = bgm_cur_labels.get(&b_idx) {
             mix_inputs.push(format!("[{lbl}]"));
         }
+    }
+    // Optional subtle pink-filtered room tone floor prevents dead-digital silence across hard cuts.
+    if let Some(rt_db) = project.room_tone_db
+        && rt_db.is_finite()
+    {
+        let clamped_db = rt_db.clamp(-65.0, -30.0);
+        filter_parts.push(format!(
+            "anoisesrc=c=pink:r=48000:d={total_dur:.4},lowpass=f=1400,volume={clamped_db:.1}dB,aformat=sample_rates=48000:channel_layouts=stereo[room_tone]"
+        ));
+        mix_inputs.push("[room_tone]".to_string());
     }
 
     let loudnorm_seg = match target_lufs {

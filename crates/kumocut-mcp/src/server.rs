@@ -23,10 +23,10 @@ use kumocut_render::{
     auto_grade_project, auto_reframe_project, build_editable_transcript,
     build_editable_transcript_from_subtitles, detect_faces_in_clip, detect_scene_cuts,
     detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
-    download_face_model, download_whisper_model, ensure_ffmpeg, generate_contact_sheet,
-    ingest_media, probe_clip_color_stats, probe_media, probe_subject_trajectory, render_project,
-    snap_range_to_cuts, snap_timeline_to_beats, synthesize_voiceover, transcribe_media,
-    whisper_model_path,
+    download_face_model, download_whisper_model, enhance_speech_file, ensure_ffmpeg,
+    generate_contact_sheet, ingest_media, probe_clip_color_stats, probe_media,
+    probe_subject_trajectory, remix_bgm_to_duration, render_project, snap_range_to_cuts,
+    snap_timeline_to_beats, synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -35,7 +35,7 @@ use kumocut_timeline::{
     MacroParams, NameplateAlign, OverlayKind, OverlayLayer, OverlayParams, ProjectPreset,
     SidechainSource, SplitScreenLayout, SubtitleAnimation, SubtitlePosition, SubtitleStyle,
     TimelineBatchOp, TimelineError, TimelineProject, TransitionKind, VectorOverlayKind,
-    WeChatTheme, apply_macro, load_or_init_preview_state, load_project,
+    VoicePolishPreset, WeChatTheme, apply_macro, load_or_init_preview_state, load_project,
     mutate_preview_state_locked, push_undo_snapshot, redo, save_project, touch_preview_state, undo,
     with_project_lock,
 };
@@ -1308,6 +1308,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 fade_in_sec: opt_f64(args, "fade_in_sec").unwrap_or(0.05),
                 fade_out_sec: opt_f64(args, "fade_out_sec").unwrap_or(0.12),
                 voice_polish: opt_bool(args, "voice_polish", true),
+                ..Default::default()
             };
             let (id, inspection) = mutate_project(project_path, |p| Ok(p.add_audio_bed(params)?))?;
             Ok(json!({ "added_id": id, "timeline": inspection }))
@@ -2071,6 +2072,21 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 };
                 Ok(apply_text_edits(p, &tx, &opts)?)
             })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "audio_remix_bgm" => {
+            let bgm = Path::new(req_str(args, "bgm")?);
+            let target_duration = req_f64(args, "target_duration_sec")?;
+            let out = Path::new(req_str(args, "out")?);
+            let report = remix_bgm_to_duration(bgm, target_duration, out)?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "audio_enhance_speech" => {
+            let input = Path::new(req_str(args, "input")?);
+            let out = Path::new(req_str(args, "out")?);
+            let preset_str = opt_str(args, "preset").unwrap_or("broadcast_warm");
+            let preset: VoicePolishPreset = preset_str.parse().map_err(|e: String| anyhow!(e))?;
+            let report = enhance_speech_file(input, out, preset)?;
             Ok(serde_json::to_value(report)?)
         }
         "asset_fetch_cc0_starter" => {
@@ -3188,6 +3204,32 @@ fn tool_definitions() -> Value {
                     "reorder_ids": { "type": "array", "items": { "type": "integer" } }
                 },
                 "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "audio_remix_bgm",
+            "description": "Smart Premiere-style BGM auto-remix: shorten or extend a music track on musically similar bars so the authentic ending lands at target_duration_sec.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "bgm": { "type": "string" },
+                    "target_duration_sec": { "type": "number" },
+                    "out": { "type": "string" }
+                },
+                "required": ["bgm", "target_duration_sec", "out"]
+            }
+        }),
+        json!({
+            "name": "audio_enhance_speech",
+            "description": "Apply broadcast vocal DSP polish (standard, podcast_studio, voice_isolation, broadcast_warm) and export 48 kHz stereo PCM16 WAV.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "input": { "type": "string" },
+                    "out": { "type": "string" },
+                    "preset": { "type": "string" }
+                },
+                "required": ["input", "out"]
             }
         }),
         json!({
