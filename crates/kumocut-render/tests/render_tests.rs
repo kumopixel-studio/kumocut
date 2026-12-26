@@ -5392,7 +5392,7 @@ fn v2029_scene_split_shorts_turn_split_and_chapter_snap() {
         "expected mid-string '?' turn split into 2 cues, got {:?}",
         short_p.subtitle_track
     );
-    assert_eq!(short_p.subtitle_track[0].text, "這是你?");
+    assert_eq!(short_p.subtitle_track[0].text, "这是你?");
     assert_eq!(short_p.subtitle_track[1].text, "不");
 
     // Verify ChapterBar snaps onto real clip cut boundary
@@ -5639,7 +5639,7 @@ fn v2033_short_hook_title_and_holdover_cap() {
     };
 
     let rep = extract_viral_shorts(&vid, Some(&tr), 4.0, 6.0, 1).unwrap();
-    assert_eq!(rep.candidates[0].suggested_title, "這是你?");
+    assert_eq!(rep.candidates[0].suggested_title, "这是你?");
 
     let cand = ShortCandidate {
         rank: 1,
@@ -5661,11 +5661,11 @@ fn v2033_short_hook_title_and_holdover_cap() {
             _ => None,
         })
         .expect("hook card");
-    assert_eq!(hook_headline, "這是你?");
+    assert_eq!(hook_headline, "这是你?");
     let q_sub = short_p
         .subtitle_track
         .iter()
-        .find(|s| s.text == "這是你?")
+        .find(|s| s.text == "这是你?")
         .expect("question subtitle");
     assert!(
         q_sub.end_sec - q_sub.start_sec <= 2.5,
@@ -8440,6 +8440,276 @@ fn v2085_keyword_emphasis_riser_impacts_source_diversity_and_scrim_readability()
                 .iter()
                 .map(|c| &c.source)
                 .collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn v2089_asr_hygiene_climax_stings_speed_ramps_and_chronological_acts() {
+    use kumocut_render::{
+        DirectorAutoEditOptions, DirectorGenre, apply_choreographed_speed_ramps,
+        audit_audio_mix_balance, clean_chinese_asr_text, director_auto_edit, inject_climax_stings,
+    };
+    use kumocut_timeline::{EffectKind, KeyframeProperty, validate_project};
+
+    // 1. Pure-Rust Chinese ASR hygiene
+    assert_eq!(
+        clean_chinese_asr_text("因為今夜你來了你..."),
+        "因为今夜你来了"
+    );
+    assert_eq!(
+        clean_chinese_asr_text("真相只有一個真相只有一個"),
+        "真相只有一个"
+    );
+    assert_eq!(
+        clean_chinese_asr_text("真相只有一个，真相只有一个"),
+        "真相只有一个"
+    );
+    assert_eq!(clean_chinese_asr_text("啊啊啊啊快跑"), "啊啊快跑");
+
+    // Prepare 4 distinct synthetic clips + BGM
+    let tmp = TempDir::new().unwrap();
+    let specs = [
+        ("act0.mp4", "0xB02222", "0xE06020", "0x701840", "330"),
+        ("act1.mp4", "0x1C48B0", "0x1890A8", "0x2A2078", "440"),
+        ("act2.mp4", "0x1E7838", "0x789820", "0x105050", "550"),
+        ("act3.mp4", "0x8830B0", "0xD89020", "0x382050", "660"),
+    ];
+    let mut clips = Vec::new();
+    for (name, c0, c1, c2, freq) in specs {
+        let p = tmp.path().join(name);
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={c0}:size=320x180:rate=24:duration=4.0"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={c1}:size=320x180:rate=24:duration=4.0"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={c2}:size=320x180:rate=24:duration=4.0"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency={freq}:duration=12.0"),
+            "-filter_complex",
+            "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-map",
+            "3:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+        clips.push(p);
+    }
+    let bgm = tmp.path().join("bgm.wav");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=110:duration=20.0",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-y",
+        bgm.to_str().unwrap(),
+    ]);
+
+    // 2. Unified Climax Stings (#123): BGM breath + Riser + Sub-Drop + CameraImpact locked to same hit_sec
+    let mut sp = TimelineProject::new_with_preset("v2089_sting", ProjectPreset::Landscape16x9);
+    sp.canvas.width = 320;
+    sp.canvas.height = 180;
+    for c in &clips {
+        sp.add_video_clip(
+            c.to_string_lossy().to_string(),
+            0.0,
+            4.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    }
+    sp.add_bgm(
+        bgm.to_string_lossy().to_string(),
+        0.0,
+        Some(16.0),
+        -12.0,
+        false,
+        0.2,
+        0.8,
+        None,
+    )
+    .unwrap();
+    let sfx_dir = tmp.path().join("sting_sfx");
+    let st1 = inject_climax_stings(&mut sp, &sfx_dir, DirectorGenre::HypeMontage, 2, true).unwrap();
+    assert!(st1.stings_added >= 1, "{st1:?}");
+    assert_eq!(st1.breath_dropouts_added, st1.stings_added, "{st1:?}");
+    assert_eq!(st1.sfx_combos_added, st1.stings_added, "{st1:?}");
+    assert_eq!(st1.visual_fx_added, st1.stings_added, "{st1:?}");
+    for item in &st1.items {
+        assert!(item.music_breath_added);
+        assert!(item.riser_sfx_id.is_some());
+        assert!(item.impact_sfx_id.is_some());
+        assert!(item.visual_fx_id.is_some());
+        let riser = sp
+            .sfx_track
+            .iter()
+            .find(|s| Some(&s.id) == item.riser_sfx_id.as_ref())
+            .unwrap();
+        let drop = sp
+            .sfx_track
+            .iter()
+            .find(|s| Some(&s.id) == item.impact_sfx_id.as_ref())
+            .unwrap();
+        let fx = sp
+            .effects
+            .iter()
+            .find(|f| Some(&f.id) == item.visual_fx_id.as_ref())
+            .unwrap();
+        assert!((riser.at_sec - item.hit_sec).abs() < 1e-6);
+        assert!((drop.at_sec - item.hit_sec).abs() < 1e-6);
+        assert!((fx.start_sec - item.hit_sec).abs() < 1e-6);
+        assert!(
+            sp.bgm_track[0].keyframes.iter().any(|k| {
+                k.property == KeyframeProperty::VolumeDb
+                    && (k.time_sec - item.hit_sec).abs() <= 0.5
+                    && k.value <= -10.0
+            }),
+            "expected breath dropout keyframe locked to {}",
+            item.hit_sec
+        );
+    }
+    let mix = audit_audio_mix_balance(&sp, None, Some(DirectorGenre::HypeMontage)).unwrap();
+    assert_eq!(mix.mix_score_0_100, 100, "{mix:?}");
+    let st2 = inject_climax_stings(&mut sp, &sfx_dir, DirectorGenre::HypeMontage, 2, true).unwrap();
+    assert_eq!(st2.stings_added, 0, "must be idempotent: {st2:?}");
+    assert_eq!(st2.skipped_existing, st1.stings_added, "{st2:?}");
+
+    // 3. Choreographed Speed Ramps (#124)
+    let mut rp = TimelineProject::new_with_preset("v2089_ramp", ProjectPreset::Landscape16x9);
+    rp.canvas.width = 320;
+    rp.canvas.height = 180;
+    rp.add_video_clip(
+        clips[0].to_string_lossy().to_string(),
+        0.0,
+        3.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap(); // clip 0 establishing -> skipped
+    rp.add_video_clip(
+        clips[1].to_string_lossy().to_string(),
+        0.0,
+        3.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap(); // clip 1 unmuted dialogue -> skipped
+    rp.add_video_clip(
+        clips[2].to_string_lossy().to_string(),
+        0.0,
+        1.2,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap(); // clip 2 too short -> skipped
+    rp.add_video_clip(
+        clips[2].to_string_lossy().to_string(),
+        2.0,
+        5.5,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap(); // clip 3 muted b-roll -> fast_in_slow_payoff
+    rp.add_video_clip(
+        clips[3].to_string_lossy().to_string(),
+        0.0,
+        3.5,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap(); // clip 4 muted b-roll -> slow_build_fast_whip
+    rp.add_effect(EffectKind::FadeOut { duration_sec: 0.6 }, 13.6)
+        .unwrap();
+    let rr1 = apply_choreographed_speed_ramps(&mut rp, DirectorGenre::HypeMontage, 3);
+    assert_eq!(rr1.ramps_applied, 2, "{rr1:?}");
+    assert_eq!(rr1.skipped_dialogue, 1, "{rr1:?}");
+    assert_eq!(rr1.skipped_too_short, 1, "{rr1:?}");
+    assert_eq!(rr1.items[0].profile, "fast_in_slow_payoff");
+    assert_eq!(rr1.items[1].profile, "slow_build_fast_whip");
+    let drift = (rr1.total_duration_after_sec - rr1.total_duration_before_sec).abs()
+        / rr1.total_duration_before_sec.max(0.01);
+    assert!(drift <= 0.05, "duration drift too high: {drift:.4} {rr1:?}");
+    let errs: Vec<_> = validate_project(&rp)
+        .into_iter()
+        .filter(|i| i.severity == kumocut_timeline::IssueSeverity::Error)
+        .collect();
+    assert!(errs.is_empty(), "validation errors: {errs:?}");
+    let rr2 = apply_choreographed_speed_ramps(&mut rp, DirectorGenre::HypeMontage, 3);
+    assert_eq!(rr2.ramps_applied, 0, "must be idempotent: {rr2:?}");
+    assert_eq!(rr2.skipped_existing, 2, "{rr2:?}");
+
+    // 4. Chronological Act Preservation in HypeMontage
+    let (hype_proj, _) = director_auto_edit(&DirectorAutoEditOptions {
+        project_name: "v2089_chrono".to_string(),
+        genre: DirectorGenre::HypeMontage,
+        media_paths: clips.clone(),
+        media_descriptions: Vec::new(),
+        voice_text: None,
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: None,
+        subtitle_author: None,
+        chapters: Vec::new(),
+        quote_highlight: None,
+        target_duration_sec: Some(18.0),
+        work_dir: tmp.path().join("chrono_work"),
+        allow_offline_tts: false,
+    })
+    .unwrap();
+    let indices: Vec<usize> = hype_proj
+        .video_track
+        .iter()
+        .map(|c| {
+            clips
+                .iter()
+                .position(|p| p.to_string_lossy() == c.source)
+                .unwrap()
+        })
+        .collect();
+    assert!(indices.len() >= 4, "expected >=4 clips, got {indices:?}");
+    for w in indices.windows(2) {
+        assert!(
+            w[1] >= w[0],
+            "expected monotonic chronological act order, got {indices:?}"
+        );
+    }
+    for w in indices.windows(3) {
+        assert!(
+            !(w[0] == w[1] && w[1] == w[2]),
+            "expected no 3 consecutive identical sources, got {indices:?}"
         );
     }
 }

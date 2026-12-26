@@ -2838,6 +2838,106 @@ pub struct MusicBreathReport {
     pub items: Vec<MusicBreathDropItem>,
 }
 
+fn select_climax_hit_points(
+    project: &TimelineProject,
+    min_hit: f64,
+    min_spacing: f64,
+    max_hits: usize,
+) -> Vec<(f64, String)> {
+    let total_dur = project.total_duration_sec();
+    if total_dur < 4.0 || max_hits == 0 {
+        return Vec::new();
+    }
+    let insp = project.inspect();
+    let max_hit = total_dur - 1.2;
+    let marker_min = min_hit.max(2.2);
+    let cut_min = min_hit.max(2.2);
+    let mut cands: Vec<(f64, u8, String)> = Vec::new();
+
+    for tr in &project.transitions {
+        if matches!(
+            tr.kind,
+            TransitionKind::FlashCut | TransitionKind::DirectionalBlur
+        ) && let Some(clip_span) = insp.video_clips.get(tr.after_clip_index)
+        {
+            let t = clip_span.timeline_end_sec;
+            if t >= min_hit && t <= max_hit {
+                let kind_name = if tr.kind == TransitionKind::FlashCut {
+                    "flash_cut"
+                } else {
+                    "directional_blur"
+                };
+                cands.push((t, 3, kind_name.to_string()));
+            }
+        }
+    }
+
+    for m in &project.markers {
+        if m.label.contains("Cold-Open Hook") && m.time_sec <= 0.5 {
+            continue;
+        }
+        if m.time_sec >= marker_min && m.time_sec <= max_hit {
+            cands.push((m.time_sec, 2, format!("marker:{}", m.label)));
+        }
+    }
+
+    for fx in &project.effects {
+        let fx_name = match fx.kind {
+            kumocut_timeline::EffectKind::CameraImpact { .. } => Some("camera_impact"),
+            kumocut_timeline::EffectKind::ZoomPunch { .. } => Some("zoom_punch"),
+            kumocut_timeline::EffectKind::FlashWhite { .. } => Some("flash_white"),
+            _ => None,
+        };
+        if let Some(name) = fx_name
+            && fx.start_sec >= marker_min
+            && fx.start_sec <= max_hit
+        {
+            cands.push((fx.start_sec, 2, format!("fx:{name}")));
+        }
+    }
+
+    let mut source_changes = Vec::new();
+    for i in 0..insp.video_clips.len().saturating_sub(1) {
+        if insp.video_clips[i].source != insp.video_clips[i + 1].source {
+            let t = insp.video_clips[i].timeline_end_sec;
+            if t >= cut_min && t <= max_hit {
+                source_changes.push((t, 1_u8, "act_cut".to_string()));
+            }
+        }
+    }
+    if !source_changes.is_empty() {
+        cands.extend(source_changes);
+    } else {
+        for i in 0..insp.video_clips.len().saturating_sub(1) {
+            let t = insp.video_clips[i].timeline_end_sec;
+            if t >= cut_min && t <= max_hit {
+                cands.push((t, 1_u8, "scene_cut".to_string()));
+            }
+        }
+    }
+
+    let ideal = total_dur * 0.62;
+    cands.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| (a.0 - ideal).abs().total_cmp(&(b.0 - ideal).abs()))
+    });
+
+    let mut selected: Vec<(f64, String)> = Vec::new();
+    for (t, _, reason) in cands {
+        if selected.len() >= max_hits {
+            break;
+        }
+        if selected
+            .iter()
+            .all(|(prev, _)| (prev - t).abs() >= min_spacing)
+        {
+            selected.push((t, reason));
+        }
+    }
+    selected.sort_by(|a, b| a.0.total_cmp(&b.0));
+    selected
+}
+
 /// Injects smooth, idempotent pre-hit music breath dropouts ("音乐抽离 / 情绪爆点留白")
 /// via additive `VolumeDb` keyframes on `BgmClip` right before climax/transition/marker hits.
 pub fn inject_music_breath_dropouts(
@@ -2863,88 +2963,7 @@ pub fn inject_music_breath_dropouts(
         };
     }
 
-    let insp = project.inspect();
-    let max_hit = total_dur - 1.2;
-    let mut cands: Vec<(f64, u8, String)> = Vec::new();
-
-    for tr in &project.transitions {
-        if matches!(
-            tr.kind,
-            TransitionKind::FlashCut | TransitionKind::DirectionalBlur
-        ) && let Some(clip_span) = insp.video_clips.get(tr.after_clip_index)
-        {
-            let t = clip_span.timeline_end_sec;
-            if t >= 1.6 && t <= max_hit {
-                let kind_name = if tr.kind == TransitionKind::FlashCut {
-                    "flash_cut"
-                } else {
-                    "directional_blur"
-                };
-                cands.push((t, 3, kind_name.to_string()));
-            }
-        }
-    }
-
-    for m in &project.markers {
-        if m.label.contains("Cold-Open Hook") && m.time_sec <= 0.5 {
-            continue;
-        }
-        if m.time_sec >= 2.2 && m.time_sec <= max_hit {
-            cands.push((m.time_sec, 2, format!("marker:{}", m.label)));
-        }
-    }
-
-    for fx in &project.effects {
-        let fx_name = match fx.kind {
-            kumocut_timeline::EffectKind::CameraImpact { .. } => Some("camera_impact"),
-            kumocut_timeline::EffectKind::ZoomPunch { .. } => Some("zoom_punch"),
-            kumocut_timeline::EffectKind::FlashWhite { .. } => Some("flash_white"),
-            _ => None,
-        };
-        if let Some(name) = fx_name
-            && fx.start_sec >= 2.2
-            && fx.start_sec <= max_hit
-        {
-            cands.push((fx.start_sec, 2, format!("fx:{name}")));
-        }
-    }
-
-    let mut source_changes = Vec::new();
-    for i in 0..insp.video_clips.len().saturating_sub(1) {
-        if insp.video_clips[i].source != insp.video_clips[i + 1].source {
-            let t = insp.video_clips[i].timeline_end_sec;
-            if t >= 2.4 && t <= max_hit {
-                source_changes.push((t, 1_u8, "act_cut".to_string()));
-            }
-        }
-    }
-    if !source_changes.is_empty() {
-        cands.extend(source_changes);
-    } else {
-        for i in 0..insp.video_clips.len().saturating_sub(1) {
-            let t = insp.video_clips[i].timeline_end_sec;
-            if t >= 2.4 && t <= max_hit {
-                cands.push((t, 1_u8, "scene_cut".to_string()));
-            }
-        }
-    }
-
-    let ideal = total_dur * 0.62;
-    cands.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| (a.0 - ideal).abs().total_cmp(&(b.0 - ideal).abs()))
-    });
-
-    let mut selected: Vec<(f64, String)> = Vec::new();
-    for (t, _, reason) in cands {
-        if selected.len() >= cap {
-            break;
-        }
-        if selected.iter().all(|(prev, _)| (prev - t).abs() >= 4.5) {
-            selected.push((t, reason));
-        }
-    }
-    selected.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let selected = select_climax_hit_points(project, 1.6, 4.5, cap);
 
     let bgm_clips_scanned = project.bgm_track.len();
     let mut skipped_existing = 0_usize;
@@ -3277,7 +3296,6 @@ pub fn inject_riser_impact_combos(
 
     let cap = max_combos.clamp(1, 4);
     let total_dur = project.total_duration_sec();
-    let max_hit = total_dur - 1.2;
     let r2 = |v: f64| (v * 100.0).round() / 100.0;
 
     if total_dur < 4.0 || project.video_track.len() < 2 {
@@ -3290,78 +3308,7 @@ pub fn inject_riser_impact_combos(
         });
     }
 
-    let insp = project.inspect();
-    let mut cands: Vec<(f64, u8, String)> = Vec::new();
-    for tr in &project.transitions {
-        if matches!(
-            tr.kind,
-            TransitionKind::FlashCut | TransitionKind::DirectionalBlur
-        ) && let Some(clip_span) = insp.video_clips.get(tr.after_clip_index)
-        {
-            let t = clip_span.timeline_end_sec;
-            if t >= 2.2 && t <= max_hit {
-                cands.push((t, 3, "transition_climax".to_string()));
-            }
-        }
-    }
-    for m in &project.markers {
-        if m.label.contains("Cold-Open Hook") && m.time_sec <= 0.5 {
-            continue;
-        }
-        if m.time_sec >= 2.2 && m.time_sec <= max_hit {
-            cands.push((m.time_sec, 2, format!("marker:{}", m.label)));
-        }
-    }
-    for fx in &project.effects {
-        let fx_name = match fx.kind {
-            kumocut_timeline::EffectKind::CameraImpact { .. } => Some("camera_impact"),
-            kumocut_timeline::EffectKind::ZoomPunch { .. } => Some("zoom_punch"),
-            kumocut_timeline::EffectKind::FlashWhite { .. } => Some("flash_white"),
-            _ => None,
-        };
-        if let Some(name) = fx_name
-            && fx.start_sec >= 2.2
-            && fx.start_sec <= max_hit
-        {
-            cands.push((fx.start_sec, 2, format!("fx:{name}")));
-        }
-    }
-    let mut source_changes = Vec::new();
-    for i in 0..insp.video_clips.len().saturating_sub(1) {
-        if insp.video_clips[i].source != insp.video_clips[i + 1].source {
-            let t = insp.video_clips[i].timeline_end_sec;
-            if t >= 2.2 && t <= max_hit {
-                source_changes.push((t, 1_u8, "act_cut".to_string()));
-            }
-        }
-    }
-    if !source_changes.is_empty() {
-        cands.extend(source_changes);
-    } else {
-        for i in 0..insp.video_clips.len().saturating_sub(1) {
-            let t = insp.video_clips[i].timeline_end_sec;
-            if t >= 2.2 && t <= max_hit {
-                cands.push((t, 1_u8, "scene_cut".to_string()));
-            }
-        }
-    }
-
-    let ideal = total_dur * 0.62;
-    cands.sort_by(|a, b| {
-        b.1.cmp(&a.1)
-            .then_with(|| (a.0 - ideal).abs().total_cmp(&(b.0 - ideal).abs()))
-    });
-
-    let mut selected: Vec<(f64, String)> = Vec::new();
-    for (t, _, reason) in cands {
-        if selected.len() >= cap {
-            break;
-        }
-        if selected.iter().all(|(prev, _)| (prev - t).abs() >= 5.0) {
-            selected.push((t, reason));
-        }
-    }
-    selected.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let selected = select_climax_hit_points(project, 2.2, 5.0, cap);
 
     let mut skipped_existing = 0_usize;
     let mut items = Vec::new();
@@ -3412,4 +3359,390 @@ pub fn inject_riser_impact_combos(
         sfx_dir: sfx_dir.to_string_lossy().to_string(),
         items,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClimaxStingItem {
+    pub hit_sec: f64,
+    pub reason: String,
+    pub music_breath_added: bool,
+    pub riser_sfx_id: Option<String>,
+    pub impact_sfx_id: Option<String>,
+    pub visual_fx_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClimaxStingReport {
+    pub genre: String,
+    pub stings_added: usize,
+    pub skipped_existing: usize,
+    pub breath_dropouts_added: usize,
+    pub sfx_combos_added: usize,
+    pub visual_fx_added: usize,
+    pub sfx_dir: String,
+    pub items: Vec<ClimaxStingItem>,
+}
+
+/// 1-click unified climax choreography ("高潮三联爆发"): locks BGM pre-hit breath dropout,
+/// hit-point-aligned Riser + Sub-Drop SFX, and restrained visual impact FX to the exact same cut frame.
+pub fn inject_climax_stings(
+    project: &mut TimelineProject,
+    sfx_dir: &Path,
+    genre: DirectorGenre,
+    max_stings: usize,
+    include_visual_fx: bool,
+) -> Result<ClimaxStingReport, RenderError> {
+    let total_dur = project.total_duration_sec();
+    if total_dur < 4.0 || project.video_track.len() < 2 {
+        return Ok(ClimaxStingReport {
+            genre: genre.as_str().to_string(),
+            stings_added: 0,
+            skipped_existing: 0,
+            breath_dropouts_added: 0,
+            sfx_combos_added: 0,
+            visual_fx_added: 0,
+            sfx_dir: sfx_dir.to_string_lossy().to_string(),
+            items: Vec::new(),
+        });
+    }
+
+    let selected = select_climax_hit_points(project, 2.2, 5.0, max_stings.clamp(1, 4));
+    fs::create_dir_all(sfx_dir)?;
+    let riser_path = sfx_dir.join("sfx_cinema_riser_2s.wav");
+    let drop_path = sfx_dir.join("sfx_cinema_sub_drop_01.wav");
+    if !riser_path.exists() || !drop_path.exists() {
+        synthesize_cinema_sfx(sfx_dir).map_err(|e| RenderError::Probe(e.to_string()))?;
+    }
+    let riser_hit = analyze_wav(&riser_path)
+        .map(|m| m.hit_point_sec)
+        .unwrap_or(2.05);
+    let drop_hit = analyze_wav(&drop_path)
+        .map(|m| m.hit_point_sec)
+        .unwrap_or(0.02);
+
+    let (breath_sec, drop_db, riser_db, impact_db, is_high_energy) = match genre {
+        DirectorGenre::HypeMontage | DirectorGenre::Tvc | DirectorGenre::ShortDrama => {
+            (0.42_f64, -24.0_f64, -15.0_f32, -13.5_f32, true)
+        }
+        _ => (0.35_f64, -20.0_f64, -18.5_f32, -17.0_f32, false),
+    };
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    let mut stings_added = 0_usize;
+    let mut skipped_existing = 0_usize;
+    let mut breath_dropouts_added = 0_usize;
+    let mut sfx_combos_added = 0_usize;
+    let mut visual_fx_added = 0_usize;
+    let mut items = Vec::new();
+
+    for (hit_sec, reason) in selected {
+        let hit_r = r2(hit_sec);
+
+        // 1. Pre-hit BGM breath dropout
+        let mut music_breath_added = false;
+        for bgm in &mut project.bgm_track {
+            let bgm_end = bgm.end_sec.unwrap_or(total_dur).min(total_dur);
+            let bgm_span = (bgm_end - bgm.start_sec).max(0.0);
+            let local_hit = hit_sec - bgm.start_sec;
+            if local_hit < breath_sec + 0.35 || local_hit > bgm_span - 0.8 {
+                continue;
+            }
+            let exists = bgm.keyframes.iter().any(|k| {
+                k.property == KeyframeProperty::VolumeDb
+                    && (k.time_sec - local_hit).abs() <= 1.2
+                    && k.value <= -10.0
+            });
+            if exists {
+                continue;
+            }
+            let t0 = (local_hit - breath_sec - 0.06).max(0.05);
+            let t1 = (local_hit - breath_sec).max(t0 + 0.02);
+            let t2 = (local_hit - 0.04).max(t1 + 0.08);
+            let t3 = (local_hit + 0.04).min(bgm_span - 0.05);
+            if t3 <= t2 + 0.01 {
+                continue;
+            }
+            bgm.keyframes.push(Keyframe {
+                time_sec: r2(t0),
+                property: KeyframeProperty::VolumeDb,
+                value: 0.0,
+                easing: EasingKind::Linear,
+            });
+            bgm.keyframes.push(Keyframe {
+                time_sec: r2(t1),
+                property: KeyframeProperty::VolumeDb,
+                value: drop_db,
+                easing: EasingKind::EaseIn,
+            });
+            bgm.keyframes.push(Keyframe {
+                time_sec: r2(t2),
+                property: KeyframeProperty::VolumeDb,
+                value: drop_db,
+                easing: EasingKind::Linear,
+            });
+            bgm.keyframes.push(Keyframe {
+                time_sec: r2(t3),
+                property: KeyframeProperty::VolumeDb,
+                value: 0.0,
+                easing: EasingKind::EaseOut,
+            });
+            bgm.keyframes
+                .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+            music_breath_added = true;
+            breath_dropouts_added += 1;
+        }
+
+        // 2. Hit-point-locked Riser + Sub-Drop SFX
+        let sfx_exists = project.sfx_track.iter().any(|s| {
+            (s.at_sec - hit_sec).abs() <= 1.2
+                && (s.source.contains("sfx_cinema_riser")
+                    || s.source.contains("sfx_cinema_sub_drop"))
+        });
+        let (riser_sfx_id, impact_sfx_id) = if !sfx_exists {
+            let rid = project
+                .add_sfx(
+                    riser_path.to_string_lossy().as_ref(),
+                    hit_r,
+                    riser_hit,
+                    0.0,
+                    None,
+                    riser_db,
+                    None,
+                )
+                .map_err(|e| RenderError::Timeline(e.to_string()))?;
+            let did = project
+                .add_sfx(
+                    drop_path.to_string_lossy().as_ref(),
+                    hit_r,
+                    drop_hit,
+                    0.0,
+                    None,
+                    impact_db,
+                    None,
+                )
+                .map_err(|e| RenderError::Timeline(e.to_string()))?;
+            sfx_combos_added += 1;
+            (Some(rid), Some(did))
+        } else {
+            (None, None)
+        };
+
+        // 3. Restrained visual impact FX on the exact cut frame
+        let mut visual_fx_id = None;
+        if include_visual_fx && hit_sec + 0.30 < total_dur {
+            let fx_exists = project.effects.iter().any(|fx| {
+                (fx.start_sec - hit_sec).abs() <= 1.5
+                    && matches!(
+                        fx.kind,
+                        kumocut_timeline::EffectKind::CameraImpact { .. }
+                            | kumocut_timeline::EffectKind::ZoomPunch { .. }
+                            | kumocut_timeline::EffectKind::FlashWhite { .. }
+                    )
+            });
+            if !fx_exists {
+                let fx_kind = if is_high_energy {
+                    kumocut_timeline::EffectKind::CameraImpact {
+                        duration_sec: 0.24,
+                        intensity: 0.35,
+                    }
+                } else {
+                    kumocut_timeline::EffectKind::ZoomPunch {
+                        duration_sec: 0.22,
+                        scale: 1.045,
+                    }
+                };
+                if let Ok(fid) = project.add_effect(fx_kind, hit_r) {
+                    visual_fx_id = Some(fid);
+                    visual_fx_added += 1;
+                }
+            }
+        }
+
+        if !music_breath_added && riser_sfx_id.is_none() && visual_fx_id.is_none() {
+            skipped_existing += 1;
+        } else {
+            stings_added += 1;
+            items.push(ClimaxStingItem {
+                hit_sec: hit_r,
+                reason,
+                music_breath_added,
+                riser_sfx_id,
+                impact_sfx_id,
+                visual_fx_id,
+            });
+        }
+    }
+
+    Ok(ClimaxStingReport {
+        genre: genre.as_str().to_string(),
+        stings_added,
+        skipped_existing,
+        breath_dropouts_added,
+        sfx_combos_added,
+        visual_fx_added,
+        sfx_dir: sfx_dir.to_string_lossy().to_string(),
+        items,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeedRampItem {
+    pub clip_id: String,
+    pub clip_index: usize,
+    pub profile: String,
+    pub speed_start: f64,
+    pub speed_end: f64,
+    pub duration_before_sec: f64,
+    pub duration_after_sec: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeedRampReport {
+    pub genre: String,
+    pub clips_scanned: usize,
+    pub ramps_applied: usize,
+    pub skipped_dialogue: usize,
+    pub skipped_existing: usize,
+    pub skipped_too_short: usize,
+    pub total_duration_before_sec: f64,
+    pub total_duration_after_sec: f64,
+    pub items: Vec<SpeedRampItem>,
+}
+
+fn is_still_image_source(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    [".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tif", ".tiff"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+/// Applies idempotent, duration-preserving exponential speed-ramp choreography
+/// ("影视飓风变速曲线 / 蓄力-爆发-释缓") onto eligible non-dialogue clips (`>= 1.8s`).
+pub fn apply_choreographed_speed_ramps(
+    project: &mut TimelineProject,
+    genre: DirectorGenre,
+    max_ramps: usize,
+) -> SpeedRampReport {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let before_total = r2(project.total_duration_sec());
+    let clips_scanned = project.video_track.len();
+    if clips_scanned < 2 {
+        return SpeedRampReport {
+            genre: genre.as_str().to_string(),
+            clips_scanned,
+            ramps_applied: 0,
+            skipped_dialogue: 0,
+            skipped_existing: 0,
+            skipped_too_short: 0,
+            total_duration_before_sec: before_total,
+            total_duration_after_sec: before_total,
+            items: Vec::new(),
+        };
+    }
+
+    let mut skipped_dialogue = 0_usize;
+    let mut skipped_existing = 0_usize;
+    let mut skipped_too_short = 0_usize;
+    let mut eligible: Vec<usize> = Vec::new();
+
+    // Keep clip 0 steady as the establishing/opening hook shot.
+    for (idx, clip) in project.video_track.iter().enumerate().skip(1) {
+        if clip.has_speed_ramp() || (clip.speed - 1.0).abs() > 0.01 {
+            skipped_existing += 1;
+            continue;
+        }
+        let raw_dur = (clip.out_sec - clip.in_sec).max(0.0);
+        if is_still_image_source(&clip.source) || raw_dur < 1.80 {
+            skipped_too_short += 1;
+            continue;
+        }
+        if !clip.mute && clip.volume > 0.20 {
+            skipped_dialogue += 1;
+            continue;
+        }
+        eligible.push(idx);
+    }
+
+    let cap = max_ramps.clamp(1, 6);
+    let mut chosen: Vec<usize> = Vec::new();
+    for &idx in &eligible {
+        if chosen.len() >= cap {
+            break;
+        }
+        if chosen.last().is_none_or(|&prev| idx > prev + 1) {
+            chosen.push(idx);
+        }
+    }
+    if chosen.len() < cap {
+        for &idx in &eligible {
+            if chosen.len() >= cap {
+                break;
+            }
+            if !chosen.contains(&idx) {
+                chosen.push(idx);
+            }
+        }
+    }
+    chosen.sort_unstable();
+
+    let mut items = Vec::new();
+    for (order, &clip_idx) in chosen.iter().enumerate() {
+        let (profile, v0, ve) = match genre {
+            DirectorGenre::HypeMontage | DirectorGenre::Tvc => {
+                if order.is_multiple_of(2) {
+                    ("fast_in_slow_payoff", 1.55_f64, 0.62_f64)
+                } else {
+                    ("slow_build_fast_whip", 0.68_f64, 1.48_f64)
+                }
+            }
+            DirectorGenre::ExploreVlog | DirectorGenre::Vlog | DirectorGenre::Documentary => {
+                if order.is_multiple_of(2) {
+                    ("cinematic_ease_in", 1.24_f64, 0.80_f64)
+                } else {
+                    ("cinematic_ease_out", 0.82_f64, 1.22_f64)
+                }
+            }
+            _ => ("subtle_broll_sweep", 1.25_f64, 0.80_f64),
+        };
+        let clip = &mut project.video_track[clip_idx];
+        let dur_before = r2(clip.duration_sec());
+        clip.speed = v0;
+        clip.speed_end = Some(ve);
+        let dur_after = r2(clip.duration_sec());
+        items.push(SpeedRampItem {
+            clip_id: clip.id.clone(),
+            clip_index: clip_idx,
+            profile: profile.to_string(),
+            speed_start: v0,
+            speed_end: ve,
+            duration_before_sec: dur_before,
+            duration_after_sec: dur_after,
+        });
+    }
+
+    let ramps_applied = items.len();
+    if ramps_applied > 0 {
+        let after_total = project.total_duration_sec();
+        for fx in &mut project.effects {
+            if let kumocut_timeline::EffectKind::FadeOut { duration_sec } = fx.kind
+                && (fx.start_sec + duration_sec - before_total).abs() <= 0.6
+            {
+                fx.start_sec = r2((after_total - duration_sec).max(0.0));
+            }
+        }
+        crate::grade::clamp_tracks_to_timeline_duration(project);
+    }
+    let after_total_r = r2(project.total_duration_sec());
+
+    SpeedRampReport {
+        genre: genre.as_str().to_string(),
+        clips_scanned,
+        ramps_applied,
+        skipped_dialogue,
+        skipped_existing,
+        skipped_too_short,
+        total_duration_before_sec: before_total,
+        total_duration_after_sec: after_total_r,
+        items,
+    }
 }

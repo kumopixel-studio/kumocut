@@ -689,10 +689,21 @@ pub fn director_auto_edit(
         } else {
             None
         };
+        let max_act_idx = project
+            .video_track
+            .iter()
+            .filter_map(|c| {
+                probed
+                    .iter()
+                    .position(|(pp, _)| pp.to_string_lossy() == c.source)
+            })
+            .max()
+            .unwrap_or(0);
         let mut chosen_idx = if let Some(s_idx) = semantic_hit {
             s_idx
         } else if chronological_montage {
-            ((idx * probed.len()) / est_slots.max(probed.len())).min(probed.len() - 1)
+            (((idx * probed.len()) / est_slots.max(probed.len())).min(probed.len() - 1))
+                .max(max_act_idx)
         } else {
             idx % probed.len()
         };
@@ -739,11 +750,32 @@ pub fn director_auto_edit(
                 })
             };
             if !has_vis_cand(chosen_idx, &mut hl_cache) {
-                for alt in (chosen_idx + 1..probed.len()).chain(0..chosen_idx) {
-                    if has_vis_cand(alt, &mut hl_cache) {
-                        chosen_idx = alt;
-                        break;
+                let mut picked = None;
+                if chronological_montage {
+                    for alt in (chosen_idx + 1)..probed.len() {
+                        if has_vis_cand(alt, &mut hl_cache) {
+                            picked = Some(alt);
+                            break;
+                        }
                     }
+                    if picked.is_none() && chosen_idx + 1 == probed.len() {
+                        for alt in 0..chosen_idx {
+                            if has_vis_cand(alt, &mut hl_cache) {
+                                picked = Some(alt);
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    for alt in (chosen_idx + 1..probed.len()).chain(0..chosen_idx) {
+                        if has_vis_cand(alt, &mut hl_cache) {
+                            picked = Some(alt);
+                            break;
+                        }
+                    }
+                }
+                if let Some(alt) = picked {
+                    chosen_idx = alt;
                 }
             }
             // Stricter source-diversity balancing: never stack >=2 consecutive shots or let one
@@ -809,14 +841,43 @@ pub fn director_auto_edit(
                     cands.first().map(|x| x.3)
                 };
             let req_div = tentative_len.min(2.2);
-            let chosen_overused = used_windows[chosen_idx].len() >= 2
+            let chosen_overused = !chronological_montage
+                && used_windows[chosen_idx].len() >= 2
                 && (0..probed.len()).any(|alt| {
                     alt != chosen_idx
                         && Some(alt) != prev_src_idx
                         && used_windows[alt].len() < used_windows[chosen_idx].len()
                         && max_unused_gap(alt, req_div).is_some()
                 });
-            if !keep_semantic
+            if !keep_semantic && chronological_montage && consec >= 2 {
+                let mut fwd_cands: Vec<(bool, f64, usize)> = Vec::new();
+                for alt in (chosen_idx + 1)..probed.len() {
+                    if let Some(gap) = max_unused_gap(alt, req_div) {
+                        fwd_cands.push((has_vis_cand(alt, &mut hl_cache), gap, alt));
+                    }
+                }
+                fwd_cands.sort_by(|a, b| {
+                    b.0.cmp(&a.0)
+                        .then_with(|| a.2.cmp(&b.2))
+                        .then_with(|| b.1.total_cmp(&a.1))
+                });
+                if let Some(alt) = fwd_cands.first().map(|x| x.2) {
+                    chosen_idx = alt;
+                } else if let Some(alt) =
+                    pick_least_used_alt(req_div, chosen_idx, true, &used_windows, &mut hl_cache)
+                        .or_else(|| {
+                            pick_least_used_alt(
+                                req_div,
+                                chosen_idx,
+                                false,
+                                &used_windows,
+                                &mut hl_cache,
+                            )
+                        })
+                {
+                    chosen_idx = alt;
+                }
+            } else if !keep_semantic
                 && (consec >= 2
                     || (!chronological_montage && prev_src_idx == Some(chosen_idx))
                     || chosen_overused)
@@ -839,14 +900,29 @@ pub fn director_auto_edit(
             let chosen_exhausted = max_unused_gap(chosen_idx, tentative_len).is_none();
             let chosen_vis_ok = has_vis_cand(chosen_idx, &mut hl_cache);
             if chosen_exhausted {
-                let best_vis_diff = (0..probed.len())
-                    .filter(|&alt| {
-                        alt != chosen_idx
-                            && Some(alt) != prev_src_idx
-                            && has_vis_cand(alt, &mut hl_cache)
+                let fwd_best = if chronological_montage {
+                    let fwd_vis = ((chosen_idx + 1)..probed.len())
+                        .filter(|&alt| has_vis_cand(alt, &mut hl_cache))
+                        .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
+                        .min_by_key(|&(alt, _)| alt);
+                    fwd_vis.or_else(|| {
+                        ((chosen_idx + 1)..probed.len())
+                            .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
+                            .min_by_key(|&(alt, _)| alt)
                     })
-                    .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
-                    .max_by(|a, b| a.1.total_cmp(&b.1));
+                } else {
+                    None
+                };
+                let best_vis_diff = fwd_best.or_else(|| {
+                    (0..probed.len())
+                        .filter(|&alt| {
+                            alt != chosen_idx
+                                && Some(alt) != prev_src_idx
+                                && has_vis_cand(alt, &mut hl_cache)
+                        })
+                        .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                });
                 let best_diff = best_vis_diff.or_else(|| {
                     (0..probed.len())
                         .filter(|&alt| alt != chosen_idx && Some(alt) != prev_src_idx)
@@ -1028,6 +1104,13 @@ pub fn director_auto_edit(
                         .iter()
                         .all(|prev| crate::highlight::shot_signature_distance(sig, prev) >= 16.0)
             };
+            let is_vis_distinct_global = |sig: &[u8]| -> bool {
+                sig.is_empty()
+                    || used_sigs
+                        .iter()
+                        .flatten()
+                        .all(|prev| crate::highlight::shot_signature_distance(sig, prev) >= 16.0)
+            };
 
             let (picked_start, picked_sig) = if used.is_empty() {
                 hl_cache[chosen_idx]
@@ -1050,7 +1133,13 @@ pub fn director_auto_edit(
                 sorted_cands
                     .iter()
                     .map(|w| (w.start_sec.min((max_d - shot_len).max(0.0)), &w.frame_sig))
-                    .find(|(cs, sig)| is_distinct(*cs, true) && is_vis_distinct(sig))
+                    .find(|(cs, sig)| is_distinct(*cs, true) && is_vis_distinct_global(sig))
+                    .or_else(|| {
+                        sorted_cands
+                            .iter()
+                            .map(|w| (w.start_sec.min((max_d - shot_len).max(0.0)), &w.frame_sig))
+                            .find(|(cs, sig)| is_distinct(*cs, true) && is_vis_distinct(sig))
+                    })
                     .or_else(|| {
                         sorted_cands
                             .iter()
@@ -1136,9 +1225,18 @@ pub fn director_auto_edit(
             .map_err(|e| RenderError::Timeline(e.to_string()))?;
         if let Some(clip) = project.video_track.iter_mut().find(|c| c.id == cid) {
             clip.motion = motion;
-            if opts.genre == DirectorGenre::HypeMontage && idx >= 2 && out_s - in_s >= 1.5 {
-                clip.speed = 1.45;
-                clip.speed_end = Some(0.65);
+            if opts.genre == DirectorGenre::HypeMontage
+                && idx >= 2
+                && idx.is_multiple_of(2)
+                && out_s - in_s >= 1.8
+            {
+                if (idx / 2).is_multiple_of(2) {
+                    clip.speed = 0.68;
+                    clip.speed_end = Some(1.48);
+                } else {
+                    clip.speed = 1.55;
+                    clip.speed_end = Some(0.62);
+                }
             }
         }
         cur_t += out_s - in_s;
@@ -1742,7 +1840,8 @@ pub fn director_auto_edit(
                               tl_end: f64,
                               clip_tl_end: f64|
          -> bool {
-            let clean = text.trim();
+            let cleaned = crate::asr::clean_chinese_asr_text(text);
+            let clean = cleaned.trim();
             let non_ws_chars = clean.chars().filter(|c| !c.is_whitespace()).count();
             let is_bracket_noise = (clean.starts_with('[') && clean.ends_with(']'))
                 || (clean.starts_with('(') && clean.ends_with(')'))

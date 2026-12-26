@@ -80,7 +80,8 @@ fn score_hook_text(text: &str) -> f64 {
 }
 
 fn make_short_title(excerpt: &str, rank: usize) -> String {
-    let trimmed = excerpt.trim().replace(['\r', '\n'], " ");
+    let cleaned = crate::asr::clean_chinese_asr_text(excerpt);
+    let trimmed = cleaned.trim().replace(['\r', '\n'], " ");
     // Prefer a crisp dramatic hook clause ending in `?`/`？`/`!`/`！` (2..=14 non-ws chars).
     let mut start_byte = 0_usize;
     for (idx, ch) in trimmed.char_indices() {
@@ -462,7 +463,8 @@ pub fn build_short_project_from_candidate(
             let st = (seg.start_sec - candidate.start_sec).max(0.0);
             let en = (seg.end_sec - candidate.start_sec).min(candidate.duration_sec);
             if en > st + 0.25 {
-                for (ps, mut pe, ptxt) in split_turn_subtitles(st, en, seg.text.trim()) {
+                let cleaned_seg = crate::asr::clean_chinese_asr_text(&seg.text);
+                for (ps, mut pe, ptxt) in split_turn_subtitles(st, en, cleaned_seg.trim()) {
                     // Trim excessive Whisper silence holdover on short dramatic clauses.
                     let n_chars = ptxt.chars().filter(|c| !c.is_whitespace()).count();
                     if n_chars <= 8 && (pe - ps) > 2.6 {
@@ -498,9 +500,9 @@ mod tests {
     fn v2033_make_short_title_prefers_hook_question_clause() {
         assert_eq!(
             make_short_title("别怕 你別擔心我了 這是你?不 那才是", 1),
-            "這是你?"
+            "这是你?"
         );
-        assert_eq!(make_short_title("那... 官李是誰? 别怕", 2), "官李是誰?");
+        assert_eq!(make_short_title("那... 官李是誰? 别怕", 2), "官李是谁?");
         assert_eq!(make_short_title("真相揭开了！", 3), "真相揭开了！");
         assert_eq!(make_short_title("", 4), "高光切片 #4");
     }

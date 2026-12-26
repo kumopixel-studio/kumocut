@@ -27,9 +27,9 @@ pub use asr::{
     AsrBackend, AsrOptions, AsrSegment, AsrTranscript, AsrWord, FfmpegWhisperBackend,
     MockAsrBackend, OpenAiWhisperHttpBackend, TranscriptImportBackend, WhisperCliBackend,
     apply_transcript_to_project, build_ffmpeg_whisper_filter,
-    build_ffmpeg_whisper_filter_with_opts, default_whisper_model_dir, download_whisper_model,
-    download_whisper_model_from_url, escape_whisper_filter_path, parse_ffmpeg_whisper_jsonl_str,
-    transcribe_media, whisper_model_path,
+    build_ffmpeg_whisper_filter_with_opts, clean_chinese_asr_text, default_whisper_model_dir,
+    download_whisper_model, download_whisper_model_from_url, escape_whisper_filter_path,
+    parse_ffmpeg_whisper_jsonl_str, transcribe_media, whisper_model_path,
 };
 pub use audit::{
     AudioAuditReport, AudioEnergyReport, AudioMixBalanceReport, AudioSection, BeatSnapAdjustment,
@@ -107,19 +107,20 @@ pub use shorts::{
 };
 pub use social::{
     AmbienceDuckClipItem, AmbienceDuckReport, AutoChapterItem, AutoChaptersReport,
-    AutoSfxPlacement, AutoSfxReport, BakedTextReport, ColdOpenHookReport, DialogueCutSnapItem,
-    DialogueCutSnapReport, DialogueJCutItem, DialogueJCutReport, FramingBarsReport,
-    GifExportOptions, GifExportReport, MusicBreathDropItem, MusicBreathReport,
-    PatternInterruptItem, PatternInterruptReport, RiserImpactComboItem, RiserImpactReport,
-    SmartTransitionPlacement, SmartTransitionReport, SpeechCutAdjustment, SpeechCutAlignReport,
-    StoryboardSheetReport, StoryboardShot, SubtitleEmphasisItem, SubtitleEmphasisReport,
-    VisualProfileReport, align_cuts_to_speech, apply_dialogue_j_cuts, apply_smart_transitions,
+    AutoSfxPlacement, AutoSfxReport, BakedTextReport, ClimaxStingItem, ClimaxStingReport,
+    ColdOpenHookReport, DialogueCutSnapItem, DialogueCutSnapReport, DialogueJCutItem,
+    DialogueJCutReport, FramingBarsReport, GifExportOptions, GifExportReport, MusicBreathDropItem,
+    MusicBreathReport, PatternInterruptItem, PatternInterruptReport, RiserImpactComboItem,
+    RiserImpactReport, SmartTransitionPlacement, SmartTransitionReport, SpeechCutAdjustment,
+    SpeechCutAlignReport, SpeedRampItem, SpeedRampReport, StoryboardSheetReport, StoryboardShot,
+    SubtitleEmphasisItem, SubtitleEmphasisReport, VisualProfileReport, align_cuts_to_speech,
+    apply_choreographed_speed_ramps, apply_dialogue_j_cuts, apply_smart_transitions,
     apply_smart_transitions_with_l_cut, auto_generate_chapters, auto_sfx_project,
     build_cold_open_hook, detect_framing_bars, detect_media_baked_text,
     duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords, export_animated_preview,
-    export_project_storyboard, export_project_storyboard_with_cover, inject_music_breath_dropouts,
-    inject_pattern_interrupts, inject_riser_impact_combos, probe_media_visual_profile,
-    snap_dialogue_cuts_to_silence,
+    export_project_storyboard, export_project_storyboard_with_cover, inject_climax_stings,
+    inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
+    probe_media_visual_profile, snap_dialogue_cuts_to_silence,
 };
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};
 pub use text_edit::{

@@ -132,6 +132,314 @@ pub fn transcribe_media(
     Ok(transcript)
 }
 
+fn traditional_to_simplified_char(ch: char) -> char {
+    match ch {
+        '為' => '为',
+        '來' => '来',
+        '說' => '说',
+        '這' => '这',
+        '開' => '开',
+        '誰' => '谁',
+        '沒' => '没',
+        '點' => '点',
+        '覺' => '觉',
+        '問' => '问',
+        '愛' => '爱',
+        '親' => '亲',
+        '裏' | '裡' => '里',
+        '嗎' => '吗',
+        '麼' => '么',
+        '還' => '还',
+        '過' => '过',
+        '個' => '个',
+        '時' => '时',
+        '會' => '会',
+        '對' => '对',
+        '經' => '经',
+        '與' => '与',
+        '讓' => '让',
+        '從' => '从',
+        '現' => '现',
+        '聽' => '听',
+        '見' => '见',
+        '頭' => '头',
+        '氣' => '气',
+        '發' => '发',
+        '後' => '后',
+        '實' => '实',
+        '難' => '难',
+        '應' => '应',
+        '該' => '该',
+        '離' => '离',
+        '別' => '别',
+        '錯' => '错',
+        '總' => '总',
+        '將' => '将',
+        '給' => '给',
+        '邊' => '边',
+        '進' => '进',
+        '樣' => '样',
+        '話' => '话',
+        '語' => '语',
+        '認' => '认',
+        '識' => '识',
+        '請' => '请',
+        '謝' => '谢',
+        '變' => '变',
+        '動' => '动',
+        '機' => '机',
+        '關' => '关',
+        '門' => '门',
+        '間' => '间',
+        '長' => '长',
+        '書' => '书',
+        '學' => '学',
+        '國' => '国',
+        '體' => '体',
+        '畫' => '画',
+        '當' => '当',
+        '無' => '无',
+        '萬' => '万',
+        '兩' => '两',
+        '們' => '们',
+        '買' => '买',
+        '賣' => '卖',
+        '車' => '车',
+        '電' => '电',
+        '視' => '视',
+        '聲' => '声',
+        '響' => '响',
+        '夢' => '梦',
+        '歡' => '欢',
+        '樂' => '乐',
+        '傷' => '伤',
+        '淚' => '泪',
+        '殺' => '杀',
+        '戰' => '战',
+        '師' => '师',
+        '爺' => '爷',
+        '媽' => '妈',
+        '兒' => '儿',
+        '孫' => '孙',
+        '錢' => '钱',
+        '銀' => '银',
+        '寶' => '宝',
+        '貴' => '贵',
+        '館' => '馆',
+        '廳' => '厅',
+        '號' => '号',
+        '裝' => '装',
+        '備' => '备',
+        '報' => '报',
+        '導' => '导',
+        '劇' => '剧',
+        '場' => '场',
+        '壓' => '压',
+        '飛' => '飞',
+        '風' => '风',
+        '雲' => '云',
+        '龍' => '龙',
+        '鳳' => '凤',
+        '馬' => '马',
+        '鳥' => '鸟',
+        '魚' => '鱼',
+        '紅' => '红',
+        '綠' => '绿',
+        '藍' => '蓝',
+        '黃' => '黄',
+        '紙' => '纸',
+        '線' => '线',
+        '網' => '网',
+        '結' => '结',
+        '終' => '终',
+        '續' => '续',
+        '絕' => '绝',
+        '繼' => '继',
+        '紀' => '纪',
+        '錄' => '录',
+        '義' => '义',
+        '證' => '证',
+        '設' => '设',
+        '計' => '计',
+        '論' => '论',
+        '試' => '试',
+        '誠' => '诚',
+        '課' => '课',
+        '調' => '调',
+        '談' => '谈',
+        '議' => '议',
+        '護' => '护',
+        '讀' => '读',
+        '運' => '运',
+        '遠' => '远',
+        '選' => '选',
+        '達' => '达',
+        '違' => '违',
+        '連' => '连',
+        '週' => '周',
+        '適' => '适',
+        '遺' => '遗',
+        '醫' => '医',
+        '鐵' => '铁',
+        '鏡' => '镜',
+        '鐘' => '钟',
+        '鎮' => '镇',
+        '鎖' => '锁',
+        '陰' => '阴',
+        '陽' => '阳',
+        '隊' => '队',
+        '階' => '阶',
+        '際' => '际',
+        '隨' => '随',
+        '隱' => '隐',
+        '雖' => '虽',
+        '雙' => '双',
+        '雜' => '杂',
+        '靈' => '灵',
+        '靜' => '静',
+        '頁' => '页',
+        '頂' => '顶',
+        '順' => '顺',
+        '須' => '须',
+        '預' => '预',
+        '領' => '领',
+        '顏' => '颜',
+        '題' => '题',
+        '額' => '额',
+        '願' => '愿',
+        '類' => '类',
+        '顧' => '顾',
+        '顯' => '显',
+        '飯' => '饭',
+        '飲' => '饮',
+        '養' => '养',
+        '駕' => '驾',
+        '驗' => '验',
+        '驚' => '惊',
+        '鮮' => '鲜',
+        '黨' => '党',
+        '齊' => '齐',
+        _ => ch,
+    }
+}
+
+fn is_cjk_ideograph(ch: char) -> bool {
+    matches!(ch as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
+}
+
+fn is_clause_particle(ch: char) -> bool {
+    matches!(ch, '了' | '的' | '吗' | '吧' | '啊' | '呢')
+}
+
+fn is_phrase_sep(ch: char) -> bool {
+    matches!(ch, ' ' | '，' | ',' | '、' | '。')
+}
+
+/// Pure-Rust Chinese ASR post-processor: normalizes whitespace and common Traditional
+/// Whisper characters to Simplified Chinese, collapses 3+ repeated CJK chars and exact
+/// repeated phrases (`len >= 3`), and strips hallucinated trailing stutters before ellipsis.
+pub fn clean_chinese_asr_text(raw: &str) -> String {
+    let mut norm = String::with_capacity(raw.len());
+    let mut prev_space = false;
+    for ch in raw.trim().chars() {
+        let c = if ch == '\u{3000}' {
+            ' '
+        } else {
+            traditional_to_simplified_char(ch)
+        };
+        if c == ' ' {
+            if !prev_space && !norm.is_empty() {
+                norm.push(' ');
+            }
+            prev_space = true;
+        } else {
+            norm.push(c);
+            prev_space = false;
+        }
+    }
+    let norm = norm.trim_end();
+    if norm.is_empty() {
+        return String::new();
+    }
+
+    // Collapse 3+ consecutive identical CJK characters (e.g. "啊啊啊" -> "啊啊").
+    let mut chars: Vec<char> = Vec::with_capacity(norm.chars().count());
+    let mut run_len = 0_usize;
+    for ch in norm.chars() {
+        if is_cjk_ideograph(ch) && chars.last() == Some(&ch) {
+            run_len += 1;
+            if run_len >= 3 {
+                continue;
+            }
+        } else {
+            run_len = 1;
+        }
+        chars.push(ch);
+    }
+
+    // Strip trailing Whisper stutter before ellipsis (e.g. "因为今夜你来了你..." -> "因为今夜你来了").
+    let had_ellipsis = chars.ends_with(&['.', '.']) || chars.last() == Some(&'…');
+    if had_ellipsis {
+        while matches!(chars.last(), Some('.' | '…' | ' ' | '，' | ',')) {
+            chars.pop();
+        }
+        for k in (1..=2).rev() {
+            if chars.len() <= k + 2 {
+                continue;
+            }
+            let tail_start = chars.len() - k;
+            let tail = &chars[tail_start..];
+            if !tail.iter().all(|&c| !c.is_ascii_punctuation() && c != ' ') {
+                continue;
+            }
+            let particle_idx = tail_start - 1;
+            if !is_clause_particle(chars[particle_idx]) {
+                continue;
+            }
+            let win_start = particle_idx.saturating_sub(5);
+            let win_end = particle_idx.saturating_sub(1);
+            let matched = if win_end >= win_start + k {
+                (win_start..=(win_end - k)).any(|p| &chars[p..p + k] == tail)
+            } else {
+                false
+            };
+            let single_matched = k == 1
+                && (win_start..particle_idx).any(|p| particle_idx - p >= 2 && chars[p] == tail[0]);
+            if matched || single_matched {
+                chars.truncate(tail_start);
+                break;
+            }
+        }
+    }
+
+    // Collapse consecutive exact repeated phrases of length >= 3 (optional single separator).
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let len = chars.len();
+        'outer: for i in 0..len {
+            let max_p = (len - i) / 2;
+            for p_len in (3..=max_p).rev() {
+                if i + 2 * p_len <= len && chars[i..i + p_len] == chars[i + p_len..i + 2 * p_len] {
+                    chars.drain(i + p_len..i + 2 * p_len);
+                    changed = true;
+                    break 'outer;
+                }
+                if i + 2 * p_len < len
+                    && is_phrase_sep(chars[i + p_len])
+                    && chars[i..i + p_len] == chars[i + p_len + 1..i + 2 * p_len + 1]
+                {
+                    chars.drain(i + p_len..i + 2 * p_len + 1);
+                    changed = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+
+    chars.into_iter().collect::<String>().trim().to_string()
+}
+
 /// Inserts transcribed `AsrSegment` entries into `project.subtitle_track`.
 pub fn apply_transcript_to_project(
     project: &mut TimelineProject,
