@@ -2594,3 +2594,433 @@ pub fn apply_dialogue_j_cuts(
         items,
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DialogueCutSnapItem {
+    pub clip_index: usize,
+    pub clip_id: String,
+    pub old_in_sec: f64,
+    pub new_in_sec: f64,
+    pub old_out_sec: f64,
+    pub new_out_sec: f64,
+    pub snapped_in: bool,
+    pub snapped_out: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DialogueCutSnapReport {
+    pub clips_scanned: usize,
+    pub clips_snapped: usize,
+    pub boundaries_snapped: usize,
+    pub skipped_muted: usize,
+    pub skipped_no_silence: usize,
+    pub max_shift_sec: f64,
+    pub items: Vec<DialogueCutSnapItem>,
+}
+
+/// Snaps unmuted clip `in_sec`/`out_sec` boundaries onto real acoustic silence pauses
+/// ("不切字 · 气口对齐") without overlapping sibling clips from the same source.
+pub fn snap_dialogue_cuts_to_silence(
+    project: &mut TimelineProject,
+    noise_db: f64,
+    min_silence_sec: f64,
+    max_shift_sec: f64,
+) -> Result<DialogueCutSnapReport, RenderError> {
+    let eff_noise = noise_db.clamp(-60.0, -15.0);
+    let eff_min_sil = min_silence_sec.clamp(0.08, 1.5);
+    let eff_max_shift = max_shift_sec.clamp(0.15, 2.5);
+    let before_total = project.total_duration_sec();
+
+    let is_still_src = |src: &str| {
+        let ext = Path::new(src)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp")
+    };
+
+    let mut sil_cache: HashMap<String, Option<crate::autocut::SilenceCutReport>> = HashMap::new();
+    for clip in &project.video_track {
+        if clip.mute || clip.volume <= 0.05 || is_still_src(&clip.source) {
+            continue;
+        }
+        if !sil_cache.contains_key(&clip.source) {
+            let rep = crate::autocut::detect_silence_gaps(
+                Path::new(&clip.source),
+                eff_noise,
+                eff_min_sil,
+                0.04,
+            )
+            .ok();
+            sil_cache.insert(clip.source.clone(), rep);
+        }
+    }
+
+    let clips_scanned = project.video_track.len();
+    let mut skipped_muted = 0_usize;
+    let mut skipped_no_silence = 0_usize;
+    let mut clips_snapped = 0_usize;
+    let mut boundaries_snapped = 0_usize;
+    let mut max_shift_applied = 0.0_f64;
+    let mut items = Vec::new();
+
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    for i in 0..clips_scanned {
+        let (clip_id, src, muted, vol, old_in, old_out) = {
+            let c = &project.video_track[i];
+            (
+                c.id.clone(),
+                c.source.clone(),
+                c.mute,
+                c.volume,
+                c.in_sec,
+                c.out_sec,
+            )
+        };
+        if muted || vol <= 0.05 || is_still_src(&src) {
+            skipped_muted += 1;
+            continue;
+        }
+        let Some(Some(sil_rep)) = sil_cache.get(&src) else {
+            skipped_no_silence += 1;
+            continue;
+        };
+        if sil_rep.silent_spans.is_empty() {
+            skipped_no_silence += 1;
+            continue;
+        }
+
+        let mut safe_min_in = 0.0_f64;
+        let mut safe_max_out = sil_rep.duration_sec.max(old_out);
+        for (k, sib) in project.video_track.iter().enumerate() {
+            if k == i || sib.source != src {
+                continue;
+            }
+            if sib.out_sec <= old_in + 0.01 {
+                safe_min_in = safe_min_in.max((sib.out_sec + 0.12).min(old_in));
+            }
+            if sib.in_sec >= old_out - 0.01 {
+                safe_max_out = safe_max_out.min((sib.in_sec - 0.12).max(old_out));
+            }
+        }
+
+        let already_silent = |t: f64| {
+            sil_rep
+                .silent_spans
+                .iter()
+                .any(|s| t >= s.start_sec - 0.015 && t <= s.end_sec + 0.015)
+        };
+        let min_dur = 1.0_f64.min((old_out - old_in).max(0.25));
+
+        let mut new_in = old_in;
+        let mut snapped_in = false;
+        if old_in > 0.02 && !already_silent(old_in) {
+            let best_in = sil_rep
+                .silent_spans
+                .iter()
+                .map(|s| (s.end_sec - 0.06).max(s.start_sec))
+                .filter(|&cand| {
+                    (cand - old_in).abs() <= eff_max_shift
+                        && cand >= safe_min_in
+                        && cand <= old_out - min_dur
+                })
+                .min_by(|a, b| (a - old_in).abs().total_cmp(&(b - old_in).abs()));
+            if let Some(cand) = best_in {
+                let rounded = r2(cand);
+                if (rounded - old_in).abs() >= 0.02
+                    && rounded >= safe_min_in
+                    && rounded <= old_out - min_dur
+                {
+                    new_in = rounded;
+                    snapped_in = true;
+                }
+            }
+        }
+
+        let mut new_out = old_out;
+        let mut snapped_out = false;
+        if old_out < sil_rep.duration_sec - 0.02 && !already_silent(old_out) {
+            let best_out = sil_rep
+                .silent_spans
+                .iter()
+                .map(|s| (s.start_sec + 0.06).min(s.end_sec))
+                .filter(|&cand| {
+                    (cand - old_out).abs() <= eff_max_shift
+                        && cand >= new_in + min_dur
+                        && cand <= safe_max_out
+                })
+                .min_by(|a, b| (a - old_out).abs().total_cmp(&(b - old_out).abs()));
+            if let Some(cand) = best_out {
+                let rounded = r2(cand);
+                if (rounded - old_out).abs() >= 0.02
+                    && rounded >= new_in + min_dur
+                    && rounded <= safe_max_out
+                {
+                    new_out = rounded;
+                    snapped_out = true;
+                }
+            }
+        }
+
+        if snapped_in || snapped_out {
+            project.video_track[i].in_sec = new_in;
+            project.video_track[i].out_sec = new_out;
+            clips_snapped += 1;
+            if snapped_in {
+                boundaries_snapped += 1;
+                max_shift_applied = max_shift_applied.max((new_in - old_in).abs());
+            }
+            if snapped_out {
+                boundaries_snapped += 1;
+                max_shift_applied = max_shift_applied.max((new_out - old_out).abs());
+            }
+            items.push(DialogueCutSnapItem {
+                clip_index: i,
+                clip_id,
+                old_in_sec: r2(old_in),
+                new_in_sec: new_in,
+                old_out_sec: r2(old_out),
+                new_out_sec: new_out,
+                snapped_in,
+                snapped_out,
+            });
+        }
+    }
+
+    if clips_snapped > 0 {
+        let after_total = project.total_duration_sec();
+        for bgm in &mut project.bgm_track {
+            if bgm.start_sec <= 0.1 && bgm.end_sec.is_some_and(|e| (e - before_total).abs() <= 0.6)
+            {
+                bgm.end_sec = Some(after_total);
+            }
+        }
+        for fx in &mut project.effects {
+            if let kumocut_timeline::EffectKind::FadeOut { duration_sec } = fx.kind
+                && (fx.start_sec + duration_sec - before_total).abs() <= 0.6
+            {
+                fx.start_sec = r2((after_total - duration_sec).max(0.0));
+            }
+        }
+        crate::grade::clamp_tracks_to_timeline_duration(project);
+    }
+
+    Ok(DialogueCutSnapReport {
+        clips_scanned,
+        clips_snapped,
+        boundaries_snapped,
+        skipped_muted,
+        skipped_no_silence,
+        max_shift_sec: r2(max_shift_applied),
+        items,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MusicBreathDropItem {
+    pub bgm_id: String,
+    pub drop_start_sec: f64,
+    pub hit_sec: f64,
+    pub breath_sec: f64,
+    pub drop_db: f64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MusicBreathReport {
+    pub bgm_clips_scanned: usize,
+    pub dropouts_added: usize,
+    pub skipped_existing: usize,
+    pub breath_sec: f64,
+    pub drop_db: f64,
+    pub items: Vec<MusicBreathDropItem>,
+}
+
+/// Injects smooth, idempotent pre-hit music breath dropouts ("音乐抽离 / 情绪爆点留白")
+/// via additive `VolumeDb` keyframes on `BgmClip` right before climax/transition/marker hits.
+pub fn inject_music_breath_dropouts(
+    project: &mut TimelineProject,
+    breath_sec: f64,
+    drop_db: f64,
+    max_drops: usize,
+) -> MusicBreathReport {
+    let eff_breath = ((breath_sec.clamp(0.20, 0.90)) * 100.0).round() / 100.0;
+    let eff_drop = ((drop_db.clamp(-36.0, -12.0)) * 10.0).round() / 10.0;
+    let cap = max_drops.clamp(1, 6);
+    let total_dur = project.total_duration_sec();
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    if project.bgm_track.is_empty() || total_dur < 4.0 {
+        return MusicBreathReport {
+            bgm_clips_scanned: project.bgm_track.len(),
+            dropouts_added: 0,
+            skipped_existing: 0,
+            breath_sec: eff_breath,
+            drop_db: eff_drop,
+            items: Vec::new(),
+        };
+    }
+
+    let insp = project.inspect();
+    let max_hit = total_dur - 1.2;
+    let mut cands: Vec<(f64, u8, String)> = Vec::new();
+
+    for tr in &project.transitions {
+        if matches!(
+            tr.kind,
+            TransitionKind::FlashCut | TransitionKind::DirectionalBlur
+        ) && let Some(clip_span) = insp.video_clips.get(tr.after_clip_index)
+        {
+            let t = clip_span.timeline_end_sec;
+            if t >= 1.6 && t <= max_hit {
+                let kind_name = if tr.kind == TransitionKind::FlashCut {
+                    "flash_cut"
+                } else {
+                    "directional_blur"
+                };
+                cands.push((t, 3, kind_name.to_string()));
+            }
+        }
+    }
+
+    for m in &project.markers {
+        if m.label.contains("Cold-Open Hook") && m.time_sec <= 0.5 {
+            continue;
+        }
+        if m.time_sec >= 2.2 && m.time_sec <= max_hit {
+            cands.push((m.time_sec, 2, format!("marker:{}", m.label)));
+        }
+    }
+
+    for fx in &project.effects {
+        let fx_name = match fx.kind {
+            kumocut_timeline::EffectKind::CameraImpact { .. } => Some("camera_impact"),
+            kumocut_timeline::EffectKind::ZoomPunch { .. } => Some("zoom_punch"),
+            kumocut_timeline::EffectKind::FlashWhite { .. } => Some("flash_white"),
+            _ => None,
+        };
+        if let Some(name) = fx_name
+            && fx.start_sec >= 2.2
+            && fx.start_sec <= max_hit
+        {
+            cands.push((fx.start_sec, 2, format!("fx:{name}")));
+        }
+    }
+
+    let mut source_changes = Vec::new();
+    for i in 0..insp.video_clips.len().saturating_sub(1) {
+        if insp.video_clips[i].source != insp.video_clips[i + 1].source {
+            let t = insp.video_clips[i].timeline_end_sec;
+            if t >= 2.4 && t <= max_hit {
+                source_changes.push((t, 1_u8, "act_cut".to_string()));
+            }
+        }
+    }
+    if !source_changes.is_empty() {
+        cands.extend(source_changes);
+    } else {
+        for i in 0..insp.video_clips.len().saturating_sub(1) {
+            let t = insp.video_clips[i].timeline_end_sec;
+            if t >= 2.4 && t <= max_hit {
+                cands.push((t, 1_u8, "scene_cut".to_string()));
+            }
+        }
+    }
+
+    let ideal = total_dur * 0.62;
+    cands.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| (a.0 - ideal).abs().total_cmp(&(b.0 - ideal).abs()))
+    });
+
+    let mut selected: Vec<(f64, String)> = Vec::new();
+    for (t, _, reason) in cands {
+        if selected.len() >= cap {
+            break;
+        }
+        if selected.iter().all(|(prev, _)| (prev - t).abs() >= 4.5) {
+            selected.push((t, reason));
+        }
+    }
+    selected.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let bgm_clips_scanned = project.bgm_track.len();
+    let mut skipped_existing = 0_usize;
+    let mut items = Vec::new();
+
+    for bgm in &mut project.bgm_track {
+        let bgm_end = bgm.end_sec.unwrap_or(total_dur).min(total_dur);
+        let bgm_span = (bgm_end - bgm.start_sec).max(0.0);
+        let mut added_any = false;
+        for &(hit_sec, ref reason) in &selected {
+            let local_hit = hit_sec - bgm.start_sec;
+            if local_hit < eff_breath + 0.35 || local_hit > bgm_span - 0.8 {
+                continue;
+            }
+            let exists = bgm.keyframes.iter().any(|k| {
+                k.property == KeyframeProperty::VolumeDb
+                    && (k.time_sec - local_hit).abs() <= 1.2
+                    && k.value <= -10.0
+            });
+            if exists {
+                skipped_existing += 1;
+                continue;
+            }
+            let t0 = (local_hit - eff_breath - 0.06).max(0.05);
+            let t1 = (local_hit - eff_breath).max(t0 + 0.02);
+            let t2 = (local_hit - 0.04).max(t1 + 0.08);
+            let t3 = (local_hit + 0.04).min(bgm_span - 0.05);
+            if t3 <= t2 + 0.01 {
+                continue;
+            }
+            bgm.keyframes.push(Keyframe {
+                time_sec: r2(t0),
+                property: KeyframeProperty::VolumeDb,
+                value: 0.0,
+                easing: EasingKind::Linear,
+            });
+            bgm.keyframes.push(Keyframe {
+                time_sec: r2(t1),
+                property: KeyframeProperty::VolumeDb,
+                value: eff_drop,
+                easing: EasingKind::EaseIn,
+            });
+            bgm.keyframes.push(Keyframe {
+                time_sec: r2(t2),
+                property: KeyframeProperty::VolumeDb,
+                value: eff_drop,
+                easing: EasingKind::Linear,
+            });
+            bgm.keyframes.push(Keyframe {
+                time_sec: r2(t3),
+                property: KeyframeProperty::VolumeDb,
+                value: 0.0,
+                easing: EasingKind::EaseOut,
+            });
+            added_any = true;
+            items.push(MusicBreathDropItem {
+                bgm_id: bgm.id.clone(),
+                drop_start_sec: r2(bgm.start_sec + t1),
+                hit_sec: r2(hit_sec),
+                breath_sec: eff_breath,
+                drop_db: eff_drop,
+                reason: reason.clone(),
+            });
+        }
+        if added_any {
+            bgm.keyframes
+                .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+        }
+    }
+
+    MusicBreathReport {
+        bgm_clips_scanned,
+        dropouts_added: items.len(),
+        skipped_existing,
+        breath_sec: eff_breath,
+        drop_db: eff_drop,
+        items,
+    }
+}

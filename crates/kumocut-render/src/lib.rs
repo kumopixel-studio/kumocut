@@ -107,15 +107,17 @@ pub use shorts::{
 };
 pub use social::{
     AmbienceDuckClipItem, AmbienceDuckReport, AutoChapterItem, AutoChaptersReport,
-    AutoSfxPlacement, AutoSfxReport, BakedTextReport, ColdOpenHookReport, DialogueJCutItem,
-    DialogueJCutReport, FramingBarsReport, GifExportOptions, GifExportReport, PatternInterruptItem,
-    PatternInterruptReport, SmartTransitionPlacement, SmartTransitionReport, SpeechCutAdjustment,
-    SpeechCutAlignReport, StoryboardSheetReport, StoryboardShot, VisualProfileReport,
-    align_cuts_to_speech, apply_dialogue_j_cuts, apply_smart_transitions,
+    AutoSfxPlacement, AutoSfxReport, BakedTextReport, ColdOpenHookReport, DialogueCutSnapItem,
+    DialogueCutSnapReport, DialogueJCutItem, DialogueJCutReport, FramingBarsReport,
+    GifExportOptions, GifExportReport, MusicBreathDropItem, MusicBreathReport,
+    PatternInterruptItem, PatternInterruptReport, SmartTransitionPlacement, SmartTransitionReport,
+    SpeechCutAdjustment, SpeechCutAlignReport, StoryboardSheetReport, StoryboardShot,
+    VisualProfileReport, align_cuts_to_speech, apply_dialogue_j_cuts, apply_smart_transitions,
     apply_smart_transitions_with_l_cut, auto_generate_chapters, auto_sfx_project,
     build_cold_open_hook, detect_framing_bars, detect_media_baked_text,
     duck_clip_ambience_for_voiceover, export_animated_preview, export_project_storyboard,
-    export_project_storyboard_with_cover, inject_pattern_interrupts, probe_media_visual_profile,
+    export_project_storyboard_with_cover, inject_music_breath_dropouts, inject_pattern_interrupts,
+    probe_media_visual_profile, snap_dialogue_cuts_to_silence,
 };
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};
 pub use text_edit::{

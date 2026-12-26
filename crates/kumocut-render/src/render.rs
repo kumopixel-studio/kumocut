@@ -462,16 +462,18 @@ fn render_project_ffmpeg(
         }
     }
 
-    // 5b. Subtle lower-third gradient scrim behind Cinema bottom subtitles for bright foam/sky legibility
+    // 5b. Subtle lower-third gradient scrim behind graded bottom subtitles for bright road/foam/sky legibility
     let needs_cinema_scrim = project.cinema.is_some()
         && project.subtitle_track.iter().any(|s| {
-            s.style == SubtitleStyle::Cinema
-                && matches!(
-                    s.position,
-                    SubtitlePosition::Bottom
-                        | SubtitlePosition::BottomLeft
-                        | SubtitlePosition::BottomRight
-                )
+            matches!(
+                s.style,
+                SubtitleStyle::Cinema | SubtitleStyle::Default | SubtitleStyle::Punch
+            ) && matches!(
+                s.position,
+                SubtitlePosition::Bottom
+                    | SubtitlePosition::BottomLeft
+                    | SubtitlePosition::BottomRight
+            )
         });
     let scrim_input = if needs_cinema_scrim {
         let scrim_h = ((h as f64) * 0.22).round().max(32.0) as u32;

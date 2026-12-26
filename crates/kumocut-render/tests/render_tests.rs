@@ -7965,3 +7965,262 @@ fn v2077_auto_mix_j_cuts_rounded_pill_pause_space_and_color_highlight() {
     assert_eq!(segs[0].text, "开场先抛冲突");
     assert_eq!(segs[1].text, "镜头紧跟句子语义");
 }
+
+#[test]
+fn v2081_dialogue_silence_snap_music_breath_foreground_chroma_and_scrim() {
+    use kumocut_render::{
+        RenderOptions, analyze_audio_energy_with_spacing, inject_music_breath_dropouts,
+        render_project, select_best_clip_segment, snap_dialogue_cuts_to_silence,
+    };
+    use kumocut_timeline::{
+        CinemaLook, CinemaStyleConfig, FitMode, ProjectPreset, SubtitlePosition, SubtitleStyle,
+        TimelineProject,
+    };
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Dialogue silence-pause cut snapping ("不切字 · 气口对齐") snaps mid-burst cuts & stays idempotent
+    let talk_src = tmp.path().join("talk_bursts.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x222831:size=320x180:rate=24:duration=10.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=10.0",
+        "-af",
+        "volume='if(between(t,0,1.5)+between(t,2.5,4.8)+between(t,5.8,8.5),0.8,0)':eval=frame",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-y",
+        talk_src.to_str().unwrap(),
+    ]);
+    let mut sp = TimelineProject::new_with_preset("v2081_snap", ProjectPreset::ShortDrama9x16);
+    sp.add_video_clip(
+        talk_src.to_string_lossy().to_string(),
+        2.7,
+        5.1,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    sp.add_video_clip(
+        talk_src.to_string_lossy().to_string(),
+        5.6,
+        8.2,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let r1 = snap_dialogue_cuts_to_silence(&mut sp, -34.0, 0.18, 0.90).unwrap();
+    assert!(
+        r1.clips_snapped >= 1,
+        "expected snap on mid-burst cuts: {r1:?}"
+    );
+    assert!(
+        sp.video_track[0].in_sec < 2.6,
+        "expected clip 0 in_sec snapped back into silence [1.5..2.5]: {:?}",
+        sp.video_track[0]
+    );
+    assert!(
+        sp.video_track[0].out_sec < 5.6,
+        "expected non-overlapping sibling bound: {:?}",
+        sp.video_track
+    );
+    assert!(
+        sp.video_track[0].out_sec + 0.10 <= sp.video_track[1].in_sec,
+        "siblings must not overlap: {:?}",
+        sp.video_track
+    );
+    let r2 = snap_dialogue_cuts_to_silence(&mut sp, -34.0, 0.18, 0.90).unwrap();
+    assert_eq!(
+        r2.clips_snapped, 0,
+        "expected idempotent second snap: {r2:?}"
+    );
+
+    // 2. Music breath dropouts ("音乐抽离") inject idempotent keyframes & attenuate rendered RMS >= 10 dB
+    let bgm_wav = tmp.path().join("bgm_steady.wav");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=220:sample_rate=48000:duration=8.0",
+        "-ac",
+        "2",
+        "-y",
+        bgm_wav.to_str().unwrap(),
+    ]);
+    let mut bp = TimelineProject::new_with_preset("v2081_breath", ProjectPreset::Landscape16x9);
+    bp.canvas.width = 320;
+    bp.canvas.height = 180;
+    bp.add_video_clip(
+        talk_src.to_string_lossy().to_string(),
+        0.0,
+        4.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    bp.add_video_clip(
+        talk_src.to_string_lossy().to_string(),
+        4.0,
+        8.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    bp.add_bgm(
+        bgm_wav.to_string_lossy().as_ref(),
+        0.0,
+        Some(8.0),
+        -10.0,
+        true,
+        0.05,
+        0.05,
+        None,
+    )
+    .unwrap();
+    let b1 = inject_music_breath_dropouts(&mut bp, 0.50, -26.0, 2);
+    assert_eq!(b1.dropouts_added, 1, "expected 1 pre-cut dropout: {b1:?}");
+    assert_eq!(bp.bgm_track[0].keyframes.len(), 4);
+    let b2 = inject_music_breath_dropouts(&mut bp, 0.50, -26.0, 2);
+    assert_eq!(
+        b2.dropouts_added, 0,
+        "expected idempotent second call: {b2:?}"
+    );
+    assert_eq!(b2.skipped_existing, 1);
+
+    let breath_mp4 = tmp.path().join("v2081_breath_out.mp4");
+    render_project(&bp, &RenderOptions::new(&breath_mp4)).unwrap();
+    let energy = analyze_audio_energy_with_spacing(&breath_mp4, 0.1, 4, 1.0).unwrap();
+    let avg_in = |s: f64, e: f64| -> f64 {
+        let vals: Vec<f64> = energy
+            .curve
+            .iter()
+            .filter(|pt| pt.time_sec >= s && pt.time_sec <= e && pt.rms_db.is_finite())
+            .map(|pt| pt.rms_db)
+            .collect();
+        vals.iter().sum::<f64>() / vals.len().max(1) as f64
+    };
+    let surround_db = avg_in(1.5, 2.8);
+    let drop_db_meas = avg_in(
+        b1.items[0].drop_start_sec + 0.05,
+        b1.items[0].hit_sec - 0.06,
+    );
+    assert!(
+        surround_db - drop_db_meas >= 10.0,
+        "expected >= 10 dB music breath attenuation, surround={surround_db:.1} drop={drop_db_meas:.1}"
+    );
+
+    // 3. Upper-sky chroma guard: vivid orange foreground outscores vivid blue sky over gray concrete
+    let sky_vs_fg = tmp.path().join("sky_vs_fg.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x888888:size=320x180:rate=24:duration=12.0",
+        "-vf",
+        "drawbox=x=0:y=0:w=320:h=58:color=0x0088FF:t=fill:enable='lt(t,6.0)',drawbox=x=110:y=80:w=100:h=80:color=0xFF7700:t=fill:enable='gte(t,6.0)'",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        sky_vs_fg.to_str().unwrap(),
+    ]);
+    let hl = select_best_clip_segment(&sky_vs_fg, 2.0, 5, false).unwrap();
+    assert!(
+        hl.best.start_sec >= 5.0,
+        "expected orange foreground window (>=5s) to beat blue sky window, got best={:?}",
+        hl.best
+    );
+
+    // 4. Glare-aware lower-third scrim darkens bottom behind graded Punch subtitles on bright white frame
+    let white_src = tmp.path().join("white_glare.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0xF5F5F5:size=320x180:rate=24:duration=2.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        white_src.to_str().unwrap(),
+    ]);
+    let mut gp = TimelineProject::new_with_preset("v2081_scrim", ProjectPreset::Landscape16x9);
+    gp.canvas.width = 320;
+    gp.canvas.height = 180;
+    gp.cinema = Some(CinemaStyleConfig {
+        look: CinemaLook::None,
+        vignette_strength: 0.0,
+        film_grain: 0.0,
+        letterbox_ratio: None,
+    });
+    gp.add_video_clip(
+        white_src.to_string_lossy().to_string(),
+        0.0,
+        2.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    gp.add_subtitle(
+        0.1,
+        1.9,
+        "高光字幕清晰",
+        SubtitleStyle::Punch,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    let scrim_mp4 = tmp.path().join("v2081_scrim_out.mp4");
+    render_project(&gp, &RenderOptions::new(&scrim_mp4)).unwrap();
+    let frame_out = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-ss",
+            "0.8",
+            "-i",
+            scrim_mp4.to_str().unwrap(),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .output()
+        .expect("ffmpeg dump");
+    assert!(frame_out.status.success() && frame_out.stdout.len() >= 320 * 180 * 3);
+    let buf = &frame_out.stdout[..320 * 180 * 3];
+    let luma_at = |x: usize, y: usize| -> u32 {
+        let off = (y * 320 + x) * 3;
+        (buf[off] as u32 + buf[off + 1] as u32 + buf[off + 2] as u32) / 3
+    };
+    let top_luma = luma_at(16, 15);
+    let bot_luma = luma_at(16, 174);
+    assert!(
+        top_luma > bot_luma + 20,
+        "expected graded Punch bottom scrim to darken bottom (top={top_luma}, bot={bot_luma})"
+    );
+}

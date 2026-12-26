@@ -1100,6 +1100,10 @@ pub fn director_auto_edit(
         }
     }
 
+    if opts.genre == DirectorGenre::ShortDrama && vo_dur_opt.is_none() {
+        let _ = crate::social::snap_dialogue_cuts_to_silence(&mut project, -34.0, 0.18, 0.90);
+    }
+
     let total_dur = project.total_duration_sec();
 
     // 4. Add genre-native graphics, AudioVisualizer, subtle film effects & closing fade-out
@@ -1647,11 +1651,116 @@ pub fn director_auto_edit(
             }
         }
         kumocut_timeline::normalize_subtitles(&mut project, 0.02, 0.0);
+    } else if opts.genre == DirectorGenre::ShortDrama && vo_segments.is_empty() {
+        let mut asr_cache: std::collections::HashMap<String, Option<crate::asr::AsrTranscript>> =
+            std::collections::HashMap::new();
+        for clip in &project.video_track {
+            if clip.mute || clip.volume <= 0.05 || asr_cache.contains_key(&clip.source) {
+                continue;
+            }
+            let src_dur = probed
+                .iter()
+                .find(|(p, _)| p.to_string_lossy() == clip.source)
+                .map(|(_, info)| info.duration_sec)
+                .unwrap_or(0.0);
+            let tr = if src_dur > 0.25 && src_dur <= 300.0 {
+                crate::shorts::try_auto_transcribe_for_shorts(Path::new(&clip.source), "auto", "zh")
+            } else {
+                None
+            };
+            asr_cache.insert(clip.source.clone(), tr);
+        }
+
+        let spans = project.inspect().video_clips;
+        let clip_metas: Vec<(String, f64, f64, f64, bool, f32)> = project
+            .video_track
+            .iter()
+            .map(|c| {
+                (
+                    c.source.clone(),
+                    c.in_sec,
+                    c.out_sec,
+                    c.effective_speed().max(0.1),
+                    c.mute,
+                    c.volume,
+                )
+            })
+            .collect();
+        let mut added_any = false;
+        for (ci, (src, clip_in, clip_out, clip_speed, mute, vol)) in
+            clip_metas.into_iter().enumerate()
+        {
+            if mute || vol <= 0.05 {
+                continue;
+            }
+            let Some(Some(tr)) = asr_cache.get(&src) else {
+                continue;
+            };
+            let Some(span) = spans.get(ci) else {
+                continue;
+            };
+            for seg in &tr.segments {
+                let clean = seg.text.trim();
+                let non_ws_chars = clean.chars().filter(|c| !c.is_whitespace()).count();
+                let is_bracket_noise = (clean.starts_with('[') && clean.ends_with(']'))
+                    || (clean.starts_with('(') && clean.ends_with(')'))
+                    || (clean.starts_with('（') && clean.ends_with('）'));
+                if non_ws_chars < 2 || is_bracket_noise {
+                    continue;
+                }
+                let seg_dur = (seg.end_sec - seg.start_sec).max(0.01);
+                let ov_start = seg.start_sec.max(clip_in);
+                let ov_end = seg.end_sec.min(clip_out);
+                let ov = ov_end - ov_start;
+                if ov < 0.25 || ov < seg_dur * 0.45 {
+                    continue;
+                }
+                let tl_start =
+                    (span.timeline_start_sec + (ov_start - clip_in) / clip_speed).max(0.0);
+                let tl_end = (span.timeline_start_sec + (ov_end - clip_in) / clip_speed)
+                    .min(total_dur - 0.12);
+                if tl_end <= tl_start + 0.25 {
+                    continue;
+                }
+                let parts = split_chinese_clauses(clean, 13);
+                let total_chars: usize = parts.iter().map(|s| s.chars().count().max(1)).sum();
+                let mut cursor = tl_start;
+                let span_d = (tl_end - tl_start).max(0.3);
+                for part in parts {
+                    let frac = part.chars().count().max(1) as f64 / total_chars.max(1) as f64;
+                    let piece_dur = (span_d * frac).max(0.45);
+                    let end_t = (cursor + piece_dur - 0.03).min(tl_end);
+                    if end_t > cursor + 0.20 {
+                        let _ = project.add_subtitle(
+                            (cursor * 100.0).round() / 100.0,
+                            (end_t * 100.0).round() / 100.0,
+                            part,
+                            SubtitleStyle::Punch,
+                            SubtitlePosition::Bottom,
+                        );
+                        if let Some(last) = project.subtitle_track.last_mut() {
+                            last.animation = SubtitleAnimation::KaraokePop;
+                            last.source = kumocut_timeline::SubtitleSource::LiveDialogue;
+                        }
+                        added_any = true;
+                    }
+                    cursor += piece_dur;
+                }
+            }
+        }
+        if added_any {
+            kumocut_timeline::normalize_subtitles(&mut project, 0.02, 0.0);
+        }
     }
 
     // 6. Background Music + automatic MainDialogue sidechain ducking
     if let Some(bgm_p) = &opts.bgm_path {
-        let bgm_db = if vo_dur_opt.is_some() { -18.5 } else { -12.0 };
+        let has_dialogue = vo_dur_opt.is_some()
+            || project
+                .video_track
+                .iter()
+                .any(|c| !c.mute && c.volume > 0.05);
+        let bgm_db = if has_dialogue { -18.5 } else { -12.0 };
         let bgm_id = project
             .add_bgm(
                 bgm_p.to_string_lossy().as_ref(),
@@ -1667,7 +1776,7 @@ pub fn director_auto_edit(
         if opts.bgm_source_in_sec > 0.0 {
             let _ = project.set_bgm_source_in(&bgm_id, opts.bgm_source_in_sec.max(0.0));
         }
-        if vo_dur_opt.is_some() {
+        if has_dialogue {
             let _ = project.add_ducking(DuckingParams {
                 target_bgm_id: Some(bgm_id),
                 sidechain_source: SidechainSource::MainDialogue,

@@ -169,19 +169,32 @@ fn frame_metrics(rgb: &[u8]) -> (f64, f64, f64, f64, Vec<f64>) {
     let mut luma = Vec::with_capacity(n);
     let mut sum = 0.0_f64;
     let mut chroma_sum = 0.0_f64;
-    for i in 0..n {
-        let r = rgb[i * 3] as f64;
-        let g = rgb[i * 3 + 1] as f64;
-        let b = rgb[i * 3 + 2] as f64;
-        let y = 0.299 * r + 0.587 * g + 0.114 * b;
-        luma.push(y);
-        sum += y;
-        let cmax = r.max(g).max(b);
-        let cmin = r.min(g).min(b);
-        chroma_sum += (cmax - cmin) / 255.0;
+    let mut fg_cnt = 0_usize;
+    let fg_y0 = HL_H * 35 / 100;
+    let fg_y1 = HL_H * 95 / 100;
+    let fg_x0 = HL_W * 15 / 100;
+    let fg_x1 = HL_W * 85 / 100;
+    for py in 0..HL_H {
+        let in_y = py >= fg_y0 && py < fg_y1;
+        let row = py * HL_W;
+        for px in 0..HL_W {
+            let i = row + px;
+            let r = rgb[i * 3] as f64;
+            let g = rgb[i * 3 + 1] as f64;
+            let b = rgb[i * 3 + 2] as f64;
+            let y = 0.299 * r + 0.587 * g + 0.114 * b;
+            luma.push(y);
+            sum += y;
+            if in_y && px >= fg_x0 && px < fg_x1 {
+                let cmax = r.max(g).max(b);
+                let cmin = r.min(g).min(b);
+                chroma_sum += (cmax - cmin) / 255.0;
+                fg_cnt += 1;
+            }
+        }
     }
     let mean = sum / n.max(1) as f64;
-    let color_richness = chroma_sum / n.max(1) as f64;
+    let color_richness = chroma_sum / fg_cnt.max(1) as f64;
     let var = luma.iter().map(|y| (y - mean) * (y - mean)).sum::<f64>() / n.max(1) as f64;
     let contrast = var.sqrt();
 
