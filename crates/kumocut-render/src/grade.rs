@@ -1058,3 +1058,126 @@ pub fn auto_balance_audio_mix(
         fixes_applied,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishReadinessReport {
+    pub genre: Option<String>,
+    pub grade: String,
+    pub publish_ready: bool,
+    pub overall_score_0_100: u32,
+    pub gate_score_0_100: u32,
+    pub pacing_score_0_100: u32,
+    pub mix_score_0_100: u32,
+    pub readability_score_0_100: u32,
+    pub integrated_lufs: Option<f64>,
+    pub true_peak_dbtp: Option<f64>,
+    pub target_lufs: f64,
+    pub blocking_issues: Vec<String>,
+    pub recommendations: Vec<String>,
+}
+
+/// 4-pillar pre-publish readiness scorecard combining Quality Gate, Retention Pacing,
+/// Audio Mix Balance (EBU R128), and Subtitle Readability/Safe-Zones into a single S/A/B/C grade.
+pub fn audit_publish_readiness(
+    project: &TimelineProject,
+    rendered_video: Option<&Path>,
+    genre: Option<DirectorGenre>,
+) -> Result<PublishReadinessReport, RenderError> {
+    let gate = evaluate_quality_gate(project, rendered_video, 0)?;
+    let pacing = crate::audit::audit_retention_pacing(project, 4.5);
+    let mix = crate::audit::audit_audio_mix_balance(project, rendered_video, genre)?;
+    let rd_opt = if !project.subtitle_track.is_empty() {
+        crate::audit::audit_subtitle_readability(project, 2).ok()
+    } else {
+        None
+    };
+
+    let readability_score = rd_opt
+        .as_ref()
+        .map(|rd| {
+            let pen = rd.bright_count * 15
+                + rd.high_glare_count * 10
+                + rd.vertical_safe_zone_warnings.len() * 10;
+            100_u32.saturating_sub(pen as u32)
+        })
+        .unwrap_or(100);
+
+    let raw = (gate.score_0_100 * 35
+        + pacing.retention_score_0_100 * 20
+        + mix.mix_score_0_100 * 30
+        + readability_score * 15)
+        / 100;
+    let min_pillar = gate
+        .score_0_100
+        .min(pacing.retention_score_0_100)
+        .min(mix.mix_score_0_100)
+        .min(readability_score);
+    let overall_score_0_100 = raw.min(min_pillar.saturating_add(10));
+
+    let grade = if overall_score_0_100 == 100 && min_pillar == 100 {
+        "S"
+    } else if overall_score_0_100 >= 90 {
+        "A"
+    } else if overall_score_0_100 >= 75 {
+        "B"
+    } else {
+        "C"
+    }
+    .to_string();
+
+    let publish_ready = gate.error_count == 0
+        && gate.score_0_100 >= 95
+        && pacing.retention_score_0_100 >= 90
+        && mix.mix_score_0_100 >= 90
+        && readability_score >= 90;
+
+    let mut blocking_issues = Vec::new();
+    let push_dedup = |dst: &mut Vec<String>, s: String| {
+        if !s.is_empty() && !dst.contains(&s) {
+            dst.push(s);
+        }
+    };
+    for s in gate.blocking_errors {
+        push_dedup(&mut blocking_issues, s);
+    }
+    for s in gate.warnings {
+        push_dedup(&mut blocking_issues, s);
+    }
+    for s in mix.warnings {
+        push_dedup(&mut blocking_issues, s);
+    }
+    if let Some(ref rd) = rd_opt {
+        for s in &rd.vertical_safe_zone_warnings {
+            push_dedup(&mut blocking_issues, s.clone());
+        }
+    }
+
+    let mut recommendations = Vec::new();
+    for s in gate.suggestions {
+        push_dedup(&mut recommendations, s);
+    }
+    for s in mix.suggestions {
+        push_dedup(&mut recommendations, s);
+    }
+    for s in pacing.hook_notes {
+        if !pacing.hook_ready {
+            push_dedup(&mut recommendations, s);
+        }
+    }
+
+    Ok(PublishReadinessReport {
+        genre: genre.map(|g| g.as_str().to_string()),
+        grade,
+        publish_ready,
+        overall_score_0_100,
+        gate_score_0_100: gate.score_0_100,
+        pacing_score_0_100: pacing.retention_score_0_100,
+        mix_score_0_100: mix.mix_score_0_100,
+        readability_score_0_100: readability_score,
+        integrated_lufs: mix.integrated_lufs,
+        true_peak_dbtp: mix.true_peak_dbtp,
+        target_lufs: mix.target_lufs,
+        blocking_issues,
+        recommendations,
+    })
+}

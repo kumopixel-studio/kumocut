@@ -2801,18 +2801,21 @@ fn append_audio_mix_and_ducking(
 
     let loudnorm_seg = match target_lufs {
         Some(lufs) if lufs.is_finite() => {
-            format!(",loudnorm=I={:.1}:TP=-1.5:LRA=11", lufs.clamp(-24.0, -8.0))
+            format!(
+                ",acompressor=threshold=-18dB:ratio=3:attack=5:release=80:knee=4:makeup=1,loudnorm=I={:.1}:TP=-1.8:LRA=8",
+                lufs.clamp(-24.0, -8.0)
+            )
         }
         _ => String::new(),
     };
     if mix_inputs.len() == 1 {
         filter_parts.push(format!(
-            "{}atrim=0:{total_dur:.4}{loudnorm_seg},alimiter=limit=0.86:attack=5:release=60:level=disabled[aout]",
+            "{}atrim=0:{total_dur:.4}{loudnorm_seg},alimiter=limit=0.80:attack=5:release=60:level=disabled[aout]",
             mix_inputs[0]
         ));
     } else {
         filter_parts.push(format!(
-            "{}amix=inputs={}:duration=first:dropout_transition=0:normalize=0,atrim=0:{total_dur:.4}{loudnorm_seg},alimiter=limit=0.86:attack=5:release=60:level=disabled[aout]",
+            "{}amix=inputs={}:duration=first:dropout_transition=0:normalize=0,atrim=0:{total_dur:.4}{loudnorm_seg},alimiter=limit=0.80:attack=5:release=60:level=disabled[aout]",
             mix_inputs.join(""),
             mix_inputs.len()
         ));

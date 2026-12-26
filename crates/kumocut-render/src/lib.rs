@@ -50,9 +50,10 @@ pub use broll::{
     MultiAspectExportReport, export_multi_aspect, extract_bilingual_terms, match_broll_to_script,
 };
 pub use director::{
-    DirectorAutoEditOptions, DirectorAutoEditReport, DirectorGenre, DirectorPolishReport,
-    DirectorReviewPackReport, MediaLibraryEntry, MediaLibraryReport, analyze_media_library,
-    director_auto_edit, director_polish, director_review_pack,
+    DirectorAutoEditOptions, DirectorAutoEditReport, DirectorGenre, DirectorMasterFinishReport,
+    DirectorPolishReport, DirectorReviewPackReport, MediaLibraryEntry, MediaLibraryReport,
+    analyze_media_library, director_auto_edit, director_master_finish, director_polish,
+    director_review_pack,
 };
 pub use docu::{
     DocuAuditIssue, DocuAuditReport, DocuBundleReport, GapPlanReport, NarrationGap,
@@ -69,11 +70,11 @@ pub use ffmpeg::{
 };
 pub use grade::{
     AutoFixReport, AutoGradeClipResult, AutoGradeReport, AutoMixBalanceReport, BrandKitOptions,
-    BrandKitReport, CinemaLookReport, OverlayAdjustment, OverlayCollisionReport, QualityGateReport,
-    SafeZoneAdjustment, SafeZoneFixReport, apply_brand_kit, apply_genre_cinema_look,
-    auto_balance_audio_mix, auto_fix_quality_gate, auto_grade_project,
-    clamp_tracks_to_timeline_duration, evaluate_quality_gate, fix_vertical_safe_zones,
-    resolve_vector_overlay_collisions,
+    BrandKitReport, CinemaLookReport, OverlayAdjustment, OverlayCollisionReport,
+    PublishReadinessReport, QualityGateReport, SafeZoneAdjustment, SafeZoneFixReport,
+    apply_brand_kit, apply_genre_cinema_look, audit_publish_readiness, auto_balance_audio_mix,
+    auto_fix_quality_gate, auto_grade_project, clamp_tracks_to_timeline_duration,
+    evaluate_quality_gate, fix_vertical_safe_zones, resolve_vector_overlay_collisions,
 };
 pub use highlight::{
     HighlightSelectionReport, HighlightWindow, ShotSimilarityReport, compare_media_shots,

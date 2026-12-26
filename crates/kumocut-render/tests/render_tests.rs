@@ -9044,3 +9044,257 @@ fn v2093_auto_target_lufs_vector_sfx_pacing_curve_and_drama_continuity() {
         }
     }
 }
+
+#[test]
+fn v2097_master_finish_publish_readiness_short_final_act_and_vo_breath() {
+    use kumocut_render::{
+        DirectorAutoEditOptions, DirectorGenre, audit_publish_readiness, director_auto_edit,
+        director_master_finish, shape_pacing_curve,
+    };
+    use kumocut_timeline::{
+        AudioBedKind, AudioBedParams, ClipMotion, EffectKind, KeyframeProperty,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    // Create 3 × 12s distinct 3-scene clips + 1 SHORT 6.5s 2-scene final-act clip
+    let long_specs = [
+        ("act0.mp4", "0xB02222", "0xE06020", "0x701840", "330"),
+        ("act1.mp4", "0x1C48B0", "0x1890A8", "0x2A2078", "440"),
+        ("act2.mp4", "0x1E7838", "0x789820", "0x105050", "550"),
+    ];
+    let mut clips = Vec::new();
+    for (name, c0, c1, c2, freq) in long_specs {
+        let p = tmp.path().join(name);
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={c0}:size=320x180:rate=24:duration=4.0"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={c1}:size=320x180:rate=24:duration=4.0"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={c2}:size=320x180:rate=24:duration=4.0"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency={freq}:duration=12.0"),
+            "-filter_complex",
+            "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-map",
+            "3:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+        clips.push(p);
+    }
+    let short_last = tmp.path().join("act3_short.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x8830B0:size=320x180:rate=24:duration=3.25",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0xD89020:size=320x180:rate=24:duration=3.25",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=660:duration=6.5",
+        "-filter_complex",
+        "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-map",
+        "2:a",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        short_last.to_str().unwrap(),
+    ]);
+    clips.push(short_last);
+
+    let bgm = tmp.path().join("bgm.wav");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=220:duration=20.0,volume=0.45",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-y",
+        bgm.to_str().unwrap(),
+    ]);
+
+    // 1. HypeMontage with short 6.5s final act -> strict forward chronology + Master Finish + Grade S
+    let (mut hp, _) = director_auto_edit(&DirectorAutoEditOptions {
+        project_name: "v2097_hype".to_string(),
+        genre: DirectorGenre::HypeMontage,
+        media_paths: clips.clone(),
+        media_descriptions: Vec::new(),
+        voice_text: None,
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: Some(bgm.clone()),
+        bgm_source_in_sec: 0.0,
+        title: Some("MILESTONE 100".to_string()),
+        subtitle_author: None,
+        chapters: Vec::new(),
+        quote_highlight: None,
+        target_duration_sec: Some(18.0),
+        work_dir: tmp.path().join("hype_w"),
+        allow_offline_tts: false,
+    })
+    .unwrap();
+    let indices: Vec<usize> = hp
+        .video_track
+        .iter()
+        .map(|c| {
+            clips
+                .iter()
+                .position(|p| p.to_string_lossy() == c.source)
+                .unwrap()
+        })
+        .collect();
+    for w in indices.windows(2) {
+        assert!(
+            w[1] >= w[0],
+            "expected NO backward bounce on short final act, got {indices:?}"
+        );
+    }
+
+    let sfx_dir = tmp.path().join("master_sfx");
+    let mf1 = director_master_finish(&mut hp, DirectorGenre::HypeMontage, &sfx_dir).unwrap();
+    assert_eq!(mf1.after_gate_score, 100, "{mf1:?}");
+    assert_eq!(mf1.after_pacing_score, 100, "{mf1:?}");
+    assert_eq!(mf1.after_mix_score, 100, "{mf1:?}");
+    let mf2 = director_master_finish(&mut hp, DirectorGenre::HypeMontage, &sfx_dir).unwrap();
+    assert_eq!(mf2.climax_stings_added, 0, "must be idempotent: {mf2:?}");
+    assert_eq!(mf2.speed_ramps_applied, 0, "must be idempotent: {mf2:?}");
+    assert_eq!(mf2.vector_sfx_added, 0, "must be idempotent: {mf2:?}");
+
+    hp.canvas.width = 320;
+    hp.canvas.height = 180;
+    let out_mp4 = tmp.path().join("v2097_hype.mp4");
+    render_project(&hp, &RenderOptions::new(&out_mp4)).unwrap();
+    let ready =
+        audit_publish_readiness(&hp, Some(&out_mp4), Some(DirectorGenre::HypeMontage)).unwrap();
+    assert_eq!(ready.grade, "S", "{ready:?}");
+    assert!(ready.publish_ready, "{ready:?}");
+    assert_eq!(ready.overall_score_0_100, 100, "{ready:?}");
+
+    // 2. ShortDrama cliffhanger heartbeat + crisp <= 0.70s FadeOut (idempotent)
+    let mut sp = TimelineProject::new_with_preset("v2097_sd", ProjectPreset::ShortDrama9x16);
+    sp.add_video_clip(
+        clips[0].to_string_lossy().to_string(),
+        0.0,
+        4.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    sp.add_video_clip(
+        clips[1].to_string_lossy().to_string(),
+        0.0,
+        4.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    sp.add_effect(EffectKind::FadeOut { duration_sec: 1.2 }, 6.8)
+        .unwrap();
+    let sm1 = director_master_finish(&mut sp, DirectorGenre::ShortDrama, &sfx_dir).unwrap();
+    assert!(sm1.cliffhanger_heartbeat_added, "{sm1:?}");
+    let fo_dur = sp
+        .effects
+        .iter()
+        .find_map(|f| match f.kind {
+            EffectKind::FadeOut { duration_sec } => Some(duration_sec),
+            _ => None,
+        })
+        .unwrap();
+    assert!(
+        fo_dur <= 0.70,
+        "expected crisp cliffhanger fade, got {fo_dur}"
+    );
+    let sm2 = director_master_finish(&mut sp, DirectorGenre::ShortDrama, &sfx_dir).unwrap();
+    assert!(
+        !sm2.cliffhanger_heartbeat_added,
+        "heartbeat must be idempotent: {sm2:?}"
+    );
+
+    // 3. VO pacing-curve scale breath pulse on pre-animated clips (0.00s drift)
+    let mut vop = TimelineProject::new_with_preset("v2097_vo_breath", ProjectPreset::Landscape16x9);
+    for c in &clips {
+        let cid = vop
+            .add_video_clip(
+                c.to_string_lossy().to_string(),
+                0.0,
+                3.2,
+                0.0,
+                true,
+                FitMode::Cover,
+            )
+            .unwrap();
+        vop.video_track
+            .iter_mut()
+            .find(|v| v.id == cid)
+            .unwrap()
+            .motion = ClipMotion::SlowZoomIn;
+    }
+    vop.add_audio_bed(AudioBedParams {
+        source: bgm.to_string_lossy().to_string(),
+        kind: AudioBedKind::Voiceover,
+        start_sec: 0.0,
+        end_sec: Some(12.8),
+        source_in_sec: 0.0,
+        volume_db: 0.0,
+        loop_audio: false,
+        fade_in_sec: 0.0,
+        fade_out_sec: 0.0,
+        voice_polish: false,
+        voice_preset: kumocut_timeline::VoicePolishPreset::BroadcastWarm,
+    })
+    .unwrap();
+    let vrep = shape_pacing_curve(&mut vop, "wave").unwrap();
+    assert!(vrep.clips_adjusted >= 1, "{vrep:?}");
+    assert!(
+        vrep.items.iter().any(|it| it.phase == "vo_scale_breath"),
+        "{vrep:?}"
+    );
+    assert!(
+        (vrep.total_duration_after_sec - vrep.total_duration_before_sec).abs() < 1e-6,
+        "{vrep:?}"
+    );
+    assert!(vop.video_track.iter().any(|c| {
+        c.keyframes
+            .iter()
+            .any(|k| k.property == KeyframeProperty::Scale)
+    }));
+}

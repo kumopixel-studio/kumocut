@@ -710,6 +710,7 @@ pub fn director_auto_edit(
         };
         // Skip stationary/tripod sources that have no remaining perceptually distinct shots.
         let mut held_final: Option<(usize, f64, f64, f64)> = None;
+        let mut end_final_act = false;
         if !used_windows[chosen_idx].is_empty() && probed.len() >= 2 {
             let has_vis_cand = |si: usize,
                                 hl_c: &mut [Option<
@@ -911,8 +912,14 @@ pub fn director_auto_edit(
                             }
                         }
                     }
-                    if !held
-                        && let Some(alt) = pick_least_used_alt(
+                    if !held {
+                        if chosen_idx + 1 == probed.len()
+                            && max_unused_gap(chosen_idx, req_div).is_none()
+                            && slot_rem <= 5.5
+                            && cur_t >= target_dur * 0.70
+                        {
+                            end_final_act = true;
+                        } else if let Some(alt) = pick_least_used_alt(
                             req_div,
                             chosen_idx,
                             true,
@@ -927,9 +934,9 @@ pub fn director_auto_edit(
                                 &used_windows,
                                 &mut hl_cache,
                             )
-                        })
-                    {
-                        chosen_idx = alt;
+                        }) {
+                            chosen_idx = alt;
+                        }
                     }
                 }
             } else if !keep_semantic
@@ -952,8 +959,9 @@ pub fn director_auto_edit(
             }
             // Tier 2: if chosen source has no unused temporal gap >= tentative_len,
             // switch to whichever other source has the largest remaining temporal headroom.
-            let chosen_exhausted =
-                held_final.is_none() && max_unused_gap(chosen_idx, tentative_len).is_none();
+            let chosen_exhausted = !end_final_act
+                && held_final.is_none()
+                && max_unused_gap(chosen_idx, tentative_len).is_none();
             let chosen_vis_ok = has_vis_cand(chosen_idx, &mut hl_cache);
             if chosen_exhausted {
                 let fwd_best = if chronological_montage {
@@ -1066,6 +1074,9 @@ pub fn director_auto_edit(
                     }
                 }
             }
+        }
+        if end_final_act {
+            break;
         }
         if let Some((h_idx, h_in, h_out, added)) = held_final {
             if let Some(last_w) = used_windows[h_idx].last_mut() {
@@ -2109,7 +2120,11 @@ pub fn director_auto_edit(
         }
     }
     if total_dur >= 2.0 {
-        let fo_d = (1.1_f64).min(total_dur * 0.22);
+        let fo_d = if opts.genre == DirectorGenre::ShortDrama {
+            0.65_f64.min(total_dur * 0.15)
+        } else {
+            (1.1_f64).min(total_dur * 0.22)
+        };
         let _ = project.add_effect(
             EffectKind::FadeOut { duration_sec: fo_d },
             (total_dur - fo_d).max(0.0),
@@ -2321,4 +2336,244 @@ pub fn director_review_pack(
     )?;
 
     Ok(report)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DirectorMasterFinishReport {
+    pub genre: String,
+    pub before_gate_score: u32,
+    pub after_gate_score: u32,
+    pub after_pacing_score: u32,
+    pub after_mix_score: u32,
+    pub subtitles_emphasized: usize,
+    pub vector_sfx_added: usize,
+    pub climax_stings_added: usize,
+    pub speed_ramps_applied: usize,
+    pub pacing_clips_adjusted: usize,
+    pub j_cuts_applied: usize,
+    pub cliffhanger_heartbeat_added: bool,
+    pub safe_zones_adjusted: usize,
+    pub gate_fixes_applied: usize,
+    pub target_lufs: Option<f64>,
+    pub steps_applied: Vec<String>,
+}
+
+/// 1-click idempotent full-pipeline Master Finish orchestrating keyword emphasis, safe-zone
+/// de-confliction, genre-native J-cuts/curves/speed-ramps/vector-foley/climax-stings,
+/// cliffhanger heartbeat tension (ShortDrama), audio mix balancing, and Quality Gate self-healing.
+pub fn director_master_finish(
+    project: &mut TimelineProject,
+    genre: DirectorGenre,
+    sfx_dir: &Path,
+) -> Result<DirectorMasterFinishReport, RenderError> {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let before_gate_score = crate::grade::evaluate_quality_gate(project, None, 0)?.score_0_100;
+    let mut steps_applied = Vec::new();
+    let mut subtitles_emphasized = 0_usize;
+    let mut safe_zones_adjusted = 0_usize;
+    let mut j_cuts_applied = 0_usize;
+    let vector_sfx_added;
+    let mut climax_stings_added = 0_usize;
+    let mut speed_ramps_applied = 0_usize;
+    let mut pacing_clips_adjusted = 0_usize;
+    let mut cliffhanger_heartbeat_added = false;
+
+    // 1. Subtitle keyword emphasis
+    if !project.subtitle_track.is_empty() {
+        let er = crate::social::emphasize_subtitle_keywords(project, genre, &[]);
+        subtitles_emphasized = er.emphasized_count;
+        if subtitles_emphasized > 0 {
+            steps_applied.push(format!(
+                "emphasized {subtitles_emphasized} subtitle keyword(s)"
+            ));
+        }
+    }
+
+    // 2. Safe zones & overlay collision heal
+    if !project.vector_overlays.is_empty() {
+        let sz = crate::grade::fix_vertical_safe_zones(project);
+        safe_zones_adjusted = sz.safe_zone_moved + sz.collisions_resolved;
+        if safe_zones_adjusted > 0 {
+            steps_applied.push(format!(
+                "adjusted {safe_zones_adjusted} overlay safe zone(s)"
+            ));
+        }
+    }
+
+    // 3. Genre-native craft stack (spot vector SFX BEFORE climax stings so climax frames stay unlocked)
+    match genre {
+        DirectorGenre::ShortDrama => {
+            if project.video_track.len() >= 2
+                && project
+                    .video_track
+                    .iter()
+                    .any(|c| !c.mute && c.volume > 0.05)
+            {
+                let jr = crate::social::apply_dialogue_j_cuts(project, Some(0.35), genre);
+                j_cuts_applied = jr.j_cuts_applied;
+                if j_cuts_applied > 0 {
+                    steps_applied.push(format!("applied {j_cuts_applied} dialogue J-cut(s)"));
+                }
+            }
+            let vr = crate::social::spot_vector_sfx(project, sfx_dir, None, 0.8)?;
+            vector_sfx_added = vr.sfx_added;
+            if vector_sfx_added > 0 {
+                steps_applied.push(format!("spotted {vector_sfx_added} tactile vector SFX"));
+            }
+            let sr = crate::social::inject_climax_stings(project, sfx_dir, genre, 2, true)?;
+            climax_stings_added = sr.stings_added;
+            if climax_stings_added > 0 {
+                steps_applied.push(format!("injected {climax_stings_added} climax sting(s)"));
+            }
+            let total_dur = project.total_duration_sec();
+            if total_dur >= 6.0
+                && !project
+                    .sfx_track
+                    .iter()
+                    .any(|s| s.source.contains("sfx_cinema_heartbeat"))
+            {
+                fs::create_dir_all(sfx_dir)?;
+                let hb_path = sfx_dir.join("sfx_cinema_heartbeat.wav");
+                if !hb_path.exists() {
+                    kumocut_assets::synthesize_cinema_sfx(sfx_dir)
+                        .map_err(|e| RenderError::Probe(e.to_string()))?;
+                }
+                let at_sec = r2((total_dur - 2.4).max(1.0));
+                if project
+                    .add_sfx(
+                        hb_path.to_string_lossy().as_ref(),
+                        at_sec,
+                        0.0,
+                        0.0,
+                        None,
+                        -21.0,
+                        None,
+                    )
+                    .is_ok()
+                {
+                    cliffhanger_heartbeat_added = true;
+                    steps_applied.push(format!("added cliffhanger heartbeat @{at_sec:.2}s"));
+                }
+            }
+            for fx in &mut project.effects {
+                if let EffectKind::FadeOut { duration_sec } = &mut fx.kind
+                    && fx.start_sec + *duration_sec >= total_dur - 0.8
+                    && *duration_sec > 0.75
+                {
+                    *duration_sec = 0.65;
+                    fx.start_sec = r2((total_dur - 0.65).max(0.0));
+                    steps_applied
+                        .push("tightened ShortDrama cliffhanger blackout to 0.65s".to_string());
+                }
+            }
+        }
+        DirectorGenre::HypeMontage | DirectorGenre::Tvc => {
+            let pr = crate::social::shape_pacing_curve(project, "accelerando")?;
+            pacing_clips_adjusted = pr.clips_adjusted;
+            if pacing_clips_adjusted > 0 {
+                steps_applied.push(format!(
+                    "shaped accelerando curve ({pacing_clips_adjusted} clip(s))"
+                ));
+            }
+            let vr = crate::social::spot_vector_sfx(project, sfx_dir, None, 0.8)?;
+            vector_sfx_added = vr.sfx_added;
+            if vector_sfx_added > 0 {
+                steps_applied.push(format!("spotted {vector_sfx_added} tactile vector SFX"));
+            }
+            let sr = crate::social::inject_climax_stings(project, sfx_dir, genre, 2, true)?;
+            climax_stings_added = sr.stings_added;
+            if climax_stings_added > 0 {
+                steps_applied.push(format!("injected {climax_stings_added} climax sting(s)"));
+            }
+            let rr = crate::social::apply_choreographed_speed_ramps(project, genre, 3);
+            speed_ramps_applied = rr.ramps_applied;
+            if speed_ramps_applied > 0 {
+                steps_applied.push(format!(
+                    "applied {speed_ramps_applied} choreographed speed ramp(s)"
+                ));
+            }
+        }
+        DirectorGenre::Explainer
+        | DirectorGenre::PodcastClip
+        | DirectorGenre::KnowledgeTalk
+        | DirectorGenre::Compare => {
+            let vr = crate::social::spot_vector_sfx(project, sfx_dir, None, 0.8)?;
+            vector_sfx_added = vr.sfx_added;
+            if vector_sfx_added > 0 {
+                steps_applied.push(format!("spotted {vector_sfx_added} tactile vector SFX"));
+            }
+            let pr = crate::social::shape_pacing_curve(project, "wave")?;
+            pacing_clips_adjusted = pr.clips_adjusted;
+            if pacing_clips_adjusted > 0 {
+                steps_applied.push(format!(
+                    "shaped wave curve ({pacing_clips_adjusted} clip(s))"
+                ));
+            }
+            let sr = crate::social::inject_climax_stings(project, sfx_dir, genre, 2, true)?;
+            climax_stings_added = sr.stings_added;
+            if climax_stings_added > 0 {
+                steps_applied.push(format!("injected {climax_stings_added} climax sting(s)"));
+            }
+        }
+        DirectorGenre::Documentary | DirectorGenre::Vlog | DirectorGenre::ExploreVlog => {
+            let vr = crate::social::spot_vector_sfx(project, sfx_dir, None, 0.8)?;
+            vector_sfx_added = vr.sfx_added;
+            if vector_sfx_added > 0 {
+                steps_applied.push(format!("spotted {vector_sfx_added} tactile vector SFX"));
+            }
+            let pr = crate::social::shape_pacing_curve(project, "wave")?;
+            pacing_clips_adjusted = pr.clips_adjusted;
+            if pacing_clips_adjusted > 0 {
+                steps_applied.push(format!(
+                    "shaped wave curve ({pacing_clips_adjusted} clip(s))"
+                ));
+            }
+            if project.video_track.len() >= 2
+                && let Ok(tr) =
+                    crate::social::apply_smart_transitions_with_l_cut(project, genre, 4, true, None)
+                && tr.transitions_added > 0
+            {
+                steps_applied.push(format!(
+                    "applied {} smart transition(s)",
+                    tr.transitions_added
+                ));
+            }
+        }
+    }
+
+    // 4. Master audio balance (also persists target_lufs) + Quality Gate self-heal
+    let mix_fix = crate::grade::auto_balance_audio_mix(project, genre)?;
+    steps_applied.extend(mix_fix.fixes_applied);
+    let gate_fix = crate::grade::auto_fix_quality_gate(project, false)?;
+    let gate_fixes_applied = gate_fix.fixes_applied.len();
+    if gate_fixes_applied > 0 {
+        steps_applied.push(format!(
+            "quality gate auto-fix applied {gate_fixes_applied} fix(es)"
+        ));
+    }
+
+    let after_gate_score = crate::grade::evaluate_quality_gate(project, None, 0)?.score_0_100;
+    let after_pacing_score =
+        crate::audit::audit_retention_pacing(project, 4.5).retention_score_0_100;
+    let after_mix_score =
+        crate::audit::audit_audio_mix_balance(project, None, Some(genre))?.mix_score_0_100;
+
+    Ok(DirectorMasterFinishReport {
+        genre: genre.as_str().to_string(),
+        before_gate_score,
+        after_gate_score,
+        after_pacing_score,
+        after_mix_score,
+        subtitles_emphasized,
+        vector_sfx_added,
+        climax_stings_added,
+        speed_ramps_applied,
+        pacing_clips_adjusted,
+        j_cuts_applied,
+        cliffhanger_heartbeat_added,
+        safe_zones_adjusted,
+        gate_fixes_applied,
+        target_lufs: project.target_lufs,
+        steps_applied,
+    })
 }

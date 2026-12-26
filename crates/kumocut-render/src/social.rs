@@ -4046,6 +4046,42 @@ pub fn shape_pacing_curve(
                     duration_after_sec: dur_before,
                     motion_added,
                 });
+            } else if dur_before >= 2.8
+                && (i.is_multiple_of(2) || i == n - 1)
+                && !clip
+                    .keyframes
+                    .iter()
+                    .any(|k| k.property == KeyframeProperty::Scale)
+            {
+                let mid = r2(dur_before * 0.5);
+                clip.keyframes.push(Keyframe {
+                    time_sec: 0.0,
+                    property: KeyframeProperty::Scale,
+                    value: 1.0,
+                    easing: EasingKind::EaseInOut,
+                });
+                clip.keyframes.push(Keyframe {
+                    time_sec: mid,
+                    property: KeyframeProperty::Scale,
+                    value: 1.035,
+                    easing: EasingKind::EaseInOut,
+                });
+                clip.keyframes.push(Keyframe {
+                    time_sec: dur_before,
+                    property: KeyframeProperty::Scale,
+                    value: 1.0,
+                    easing: EasingKind::EaseInOut,
+                });
+                clip.keyframes
+                    .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+                items.push(PacingCurveClipItem {
+                    clip_id: clip.id.clone(),
+                    clip_index: i,
+                    phase: "vo_scale_breath".to_string(),
+                    duration_before_sec: dur_before,
+                    duration_after_sec: dur_before,
+                    motion_added: true,
+                });
             }
             continue;
         }
