@@ -23,18 +23,18 @@ use kumocut_render::{
     auto_balance_audio_mix, auto_fix_quality_gate, auto_generate_chapters, auto_grade_project,
     auto_punch_in_project, auto_reframe_project, auto_sfx_project, build_cold_open_hook,
     build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    detect_available_hw_encoders, detect_framing_bars, detect_media_baked_text, director_auto_edit,
-    director_master_finish, director_polish, duck_clip_ambience_for_voiceover,
-    emphasize_subtitle_keywords, enhance_speech_file, evaluate_quality_gate,
-    export_animated_preview, export_documentary_bundle, export_multi_aspect,
+    build_social_delivery_pack, detect_available_hw_encoders, detect_framing_bars,
+    detect_media_baked_text, director_auto_edit, director_master_finish, director_polish,
+    duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords, enhance_speech_file,
+    evaluate_quality_gate, export_animated_preview, export_documentary_bundle, export_multi_aspect,
     export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
     generate_project_proxies, inject_climax_stings, inject_music_breath_dropouts,
     inject_pattern_interrupts, inject_riser_impact_combos, plan_documentary_gaps, polish_subtitles,
     probe_media, probe_provider_account, remix_bgm_to_duration, render_frame_rgba, render_project,
     render_project_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
-    shape_pacing_curve, snap_dialogue_cuts_to_silence, snap_overlays_to_cuts,
-    snap_timeline_to_beats, spot_vector_sfx, synth_narration_segment, transcribe_media,
-    try_auto_transcribe_for_shorts,
+    shape_pacing_curve, smooth_cut_luminance_seams, snap_dialogue_cuts_to_silence,
+    snap_overlays_to_cuts, snap_timeline_to_beats, spot_vector_sfx, synth_narration_segment,
+    transcribe_media, try_auto_transcribe_for_shorts,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
@@ -4274,6 +4274,114 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                 400,
                                 &serde_json::json!({ "ok": false, "error": err.to_string() }),
                             ),
+                        }
+                    }
+                    (Method::Post, "/director/smooth-seams") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let genre_str = v
+                            .get("genre")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("documentary");
+                        let min_delta_y = v
+                            .get("min_delta_y")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(45.0);
+                        match genre_str.parse::<DirectorGenre>() {
+                            Err(msg) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": msg }),
+                            ),
+                            Ok(parsed_genre) => {
+                                let mut rep_res: Option<Result<_, String>> = None;
+                                let update_res = {
+                                    let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                                    update_project_locked(&core.project_path, "ui", |project| {
+                                        rep_res = Some(
+                                            smooth_cut_luminance_seams(
+                                                project,
+                                                parsed_genre,
+                                                min_delta_y,
+                                            )
+                                            .map_err(|e| e.to_string()),
+                                        );
+                                        Ok(())
+                                    })
+                                };
+                                match update_res {
+                                    Ok(_) => match rep_res {
+                                        Some(Ok(rep)) => match core.reload_metadata_only(true) {
+                                            Ok(snapshot) => json_response(
+                                                200,
+                                                &serde_json::json!({
+                                                    "ok": true,
+                                                    "report": rep,
+                                                    "snapshot": snapshot
+                                                }),
+                                            ),
+                                            Err(err) => json_response(
+                                                500,
+                                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                            ),
+                                        },
+                                        Some(Err(msg)) => json_response(
+                                            400,
+                                            &serde_json::json!({ "ok": false, "error": msg }),
+                                        ),
+                                        None => json_response(
+                                            500,
+                                            &serde_json::json!({ "ok": false, "error": "missing report" }),
+                                        ),
+                                    },
+                                    Err(err) => json_response(
+                                        400,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                    (Method::Post, "/director/delivery-pack") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let genre_str = v
+                            .get("genre")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("explainer");
+                        match genre_str.parse::<DirectorGenre>() {
+                            Err(msg) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": msg }),
+                            ),
+                            Ok(parsed_genre) => {
+                                let out_dir = core
+                                    .project_path
+                                    .parent()
+                                    .filter(|p| !p.as_os_str().is_empty())
+                                    .unwrap_or_else(|| Path::new("."))
+                                    .join("delivery_pack");
+                                let p_res = {
+                                    let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                                    with_project_lock(&core.project_path, || {
+                                        load_project(&core.project_path)
+                                    })
+                                    .map_err(|e| e.to_string())
+                                    .and_then(|p| {
+                                        build_social_delivery_pack(&p, &out_dir, None, parsed_genre)
+                                            .map_err(|e| e.to_string())
+                                    })
+                                };
+                                match p_res {
+                                    Ok(rep) => json_response(
+                                        200,
+                                        &serde_json::json!({ "ok": true, "report": rep }),
+                                    ),
+                                    Err(msg) => json_response(
+                                        400,
+                                        &serde_json::json!({ "ok": false, "error": msg }),
+                                    ),
+                                }
+                            }
                         }
                     }
                     (Method::Post, "/export/storyboard") => {

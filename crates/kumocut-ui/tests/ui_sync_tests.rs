@@ -3229,3 +3229,100 @@ fn v2103_http_snap_overlays_and_polish_subtitles() {
     assert_eq!(prep["report"]["glossary_replacements"], 1, "{prep}");
     assert_eq!(prep["report"]["items"][0]["new_text"], "这口棺", "{prep}");
 }
+
+#[test]
+fn v2107_http_smooth_seams_and_delivery_pack() {
+    let dir = TempDir::new().unwrap();
+    let bright = dir.path().join("bright.mp4");
+    let dark = dir.path().join("dark.mp4");
+    for (p, col) in [(&bright, "0xE8EEF5"), (&dark, "0x0A1018")] {
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=320x180:r=24:d=5.0"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let project_path = dir.path().join("v2107_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2107_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            bright.to_string_lossy().to_string(),
+            0.5,
+            3.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            dark.to_string_lossy().to_string(),
+            0.5,
+            3.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (sc1, srep1) = http_request(
+        &base,
+        "POST",
+        "/director/smooth-seams",
+        Some(&json!({ "genre": "documentary", "min_delta_y": 45.0 }).to_string()),
+    );
+    assert_eq!(sc1, 200, "smooth-seams failed: {srep1}");
+    assert_eq!(srep1["report"]["transitions_added"], 1, "{srep1}");
+    let (sc2, srep2) = http_request(
+        &base,
+        "POST",
+        "/director/smooth-seams",
+        Some(&json!({ "genre": "documentary" }).to_string()),
+    );
+    assert_eq!(sc2, 200);
+    assert_eq!(srep2["report"]["transitions_added"], 0, "{srep2}");
+
+    let (dc, drep) = http_request(
+        &base,
+        "POST",
+        "/director/delivery-pack",
+        Some(&json!({ "genre": "documentary" }).to_string()),
+    );
+    assert_eq!(dc, 200, "delivery-pack failed: {drep}");
+    assert!(
+        dir.path()
+            .join("delivery_pack")
+            .join("delivery_manifest.json")
+            .exists(),
+        "{drep}"
+    );
+    assert!(
+        dir.path()
+            .join("delivery_pack")
+            .join("thumbnail_poster.png")
+            .exists(),
+        "{drep}"
+    );
+}

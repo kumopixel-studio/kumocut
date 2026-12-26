@@ -63,6 +63,8 @@
     btnPublishReady: document.getElementById("btn-publish-ready"),
     btnSnapOverlays: document.getElementById("btn-snap-overlays"),
     btnPolishSubtitles: document.getElementById("btn-polish-subtitles"),
+    btnSmoothSeams: document.getElementById("btn-smooth-seams"),
+    btnDeliveryPack: document.getElementById("btn-delivery-pack"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2313,6 +2315,45 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`字幕净化与气口对齐失败：${err}`, "error"); }
       finally { els.btnPolishSubtitles.disabled = false; }
+    });
+
+    els.btnSmoothSeams?.addEventListener("click", async () => {
+      els.btnSmoothSeams.disabled = true;
+      showToast(`正在按 [${selectedGenre}] 检测并柔化明暗跳切…`);
+      try {
+        const res = await rpc("smooth_seams", "POST", "/director/smooth-seams", {
+          genre: selectedGenre,
+          min_delta_y: 45.0,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `明暗衔接柔化：刺眼切口 ${r.harsh_seams_found ?? 0} · 转场+${r.transitions_added ?? 0} · 亮度微调 ${r.brightness_nudged ?? 0}（跳过 ${r.skipped_existing ?? 0}）`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, ((r.transitions_added ?? 0) + (r.brightness_nudged ?? 0)) > 0 ? "ok" : "info");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`镜头明暗衔接柔化失败：${err}`, "error"); }
+      finally { els.btnSmoothSeams.disabled = false; }
+    });
+
+    els.btnDeliveryPack?.addEventListener("click", async () => {
+      els.btnDeliveryPack.disabled = true;
+      showToast(`正在生成 [${selectedGenre}] 社交成片发布包（封面/字幕/章节/双语标题）…`);
+      try {
+        const res = await rpc("delivery_pack", "POST", "/director/delivery-pack", {
+          genre: selectedGenre,
+        });
+        const r = res?.report || {};
+        const msg = `发布包已生成：评级 ${r.publish_grade ?? "?"} (${r.overall_score_0_100 ?? 0}/100) · 共 ${r.files_written ?? 0} 个文件`;
+        if (els.mixStatus) {
+          els.mixStatus.textContent = msg;
+          els.mixStatus.classList.remove("hidden");
+        }
+        showToast(msg, r.publish_grade === "S" ? "ok" : "warn");
+      } catch (err) { showToast(`一键成片发布包失败：${err}`, "error"); }
+      finally { els.btnDeliveryPack.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {
