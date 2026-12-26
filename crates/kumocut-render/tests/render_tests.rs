@@ -4325,3 +4325,118 @@ fn v207_provider_registry_four_layers_zero_secrets_and_probe() {
     assert!(whisper_probe.credential_ref_ready);
     assert_eq!(whisper_probe.status, "ready");
 }
+
+#[test]
+fn v209_source_overshoot_audit_warning_and_xfade_safe_clamp() {
+    let dir = TempDir::new().unwrap();
+    let clip_short = dir.path().join("short.mp4");
+    let clip_next = dir.path().join("next.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x224466:duration=1.2:size=160x120:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=1.2",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        clip_short.to_str().unwrap(),
+    ]);
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x664422:duration=1.5:size=160x120:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=660:duration=1.5",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        clip_next.to_str().unwrap(),
+    ]);
+
+    let mut proj = TimelineProject::new_with_preset("v209_clamp", ProjectPreset::Landscape16x9);
+    proj.canvas.width = 160;
+    proj.canvas.height = 120;
+    proj.canvas.fps = 24.0;
+    // Deliberately overshoot short.mp4 (1.2s real duration vs 2.8s requested out_sec)
+    proj.add_video_clip(
+        clip_short.to_string_lossy().to_string(),
+        0.0,
+        2.8,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_video_clip(
+        clip_next.to_string_lossy().to_string(),
+        0.0,
+        1.5,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_transition(0, TransitionKind::Crossfade, 0.4)
+        .unwrap();
+
+    // 1. Audit must flag source-duration overshoot in probe_warnings
+    let report = kumocut_render::audit_cut_continuity(&proj, None).unwrap();
+    assert!(
+        report
+            .probe_warnings
+            .iter()
+            .any(|w| w.contains("exceeds source duration")),
+        "expected source overshoot warning in {:?}",
+        report.probe_warnings
+    );
+
+    // 2. Render must safely clamp clip 0 to ~1.2s so xfade does NOT drop clip 1!
+    // Expected clamped total ≈ 1.2 + 1.5 - 0.4 = 2.3s (unclamped video would truncate at 1.2s!).
+    let out_mp4 = dir.path().join("v209_out.mp4");
+    render_project(
+        &proj,
+        &RenderOptions {
+            output_path: out_mp4.clone(),
+            crf: 28,
+            preset: "ultrafast".to_string(),
+            backend: RenderBackend::Ffmpeg,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let probed = probe_media(&out_mp4).unwrap();
+    assert!(
+        probed.duration_sec > 2.0 && probed.duration_sec < 2.6,
+        "expected clamped video+audio ~2.3s, got {:.3}s",
+        probed.duration_sec
+    );
+
+    // 3. Cinema ASS style uses hardened outline/shadow over bright daylight shots
+    let ass = kumocut_timeline::generate_ass(&proj, Some("Microsoft YaHei"));
+    assert!(
+        ass.contains("Style: Cinema,Microsoft YaHei,")
+            && ass.contains("&H20080A0C,&H88000000,0,0,0,0,100,100,4,0,1,2,3,2,"),
+        "expected hardened Cinema ASS style, got:\n{ass}"
+    );
+}

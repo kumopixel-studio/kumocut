@@ -843,3 +843,74 @@ fn v208_docustudio_http_routes_and_providers() {
         assert!(Path::new(p).is_file(), "missing bundle file {key}: {p}");
     }
 }
+
+#[test]
+fn v209_http_bridge_concurrent_thumb_does_not_block_state_or_providers() {
+    let dir = TempDir::new().unwrap();
+    let video_path = dir.path().join("concurrent.mp4");
+    let project_path = dir.path().join("concurrent.timeline.json");
+    create_synthetic_video(&video_path);
+
+    let mut project = TimelineProject::new_with_preset("v209_http", ProjectPreset::Landscape16x9);
+    project
+        .add_video_clip(
+            video_path.to_string_lossy().as_ref(),
+            0.0,
+            2.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+    let addr = base.strip_prefix("http://").unwrap().to_string();
+
+    let enc = |s: &str| -> String {
+        let mut out = String::new();
+        for b in s.bytes() {
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
+                out.push(b as char);
+            } else {
+                out.push_str(&format!("%{b:02X}"));
+            }
+        }
+        out
+    };
+    let vid_q = enc(&video_path.to_string_lossy());
+
+    // Fire 8 concurrent cold-start /thumb requests (exceeding MAX_MEDIA_WORKERS=4)
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let addr_c = addr.clone();
+        let vid_c = vid_q.clone();
+        handles.push(thread::spawn(move || {
+            let t = (i as f64) * 0.25;
+            let mut s = TcpStream::connect(&addr_c).unwrap();
+            let req = format!(
+                "GET /thumb?path={vid_c}&t={t:.2}&w=96 HTTP/1.1\r\nHost: {addr_c}\r\nConnection: close\r\n\r\n"
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut buf = Vec::new();
+            s.read_to_end(&mut buf).unwrap();
+            let split = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+            let hdr = String::from_utf8_lossy(&buf[..split]).to_string();
+            let body = &buf[split + 4..];
+            assert!(hdr.contains("200 OK"), "thumb {i} failed: {hdr}");
+            assert!(body.len() > 2 && body[0] == 0xFF && body[1] == 0xD8);
+        }));
+    }
+
+    // While /thumb workers are executing, /state and /providers must stay responsive with 200 OK.
+    let (sc, st) = http_request(&base, "GET", "/state", None);
+    assert_eq!(sc, 200, "GET /state blocked or failed: {st}");
+    let (pc, prov) = http_request(&base, "GET", "/providers", None);
+    assert_eq!(pc, 200, "GET /providers blocked or failed: {prov}");
+    assert!(prov["total_count"].as_u64().unwrap() >= 7);
+
+    for h in handles {
+        h.join().unwrap();
+    }
+}

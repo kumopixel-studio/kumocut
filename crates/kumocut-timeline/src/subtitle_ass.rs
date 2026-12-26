@@ -77,7 +77,7 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
     );
     let _ = writeln!(
         out,
-        "Style: Cinema,{font},{cinema_size},&H00F4F2EC,&H0068D4FF,&H00141414,&H88000000,0,0,0,0,100,100,4,0,1,1,2,2,{margin_h},{margin_h},{cinema_margin_v},1"
+        "Style: Cinema,{font},{cinema_size},&H00F4F2EC,&H0068D4FF,&H20080A0C,&H88000000,0,0,0,0,100,100,4,0,1,2,3,2,{margin_h},{margin_h},{cinema_margin_v},1"
     );
     let _ = writeln!(
         out,

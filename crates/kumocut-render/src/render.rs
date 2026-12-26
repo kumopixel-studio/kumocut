@@ -272,7 +272,7 @@ pub fn render_project(
 fn render_project_ffmpeg(
     project: &TimelineProject,
     opts: &RenderOptions,
-    total_dur: f64,
+    mut total_dur: f64,
 ) -> Result<RenderResult, RenderError> {
     let w = project.canvas.width;
     let h = project.canvas.height;
@@ -306,11 +306,33 @@ fn render_project_ffmpeg(
         } else {
             let info = probe_media(Path::new(&clip.source))?;
             clip_has_audio.push(info.has_audio);
-            clip_media_durations.push(info.duration_sec.max(clip.out_sec));
+            let real_dur = if info.duration_sec > 0.0 {
+                info.duration_sec
+            } else {
+                clip.out_sec
+            };
+            clip_media_durations.push(real_dur);
         }
         args.push("-i".to_string());
         args.push(clip.source.clone());
         next_input_idx += 1;
+    }
+
+    let mut clip_windows = Vec::with_capacity(project.video_track.len());
+    let mut any_clamped = false;
+    for (i, clip) in project.video_track.iter().enumerate() {
+        let win = effective_clip_window(
+            clip,
+            is_still_image_path(&clip.source),
+            clip_media_durations[i],
+        );
+        if (win.0 - clip.in_sec).abs() > 1e-4 || (win.1 - clip.out_sec).abs() > 1e-4 {
+            any_clamped = true;
+        }
+        clip_windows.push(win);
+    }
+    if any_clamped {
+        total_dur = effective_video_total_dur(&clip_windows, &project.transitions);
     }
 
     // 2. Add overlay clip inputs & probe audio presence (supports still Nano Banana VFX PNGs!)
@@ -445,10 +467,10 @@ fn render_project_ffmpeg(
     for (i, clip) in project.video_track.iter().enumerate() {
         let idx = clip_input_indices[i];
         let v_lbl = format!("v{i}");
-        let clip_dur = clip.duration_sec().max(0.01);
+        let (eff_in, eff_out, clip_dur) = clip_windows[i];
         let speed = clip.effective_speed();
         let setpts_expr = if clip.has_speed_ramp() {
-            let ds = (clip.out_sec - clip.in_sec).max(0.01);
+            let ds = (eff_out - eff_in).max(0.01);
             let v0 = speed;
             let ve = clip.effective_speed_end();
             let r = ve / v0;
@@ -495,8 +517,7 @@ fn render_project_ffmpeg(
             let fg_o = format!("bf_fgo{i}");
             let bf_out = format!("bf_out{i}");
             filter_parts.push(format!(
-                "[{idx}:v]trim=start={:.4}:end={:.4},{setpts_expr},split=2[{bg}][{fg}]",
-                clip.in_sec, clip.out_sec
+                "[{idx}:v]trim=start={eff_in:.4}:end={eff_out:.4},{setpts_expr},split=2[{bg}][{fg}]"
             ));
             filter_parts.push(format!(
                 "[{bg}]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},gblur=sigma=24,eq=brightness=-0.16:saturation=0.82[{bg_o}]"
@@ -538,8 +559,7 @@ fn render_project_ffmpeg(
                 ),
             };
             format!(
-                "[{idx}:v]trim=start={:.4}:end={:.4},{setpts_expr},{scale_chain},setsar=1,fps={fps:.4}",
-                clip.in_sec, clip.out_sec
+                "[{idx}:v]trim=start={eff_in:.4}:end={eff_out:.4},{setpts_expr},{scale_chain},setsar=1,fps={fps:.4}"
             )
         };
 
@@ -603,13 +623,13 @@ fn render_project_ffmpeg(
     // 7. Chain video_track + transitions (`xfade`)
     let n = project.video_track.len();
     let mut v_cur = v_labels[0].clone();
-    let mut cur_dur = project.video_track[0].duration_sec();
+    let mut cur_dur = clip_windows[0].2;
     let mut transitions_rendered = 0_usize;
 
     for i in 0..n.saturating_sub(1) {
         let next_v = &v_labels[i + 1];
-        let left_dur = project.video_track[i].duration_sec();
-        let right_dur = project.video_track[i + 1].duration_sec();
+        let left_dur = clip_windows[i].2;
+        let right_dur = clip_windows[i + 1].2;
 
         let tr_opt = project.transitions.iter().find(|t| t.after_clip_index == i);
         let overlap = tr_opt
@@ -1682,6 +1702,50 @@ fn maybe_externalize_filter_complex(
 // ---------------------------------------------------------------------------
 
 /// Returns true when `path` has a still-image extension (looped as video/VFX plate).
+fn effective_clip_window(
+    clip: &kumocut_timeline::VideoClip,
+    is_still: bool,
+    media_dur: f64,
+) -> (f64, f64, f64) {
+    if is_still || media_dur <= 0.05 {
+        return (clip.in_sec, clip.out_sec, clip.duration_sec().max(0.01));
+    }
+    let eff_in = clip.in_sec.clamp(0.0, (media_dur - 0.02).max(0.0));
+    let eff_out = clip
+        .out_sec
+        .min(media_dur)
+        .max((eff_in + 0.02).min(media_dur.max(0.02)));
+    let orig_span = (clip.out_sec - clip.in_sec).max(0.01);
+    let eff_span = (eff_out - eff_in).max(0.01);
+    let eff_dur = if eff_span < orig_span - 1e-4 {
+        (clip.duration_sec() * (eff_span / orig_span)).max(0.01)
+    } else {
+        clip.duration_sec().max(0.01)
+    };
+    (eff_in, eff_out, eff_dur)
+}
+
+fn effective_video_total_dur(
+    clip_windows: &[(f64, f64, f64)],
+    transitions: &[kumocut_timeline::TimelineTransition],
+) -> f64 {
+    let Some(&(_, _, first_dur)) = clip_windows.first() else {
+        return 0.0;
+    };
+    let mut cur = first_dur;
+    for i in 0..clip_windows.len().saturating_sub(1) {
+        let left_dur = clip_windows[i].2;
+        let right_dur = clip_windows[i + 1].2;
+        let overlap = transitions
+            .iter()
+            .find(|t| t.after_clip_index == i)
+            .map(|t| effective_transition_overlap_sec(left_dur, right_dur, t.duration_sec))
+            .unwrap_or(0.0);
+        cur = (cur - overlap).max(0.0) + right_dur;
+    }
+    cur
+}
+
 fn is_still_image_path(path: &str) -> bool {
     Path::new(path)
         .extension()
@@ -1959,7 +2023,11 @@ fn build_main_audio_graph(
         let mut a_labels = Vec::with_capacity(n);
         for (i, clip) in project.video_track.iter().enumerate() {
             let idx = clip_input_indices[i];
-            let clip_dur = clip.duration_sec().max(0.01);
+            let (eff_in, eff_out, clip_dur) = effective_clip_window(
+                clip,
+                is_still_image_path(&clip.source),
+                clip_media_durations[i],
+            );
             let a_lbl = format!("a{i}");
             if clip_has_audio[i] && !clip.mute {
                 let vol_kf = build_keyframe_expr(&clip.keyframes, KeyframeProperty::VolumeDb, "t");
@@ -1971,7 +2039,7 @@ fn build_main_audio_graph(
                     None => format!("volume={:.4}", clip.volume),
                 };
                 let avg_speed = if clip.has_speed_ramp() {
-                    (clip.out_sec - clip.in_sec).max(0.01) / clip_dur
+                    (eff_out - eff_in).max(0.01) / clip_dur
                 } else {
                     clip.effective_speed()
                 };
@@ -1985,8 +2053,7 @@ fn build_main_audio_graph(
                     format!("{atempo},")
                 };
                 filter_parts.push(format!(
-                    "[{idx}:a]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,{atempo_seg}{vol_filter},aformat=sample_rates=48000:channel_layouts=stereo[{a_lbl}]",
-                    clip.in_sec, clip.out_sec
+                    "[{idx}:a]atrim=start={eff_in:.4}:end={eff_out:.4},asetpts=PTS-STARTPTS,{atempo_seg}{vol_filter},aformat=sample_rates=48000:channel_layouts=stereo[{a_lbl}]"
                 ));
             } else {
                 filter_parts.push(format!(
@@ -2016,8 +2083,18 @@ fn build_main_audio_graph(
         let mut a_cur = a_labels[0].clone();
         for i in 0..n.saturating_sub(1) {
             let next_a = &a_labels[i + 1];
-            let left_dur = project.video_track[i].duration_sec();
-            let right_dur = project.video_track[i + 1].duration_sec();
+            let left_dur = effective_clip_window(
+                &project.video_track[i],
+                is_still_image_path(&project.video_track[i].source),
+                clip_media_durations[i],
+            )
+            .2;
+            let right_dur = effective_clip_window(
+                &project.video_track[i + 1],
+                is_still_image_path(&project.video_track[i + 1].source),
+                clip_media_durations[i + 1],
+            )
+            .2;
             let overlap = project
                 .transitions
                 .iter()
@@ -2048,56 +2125,61 @@ fn build_main_audio_graph(
             continue;
         }
         let idx = clip_input_indices[i];
+        let (eff_in, eff_out, eff_dur) = effective_clip_window(
+            clip,
+            is_still_image_path(&clip.source),
+            clip_media_durations[i],
+        );
         let speed = if clip.has_speed_ramp() {
-            (clip.out_sec - clip.in_sec).max(0.01) / clip.duration_sec().max(0.01)
+            (eff_out - eff_in).max(0.01) / eff_dur
         } else {
             clip.effective_speed()
         };
         let lead = clip
             .audio_lead_sec
             .max(0.0)
-            .min(clip.in_sec / speed)
+            .min(eff_in / speed)
             .min(spans[i].timeline_start_sec);
         let lag = clip
             .audio_lag_sec
             .max(0.0)
-            .min((clip_media_durations[i] - clip.out_sec).max(0.0) / speed)
+            .min((clip_media_durations[i] - eff_out).max(0.0) / speed)
             .min((total_dur - spans[i].timeline_end_sec).max(0.0));
 
-        let a_in = (clip.in_sec - lead * speed).max(0.0);
-        let a_out = (clip.out_sec + lag * speed).max(a_in + 0.01);
+        let a_in = (eff_in - lead * speed).max(0.0);
+        let a_out = (eff_out + lag * speed).max(a_in + 0.01);
         let a_dur = (a_out - a_in) / speed;
         let a_tl_start = (spans[i].timeline_start_sec - lead).max(0.0);
         let delay_ms = (a_tl_start * 1000.0).round() as u64;
 
         let prev_tr_ov = if i > 0 {
+            let prev_dur = effective_clip_window(
+                &project.video_track[i - 1],
+                is_still_image_path(&project.video_track[i - 1].source),
+                clip_media_durations[i - 1],
+            )
+            .2;
             project
                 .transitions
                 .iter()
                 .find(|t| t.after_clip_index == i - 1)
-                .map(|t| {
-                    effective_transition_overlap_sec(
-                        project.video_track[i - 1].duration_sec(),
-                        clip.duration_sec(),
-                        t.duration_sec,
-                    )
-                })
+                .map(|t| effective_transition_overlap_sec(prev_dur, eff_dur, t.duration_sec))
                 .unwrap_or(0.0)
         } else {
             0.0
         };
         let next_tr_ov = if i + 1 < n {
+            let next_dur = effective_clip_window(
+                &project.video_track[i + 1],
+                is_still_image_path(&project.video_track[i + 1].source),
+                clip_media_durations[i + 1],
+            )
+            .2;
             project
                 .transitions
                 .iter()
                 .find(|t| t.after_clip_index == i)
-                .map(|t| {
-                    effective_transition_overlap_sec(
-                        clip.duration_sec(),
-                        project.video_track[i + 1].duration_sec(),
-                        t.duration_sec,
-                    )
-                })
+                .map(|t| effective_transition_overlap_sec(eff_dur, next_dur, t.duration_sec))
                 .unwrap_or(0.0)
         } else {
             0.0

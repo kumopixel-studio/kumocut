@@ -3,8 +3,8 @@ use std::fs::{self, File};
 use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -37,6 +37,7 @@ use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 const MAX_PREVIEW_DIM: u32 = 640;
 const MAX_MEDIA_RANGE_BYTES: u64 = 2 * 1024 * 1024; // 2 MiB per HTTP 206 chunk
+const MAX_MEDIA_WORKERS: usize = 4;
 
 #[derive(Debug, Error)]
 pub enum UiError {
@@ -154,6 +155,39 @@ struct SessionCore {
     on_update: RwLock<Option<UpdateCallback>>,
     waveform_cache: Mutex<HashMap<String, Vec<f32>>>,
     thumb_cache: Mutex<HashMap<String, Vec<u8>>>,
+    active_media_workers: Arc<AtomicUsize>,
+    media_worker_gate: Arc<(Mutex<()>, Condvar)>,
+}
+
+struct MediaWorkerGuard {
+    active: Arc<AtomicUsize>,
+    gate: Arc<(Mutex<()>, Condvar)>,
+}
+
+impl Drop for MediaWorkerGuard {
+    fn drop(&mut self) {
+        let (lk, cv) = &*self.gate;
+        let _guard = lk.lock().unwrap_or_else(|e| e.into_inner());
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        cv.notify_one();
+    }
+}
+
+fn acquire_media_worker(
+    active: &Arc<AtomicUsize>,
+    gate: &Arc<(Mutex<()>, Condvar)>,
+) -> MediaWorkerGuard {
+    let (lk, cv) = &**gate;
+    let mut guard = lk.lock().unwrap_or_else(|e| e.into_inner());
+    while active.load(Ordering::Acquire) >= MAX_MEDIA_WORKERS {
+        guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+    }
+    active.fetch_add(1, Ordering::AcqRel);
+    drop(guard);
+    MediaWorkerGuard {
+        active: Arc::clone(active),
+        gate: Arc::clone(gate),
+    }
 }
 
 pub struct SharedPreviewSession {
@@ -213,6 +247,8 @@ impl SharedPreviewSession {
             on_update: RwLock::new(None),
             waveform_cache: Mutex::new(HashMap::new()),
             thumb_cache: Mutex::new(HashMap::new()),
+            active_media_workers: Arc::new(AtomicUsize::new(0)),
+            media_worker_gate: Arc::new((Mutex::new(()), Condvar::new())),
         });
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -2459,9 +2495,9 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                     continue;
                 }
 
-                // Audio waveform peaks endpoint
+                // Audio waveform peaks endpoint (offloaded to bounded worker pool)
                 if method == Method::Get && path == "/waveform" {
-                    let Some(media_path_str) = query_map.get("path") else {
+                    let Some(media_path_str) = query_map.get("path").cloned() else {
                         let _ = request.respond(json_response(
                             400,
                             &serde_json::json!({ "error": "missing 'path' query param" }),
@@ -2472,19 +2508,28 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                         .get("bars")
                         .and_then(|s| s.parse::<usize>().ok())
                         .unwrap_or(160);
-                    let resp = match core.get_or_compute_waveform(Path::new(media_path_str), bars) {
-                        Ok(peaks) => json_response(200, &serde_json::json!({ "bars": peaks })),
-                        Err(err) => {
-                            json_response(500, &serde_json::json!({ "error": err.to_string() }))
-                        }
-                    };
-                    let _ = request.respond(resp);
+                    let worker_core = Arc::clone(&core);
+                    let _ = thread::spawn(move || {
+                        let _guard = acquire_media_worker(
+                            &worker_core.active_media_workers,
+                            &worker_core.media_worker_gate,
+                        );
+                        let resp = match worker_core
+                            .get_or_compute_waveform(Path::new(&media_path_str), bars)
+                        {
+                            Ok(peaks) => json_response(200, &serde_json::json!({ "bars": peaks })),
+                            Err(err) => {
+                                json_response(500, &serde_json::json!({ "error": err.to_string() }))
+                            }
+                        };
+                        let _ = request.respond(resp);
+                    });
                     continue;
                 }
 
-                // Video filmstrip thumbnail endpoint
+                // Video filmstrip thumbnail endpoint (offloaded to bounded worker pool)
                 if method == Method::Get && path == "/thumb" {
-                    let Some(media_path_str) = query_map.get("path") else {
+                    let Some(media_path_str) = query_map.get("path").cloned() else {
                         let _ = request.respond(json_response(
                             400,
                             &serde_json::json!({ "error": "missing 'path' query param" }),
@@ -2499,25 +2544,33 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                         .get("w")
                         .and_then(|s| s.parse::<u32>().ok())
                         .unwrap_or(120);
-                    match core.get_or_compute_thumb(Path::new(media_path_str), t, w) {
-                        Ok(bytes) => {
-                            let mut resp =
-                                Response::from_data(bytes).with_status_code(StatusCode(200));
-                            if let Ok(hdr) = Header::from_bytes("Content-Type", "image/jpeg") {
-                                resp = resp.with_header(hdr);
+                    let worker_core = Arc::clone(&core);
+                    let _ = thread::spawn(move || {
+                        let _guard = acquire_media_worker(
+                            &worker_core.active_media_workers,
+                            &worker_core.media_worker_gate,
+                        );
+                        match worker_core.get_or_compute_thumb(Path::new(&media_path_str), t, w) {
+                            Ok(bytes) => {
+                                let mut resp =
+                                    Response::from_data(bytes).with_status_code(StatusCode(200));
+                                if let Ok(hdr) = Header::from_bytes("Content-Type", "image/jpeg") {
+                                    resp = resp.with_header(hdr);
+                                }
+                                if let Ok(hdr) = Header::from_bytes("Cache-Control", "max-age=300")
+                                {
+                                    resp = resp.with_header(hdr);
+                                }
+                                let _ = request.respond(add_cors_headers(resp));
                             }
-                            if let Ok(hdr) = Header::from_bytes("Cache-Control", "max-age=300") {
-                                resp = resp.with_header(hdr);
+                            Err(err) => {
+                                let _ = request.respond(json_response(
+                                    500,
+                                    &serde_json::json!({ "error": err.to_string() }),
+                                ));
                             }
-                            let _ = request.respond(add_cors_headers(resp));
                         }
-                        Err(err) => {
-                            let _ = request.respond(json_response(
-                                500,
-                                &serde_json::json!({ "error": err.to_string() }),
-                            ));
-                        }
-                    }
+                    });
                     continue;
                 }
 

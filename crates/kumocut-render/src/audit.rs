@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use kumocut_timeline::{ClipMotion, TimelineProject, TransitionKind};
 
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
+use crate::probe::probe_media;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SilentSpan {
@@ -868,6 +869,35 @@ pub fn audit_cut_continuity(
 
     let spans = project.inspect().video_clips;
     let clips = &project.video_track;
+    let mut src_dur_cache: HashMap<String, Option<f64>> = HashMap::new();
+    for (i, clip) in clips.iter().enumerate() {
+        let ext = Path::new(&clip.source)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp") {
+            continue;
+        }
+        let dur_opt = if let Some(&cached) = src_dur_cache.get(&clip.source) {
+            cached
+        } else {
+            let probed = probe_media(Path::new(&clip.source))
+                .ok()
+                .map(|info| info.duration_sec);
+            src_dur_cache.insert(clip.source.clone(), probed);
+            probed
+        };
+        if let Some(src_dur) = dur_opt
+            && src_dur > 0.25
+            && clip.out_sec > src_dur + 0.05
+        {
+            probe_warnings.push(format!(
+                "clip {} ({}) out_sec={:.2}s exceeds source duration {:.2}s (will be clamped during render)",
+                i, clip.id, clip.out_sec, src_dur
+            ));
+        }
+    }
     for i in 0..clips.len().saturating_sub(1) {
         let left = &clips[i];
         let right = &clips[i + 1];
