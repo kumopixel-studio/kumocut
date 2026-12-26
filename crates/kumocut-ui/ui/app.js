@@ -36,6 +36,7 @@
     btnDirEnhance: document.getElementById("btn-dir-enhance"),
     btnDirRemix: document.getElementById("btn-dir-remix"),
     btnAutoSfx: document.getElementById("btn-auto-sfx"),
+    btnDuckAmbience: document.getElementById("btn-duck-ambience"),
     btnSmartTransitions: document.getElementById("btn-smart-transitions"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
@@ -672,15 +673,15 @@
     const vecSorted = [...(ins.vector_overlays || [])].sort((a, b) => a.start_sec - b.start_sec);
     for (const vec of vecSorted) {
       let row = vecRowEnds.findIndex((endT) => endT <= vec.start_sec + 0.05);
-      if (row < 0) row = Math.min(vecRowEnds.length, 1);
+      if (row < 0) row = Math.min(vecRowEnds.length, 2);
       vecRowEnds[row] = Math.max(vecRowEnds[row] || 0, vec.end_sec);
       const b = document.createElement("div");
       b.className = `tl-block blk-vec ${selectedId === vec.id ? "selected" : ""}`;
       b.style.left = `${vec.start_sec * pxPerSec}px`;
       b.style.width = `${Math.max(20, (vec.end_sec - vec.start_sec) * pxPerSec)}px`;
       b.style.top = "auto";
-      b.style.bottom = `${2 + row * 14}px`;
-      b.style.height = "12px";
+      b.style.bottom = `${2 + row * 13}px`;
+      b.style.height = "11px";
       b.title = `包装 ${vec.id} (${vec.start_sec.toFixed(1)}s–${vec.end_sec.toFixed(1)}s)`;
       const lbl = document.createElement("span");
       lbl.className = "blk-label";
@@ -1810,6 +1811,25 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`转场 SFX 铺设失败：${err}`, "error"); }
       finally { els.btnAutoSfx.disabled = false; }
+    });
+
+    els.btnDuckAmbience?.addEventListener("click", async () => {
+      els.btnDuckAmbience.disabled = true;
+      showToast("正在为原生环境声写入呼吸感人声避让关键帧…");
+      try {
+        const res = await rpc("duck_ambience", "POST", "/director/duck-ambience", {
+          duck_db: -7.5,
+          min_breath_sec: 0.85,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        showToast(
+          `环境声避让完成：更新 ${r.clips_updated ?? 0} 条镜头（跳过 ${r.skipped_existing ?? 0}，写入 ${r.keyframes_written ?? 0} 个关键帧）`,
+          "ok"
+        );
+        await refreshHealthAudit();
+      } catch (err) { showToast(`环境声避让失败：${err}`, "error"); }
+      finally { els.btnDuckAmbience.disabled = false; }
     });
 
     els.btnSmartTransitions?.addEventListener("click", async () => {

@@ -1891,3 +1891,121 @@ fn v2055_ui_auto_chapters_and_post_brand_transitions_100() {
         "expected 100/100 after Brand Kit -> Smart Transitions -> Auto Chapters: {grep}"
     );
 }
+
+#[test]
+fn v2059_ui_resolve_overlays_and_duck_ambience() {
+    let tmp = TempDir::new().unwrap();
+    let clip_path = tmp.path().join("scene_amb.mp4");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e293b:size=480x270:rate=24:duration=6.5",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6.5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-y",
+            clip_path.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let project_path = tmp.path().join("qa_v2059.timeline.json");
+
+    let mut project = TimelineProject::new_with_preset(
+        "qa_v2059",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            clip_path.to_string_lossy().to_string(),
+            0.0,
+            6.0,
+            0.45,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_subtitle(
+            0.8,
+            3.2,
+            "Voiceover line",
+            kumocut_timeline::SubtitleStyle::Cinema,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    project
+        .add_vector_overlay(
+            0.15,
+            5.6,
+            0.50,
+            0.06,
+            kumocut_timeline::VectorOverlayKind::ChapterBar {
+                chapters: vec!["Act 1".into(), "Act 2".into()],
+                active_index: 0,
+                accent_color: "#D6A35D".into(),
+                theme: kumocut_timeline::WeChatTheme::Dark,
+            },
+        )
+        .unwrap();
+    project
+        .add_vector_overlay(
+            0.5,
+            5.5,
+            0.84,
+            0.08,
+            kumocut_timeline::VectorOverlayKind::LocationStamp {
+                location: "KumoCut".into(),
+                detail: String::new(),
+                coords_or_time: None,
+                accent_color: "#F59E0B".into(),
+            },
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (gc0, grep0) = http_request(&base, "GET", "/audit/gate", None);
+    assert_eq!(gc0, 200, "initial gate failed: {grep0}");
+    assert!(
+        grep0["report"]["score_0_100"].as_u64().unwrap() < 100,
+        "expected collision penalty before fix: {grep0}"
+    );
+
+    let (rc, rrep) = http_request(&base, "POST", "/director/resolve-overlays", Some("{}"));
+    assert_eq!(rc, 200, "resolve-overlays failed: {rrep}");
+    assert_eq!(rrep["report"]["collisions_after"], 0, "{rrep}");
+
+    let (dc, drep) = http_request(
+        &base,
+        "POST",
+        "/director/duck-ambience",
+        Some(&json!({ "duck_db": -7.5, "min_breath_sec": 0.85 }).to_string()),
+    );
+    assert_eq!(dc, 200, "duck-ambience failed: {drep}");
+    assert_eq!(drep["report"]["clips_updated"], 1, "{drep}");
+    assert!(
+        drep["report"]["keyframes_written"].as_u64().unwrap() >= 4,
+        "{drep}"
+    );
+
+    let (gc1, grep1) = http_request(&base, "GET", "/audit/gate", None);
+    assert_eq!(gc1, 200, "post-fix gate failed: {grep1}");
+    assert_eq!(grep1["report"]["score_0_100"], 100, "{grep1}");
+}
