@@ -12269,3 +12269,190 @@ fn v2161_blank_frames_audit_clean_active_span_and_t2s_breather() {
         "expected cps <= 9.5, got {s1_cps:.2} ({s1:?})"
     );
 }
+
+#[test]
+fn v2164_active_span_tail_closing_energy_color_and_punch_in() {
+    use kumocut_render::{
+        DirectorAutoEditOptions, DirectorGenre, audit_blank_frames, audit_color_consistency,
+        audit_visual_pacing, clean_blank_frames, director_auto_edit, director_master_finish,
+        evaluate_quality_gate, match_shot_color_consistency,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let sfx_dir = dir.path().join("sfx");
+
+    // 1. Single-source clip with 4s dead-black leader + 6s active content
+    let lead_active = dir.path().join("lead_black_4s_active_6s.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:size=320x180:rate=24:duration=4.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24:duration=6.0",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&lead_active)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let bgm_wav = dir.path().join("bgm.wav");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=220:duration=18.0",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-y",
+            ])
+            .arg(&bgm_wav)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let auto_opts = DirectorAutoEditOptions {
+        project_name: "v2164_hype".to_string(),
+        genre: DirectorGenre::HypeMontage,
+        media_paths: vec![lead_active.clone()],
+        media_descriptions: Vec::new(),
+        voice_text: None,
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: Some(bgm_wav.clone()),
+        bgm_source_in_sec: 0.0,
+        title: None,
+        subtitle_author: None,
+        chapters: Vec::new(),
+        quote_highlight: None,
+        target_duration_sec: Some(14.0),
+        work_dir: dir.path().to_path_buf(),
+        allow_offline_tts: false,
+    };
+    let (mut hype, _) = director_auto_edit(&auto_opts).unwrap();
+    let mf1 = director_master_finish(&mut hype, DirectorGenre::HypeMontage, &sfx_dir).unwrap();
+    for clip in &hype.video_track {
+        assert!(clip.in_sec >= 3.9, "clip entered black leader: {clip:?}");
+    }
+    let bf = audit_blank_frames(&hype).unwrap();
+    assert_eq!(bf.blank_frame_score_0_100, 100, "{bf:?}");
+    let vp = audit_visual_pacing(&hype).unwrap();
+    assert_eq!(vp.visual_pacing_score_0_100, 100, "{vp:?}");
+    let gate = evaluate_quality_gate(&hype, None, 0).unwrap();
+    assert_eq!(gate.score_0_100, 100, "{gate:?}");
+    let mf2 = director_master_finish(&mut hype, DirectorGenre::HypeMontage, &sfx_dir).unwrap();
+    assert_eq!(mf2.climax_stings_added, 0, "mf1={mf1:?} mf2={mf2:?}");
+    assert_eq!(mf2.speed_ramps_applied, 0, "mf1={mf1:?} mf2={mf2:?}");
+
+    // 2. Bright outlier mixed with 3 low-key dark clips (mirrors real explainer raw_y ~115 vs ~50)
+    let dark_mp4 = dir.path().join("dark.mp4");
+    let bright_mp4 = dir.path().join("bright.mp4");
+    for (out, color) in [(&dark_mp4, "0x323232"), (&bright_mp4, "0x737373")] {
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:size=320x180:rate=24:duration=2.0"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-y",
+                ])
+                .arg(out)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mut cproj = TimelineProject::new_with_preset("v2164_color", ProjectPreset::Landscape16x9);
+    for src in [&dark_mp4, &dark_mp4, &bright_mp4, &dark_mp4] {
+        cproj
+            .add_video_clip(
+                src.to_string_lossy().to_string(),
+                0.0,
+                2.0,
+                0.0,
+                true,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    let c_before = audit_color_consistency(&cproj).unwrap();
+    assert!(c_before.exposure_outliers >= 1, "{c_before:?}");
+    let cm1 = match_shot_color_consistency(&mut cproj, 0.65).unwrap();
+    assert_eq!(cm1.after_score_0_100, 100, "{cm1:?}");
+    for idx in [0, 1, 3] {
+        assert!(
+            cproj.video_track[idx].brightness <= 0.025,
+            "dark clip lifted too high: {:?}",
+            cproj.video_track[idx]
+        );
+    }
+    let cm2 = match_shot_color_consistency(&mut cproj, 0.65).unwrap();
+    assert_eq!(cm2.clips_adjusted, 0, "{cm2:?}");
+
+    // 3. clean_blank_frames trims leader and clamps BGM end_sec to shortened duration
+    let mut bproj = TimelineProject::new_with_preset("v2164_clamp", ProjectPreset::Landscape16x9);
+    bproj
+        .add_video_clip(
+            lead_active.to_string_lossy().to_string(),
+            2.0,
+            6.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    bproj
+        .add_bgm(
+            bgm_wav.to_string_lossy().to_string(),
+            0.0,
+            Some(4.0),
+            -12.0,
+            true,
+            0.2,
+            0.4,
+            None,
+        )
+        .unwrap();
+    let bc = clean_blank_frames(&mut bproj).unwrap();
+    assert!(bc.clips_trimmed > 0, "{bc:?}");
+    let total_d = bproj.total_duration_sec();
+    assert!(
+        bproj.bgm_track[0].end_sec.unwrap_or(0.0) <= total_d + 0.05,
+        "BGM not clamped after blank trim: bgm={:?} total={total_d:.2}",
+        bproj.bgm_track[0]
+    );
+}

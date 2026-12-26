@@ -722,8 +722,9 @@ pub fn director_auto_edit(
                 let src_idx_opt = probed
                     .iter()
                     .position(|(pp, _)| pp.to_string_lossy() == prev.source);
-                let mut safe_min_in = 0.0_f64;
-                let mut safe_max_out = max_d;
+                let (mut safe_min_in, mut safe_max_out) = src_idx_opt
+                    .map(|si| active_spans[si])
+                    .unwrap_or((0.0_f64, max_d));
                 if let Some(si) = src_idx_opt
                     && used_windows[si].len() > 1
                 {
@@ -1010,8 +1011,7 @@ pub fn director_auto_edit(
                             && prev.source == last_src.as_ref()
                         {
                             let prev_dur = (prev.out_sec - prev.in_sec).max(0.0);
-                            let mut safe_min_in = 0.0_f64;
-                            let mut safe_max_out = max_d;
+                            let (mut safe_min_in, mut safe_max_out) = active_spans[chosen_idx];
                             if used_windows[chosen_idx].len() > 1 {
                                 let prev_count = used_windows[chosen_idx].len() - 1;
                                 for &(us, ue) in &used_windows[chosen_idx][..prev_count] {
@@ -1182,8 +1182,7 @@ pub fn director_auto_edit(
                 {
                     let prev_dur = (prev.out_sec - prev.in_sec).max(0.0);
                     if prev_dur < 8.5 {
-                        let mut safe_min_in = 0.0_f64;
-                        let mut safe_max_out = max_d;
+                        let (mut safe_min_in, mut safe_max_out) = active_spans[chosen_idx];
                         if used_windows[chosen_idx].len() > 1 {
                             let prev_count = used_windows[chosen_idx].len() - 1;
                             for &(us, ue) in &used_windows[chosen_idx][..prev_count] {
@@ -1382,7 +1381,7 @@ pub fn director_auto_edit(
                     .unwrap_or_default();
                 sorted_cands.sort_by(|a, b| b.total_score.total_cmp(&a.total_score));
 
-                sorted_cands
+                let cand_hit = sorted_cands
                     .iter()
                     .map(|w| {
                         (
@@ -1435,28 +1434,46 @@ pub fn director_auto_edit(
                             })
                             .find(|(cs, _)| is_distinct(*cs, false))
                     })
-                    .map(|(cs, sig)| (cs, sig.clone()))
-                    .or_else(|| {
-                        let mut sorted_used = used.clone();
-                        sorted_used.sort_by(|a, b| a.0.total_cmp(&b.0));
-                        let mut best_gap: Option<(f64, f64)> = None;
-                        let mut g_cursor = act_s;
-                        for &(us, ue) in &sorted_used {
-                            if us - g_cursor >= shot_len
-                                && best_gap.is_none_or(|(ba, bb)| us - g_cursor > bb - ba)
-                            {
-                                best_gap = Some((g_cursor, us));
-                            }
-                            g_cursor = g_cursor.max(ue);
-                        }
-                        if max_d - g_cursor >= shot_len
-                            && best_gap.is_none_or(|(ba, bb)| max_d - g_cursor > bb - ba)
+                    .map(|(cs, sig)| (cs, sig.clone()));
+                if let Some(hit) = cand_hit {
+                    hit
+                } else {
+                    let mut sorted_used = used.clone();
+                    sorted_used.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let mut best_gap: Option<(f64, f64)> = None;
+                    let mut g_cursor = act_s;
+                    for &(us, ue) in &sorted_used {
+                        let gap_end = (us - 0.25).max(g_cursor);
+                        if gap_end > g_cursor
+                            && best_gap.is_none_or(|(ba, bb)| gap_end - g_cursor > bb - ba)
                         {
-                            best_gap = Some((g_cursor, max_d));
+                            best_gap = Some((g_cursor, gap_end));
                         }
-                        best_gap.map(|(a, b)| (a + (b - a - shot_len) * 0.35, Vec::new()))
-                    })
-                    .unwrap_or((act_s, Vec::new()))
+                        g_cursor = g_cursor.max(ue + 0.25);
+                    }
+                    if max_d > g_cursor
+                        && best_gap.is_none_or(|(ba, bb)| max_d - g_cursor > bb - ba)
+                    {
+                        best_gap = Some((g_cursor, max_d));
+                    }
+                    if let Some((ga, gb)) = best_gap {
+                        let gw = gb - ga;
+                        if gw >= shot_len {
+                            (ga + (gw - shot_len) * 0.35, Vec::new())
+                        } else if gw >= 1.0 {
+                            shot_len = gw;
+                            (ga, Vec::new())
+                        } else if vo_segments.is_empty() && project.video_track.len() >= 2 {
+                            break;
+                        } else {
+                            (act_s, Vec::new())
+                        }
+                    } else if vo_segments.is_empty() && project.video_track.len() >= 2 {
+                        break;
+                    } else {
+                        (act_s, Vec::new())
+                    }
+                }
             };
             let picked_end = (picked_start + shot_len).min(max_d);
             used_windows[chosen_idx].push((picked_start, picked_end));
@@ -2824,6 +2841,28 @@ pub fn director_master_finish(
             vector_sfx_added = vr.sfx_added;
             if vector_sfx_added > 0 {
                 steps_applied.push(format!("spotted {vector_sfx_added} tactile vector SFX"));
+            }
+            if let Ok(vp) = crate::audit::audit_visual_pacing(project)
+                && vp.jump_cut_count > 0
+            {
+                let saved_pi_track = project.video_track.clone();
+                let pre_pi_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+                    .map(|g| g.score_0_100)
+                    .unwrap_or(100);
+                let pi = crate::reframe::auto_punch_in_project(project, 1.14, 0.0);
+                if pi.punch_ins_applied > 0 {
+                    let post_pi_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+                        .map(|g| g.score_0_100)
+                        .unwrap_or(pre_pi_gate);
+                    if post_pi_gate >= pre_pi_gate {
+                        steps_applied.push(format!(
+                            "applied {} punch-in cut(s) for same-source pacing",
+                            pi.punch_ins_applied
+                        ));
+                    } else {
+                        project.video_track = saved_pi_track;
+                    }
+                }
             }
             let saved_ramp_track = project.video_track.clone();
             let saved_ramp_markers = project.markers.clone();

@@ -2842,6 +2842,19 @@ pub fn audit_visual_pacing(
         }
     }
 
+    let boundary_scale = |clip: &kumocut_timeline::VideoClip, at_end: bool| -> f64 {
+        let target_t = if at_end { clip.duration_sec() } else { 0.0 };
+        clip.keyframes
+            .iter()
+            .filter(|k| k.property == KeyframeProperty::Scale)
+            .min_by(|x, y| {
+                (x.time_sec - target_t)
+                    .abs()
+                    .total_cmp(&(y.time_sec - target_t).abs())
+            })
+            .map(|k| k.value)
+            .unwrap_or(1.0)
+    };
     for i in 0..project.video_track.len().saturating_sub(1) {
         let a = &project.video_track[i];
         let b = &project.video_track[i + 1];
@@ -2857,7 +2870,8 @@ pub fn audit_visual_pacing(
             diff_sum += sim.mean_rgb_diff;
             diff_cnt += 1;
             let has_tr = project.transitions.iter().any(|t| t.after_clip_index == i);
-            if sim.mean_rgb_diff < 14.0 && a.source == b.source && !has_tr {
+            let has_punch_in = (boundary_scale(a, true) - boundary_scale(b, false)).abs() >= 0.08;
+            if sim.mean_rgb_diff < 14.0 && a.source == b.source && !has_tr && !has_punch_in {
                 let cut_t = insp.get(i).map(|c| c.timeline_end_sec).unwrap_or(0.0);
                 jump_cut_count += 1;
                 issues.push(VisualPacingIssue {

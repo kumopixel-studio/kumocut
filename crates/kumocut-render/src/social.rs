@@ -4088,10 +4088,15 @@ pub fn shape_pacing_curve(
         let last_src = &project.video_track[n - 1].source;
         let p = Path::new(last_src);
         if p.exists() && !is_still_image_source(last_src) {
-            probe_media(p)
+            let raw_dur = probe_media(p)
                 .ok()
                 .map(|i| i.duration_sec)
-                .unwrap_or(project.video_track[n - 1].out_sec)
+                .unwrap_or(project.video_track[n - 1].out_sec);
+            crate::highlight::detect_active_non_blank_span(p)
+                .ok()
+                .flatten()
+                .map(|(_, e)| e.min(raw_dur))
+                .unwrap_or(raw_dur)
         } else {
             project.video_track[n - 1].out_sec
         }
@@ -6143,20 +6148,53 @@ pub fn upgrade_closing_hero_shot(
     let old_out = project.video_track[last_idx].out_sec;
     let clip_dur = (old_out - old_in).max(0.1);
 
-    let score_probe = |p: &Path, i_s: f64, o_s: f64| -> (bool, f64, f64) {
+    let score_probe = |p: &Path, i_s: f64, o_s: f64| -> (bool, f64, f64, f64) {
         match crate::highlight::probe_clip_edge_intrusion(p, i_s, o_s) {
-            Some((intr, ce, cc, cm)) => (
-                intr,
-                ce + cc * 60.0 + cm.min(18.0) * 1.2 - if intr { 25.0 } else { 0.0 },
-                cm,
-            ),
-            None => (false, 0.0, 0.0),
+            Some((intr, ce, cc, cm)) => {
+                let raw_energy = ce + cc * 60.0;
+                let rank = raw_energy + cm.min(18.0) * 1.2 - if intr { 25.0 } else { 0.0 };
+                (intr, raw_energy, rank, cm)
+            }
+            None => (false, 0.0, 0.0, 0.0),
         }
     };
 
-    let (old_intr, old_score, old_motion) = score_probe(Path::new(&old_source), old_in, old_out);
+    let (old_intr, old_energy, old_score, old_motion) =
+        score_probe(Path::new(&old_source), old_in, old_out);
+
+    let mut prev_energies = Vec::new();
+    let mut prev_scores = Vec::new();
+    let mut prev_motions = Vec::new();
+    for c in &project.video_track[..last_idx] {
+        let (_, en, sc, cm) = score_probe(Path::new(&c.source), c.in_sec, c.out_sec);
+        if sc > 0.0 {
+            prev_energies.push(en);
+            prev_scores.push(sc);
+            prev_motions.push(cm);
+        }
+    }
+    let avg_prev_energy = if prev_energies.is_empty() {
+        0.0
+    } else {
+        prev_energies.iter().sum::<f64>() / prev_energies.len() as f64
+    };
+    let avg_prev = if prev_scores.is_empty() {
+        0.0
+    } else {
+        prev_scores.iter().sum::<f64>() / prev_scores.len() as f64
+    };
+    let avg_prev_motion = if prev_motions.is_empty() {
+        0.0
+    } else {
+        prev_motions.iter().sum::<f64>() / prev_motions.len() as f64
+    };
+    let weak_energy = old_energy < 14.0
+        || (project.video_track.len() >= 2
+            && old_energy < 24.0
+            && avg_prev_energy > 1.0
+            && old_energy < avg_prev_energy * 0.62);
     let marked = project.markers.iter().any(|m| m.author == "closing-hero");
-    if marked && !old_intr {
+    if marked && !old_intr && !weak_energy {
         let fade_out_added = ensure_closing_fade_out(project);
         return Ok(ClosingHeroShotReport {
             upgraded: false,
@@ -6174,25 +6212,6 @@ pub fn upgrade_closing_hero_shot(
         });
     }
 
-    let mut prev_scores = Vec::new();
-    let mut prev_motions = Vec::new();
-    for c in &project.video_track[..last_idx] {
-        let (_, sc, cm) = score_probe(Path::new(&c.source), c.in_sec, c.out_sec);
-        if sc > 0.0 {
-            prev_scores.push(sc);
-            prev_motions.push(cm);
-        }
-    }
-    let avg_prev = if prev_scores.is_empty() {
-        0.0
-    } else {
-        prev_scores.iter().sum::<f64>() / prev_scores.len() as f64
-    };
-    let avg_prev_motion = if prev_motions.is_empty() {
-        0.0
-    } else {
-        prev_motions.iter().sum::<f64>() / prev_motions.len() as f64
-    };
     let last_clip_ref = &project.video_track[last_idx];
     let has_cam_motion = last_clip_ref.motion != ClipMotion::None
         || last_clip_ref.keyframes.iter().any(|k| {
@@ -6205,6 +6224,7 @@ pub fn upgrade_closing_hero_shot(
     let static_tail =
         project.video_track.len() >= 2 && old_motion < static_thr && avg_prev_motion >= 6.0;
     let needs_upgrade = old_intr
+        || weak_energy
         || old_score < 16.0
         || static_tail
         || (project.video_track.len() >= 2
@@ -6282,7 +6302,7 @@ pub fn upgrade_closing_hero_shot(
         }
     }
 
-    let mut best: Option<(String, f64, f64, bool, f64)> = None; // (src, in_sec, rank_score, intr, motion)
+    let mut best: Option<(String, f64, f64, f64, bool, f64)> = None; // (src, in_sec, energy, rank_score, intr, motion)
     for src in eligible_sources {
         let sp = Path::new(&src);
         if !sp.exists() {
@@ -6294,6 +6314,10 @@ pub fn upgrade_closing_hero_shot(
         if info.duration_sec < clip_dur + 0.3 {
             continue;
         }
+        let active_span = crate::highlight::detect_active_non_blank_span(sp)
+            .ok()
+            .flatten()
+            .unwrap_or((0.0, info.duration_sec));
         let prev_windows: Vec<(f64, f64)> = project.video_track[..last_idx]
             .iter()
             .filter(|c| c.source == src)
@@ -6310,13 +6334,16 @@ pub fn upgrade_closing_hero_shot(
             if ce - cs < clip_dur - 0.05 {
                 continue;
             }
+            if cs < active_span.0 - 0.05 || ce > active_span.1 + 0.05 {
+                continue;
+            }
             let overlaps = prev_windows
                 .iter()
                 .any(|&(us, ue)| !(ce + 0.35 <= us || cs >= ue + 0.35));
             if overlaps {
                 continue;
             }
-            let (cand_intr, raw_sc, cand_motion) = score_probe(sp, cs, ce);
+            let (cand_intr, cand_energy, raw_sc, cand_motion) = score_probe(sp, cs, ce);
             if raw_sc <= 0.0 {
                 continue;
             }
@@ -6328,23 +6355,27 @@ pub fn upgrade_closing_hero_shot(
             let rank = raw_sc + asc_bonus;
             let replace = match &best {
                 None => true,
-                Some((_, _, best_rank, best_intr, best_motion)) => {
+                Some((_, _, best_energy, best_rank, best_intr, best_motion)) => {
                     (!cand_intr && *best_intr)
                         || (cand_intr == *best_intr
-                            && ((static_tail && cand_motion >= 4.0 && *best_motion < 4.0)
-                                || (static_tail
-                                    && (cand_motion >= 4.0) == (*best_motion >= 4.0)
-                                    && rank > *best_rank)
-                                || (!static_tail && rank > *best_rank)))
+                            && ((weak_energy && cand_energy >= 24.0 && *best_energy < 24.0)
+                                || ((cand_energy >= 24.0) == (*best_energy >= 24.0)
+                                    && ((static_tail
+                                        && cand_motion >= 4.0
+                                        && *best_motion < 4.0)
+                                        || (static_tail
+                                            && (cand_motion >= 4.0) == (*best_motion >= 4.0)
+                                            && rank > *best_rank)
+                                        || (!static_tail && rank > *best_rank)))))
                 }
             };
             if replace {
-                best = Some((src.clone(), cs, rank, cand_intr, cand_motion));
+                best = Some((src.clone(), cs, cand_energy, rank, cand_intr, cand_motion));
             }
         }
     }
 
-    let Some((best_src, best_in, best_rank, best_intr, best_motion)) = best else {
+    let Some((best_src, best_in, best_energy, best_rank, best_intr, best_motion)) = best else {
         let fade_out_added = ensure_closing_fade_out(project);
         return Ok(ClosingHeroShotReport {
             upgraded: false,
@@ -6365,7 +6396,8 @@ pub fn upgrade_closing_hero_shot(
     let clears_intr = old_intr && !best_intr;
     let lifts_static = old_motion < static_thr && best_motion >= 4.0;
     let beats_score = best_rank > old_score + 4.0;
-    if !clears_intr && !lifts_static && !beats_score {
+    let lifts_energy = weak_energy && (best_energy >= 24.0 || best_energy > old_energy + 4.0);
+    if !clears_intr && !lifts_static && !beats_score && !lifts_energy {
         let fade_out_added = ensure_closing_fade_out(project);
         return Ok(ClosingHeroShotReport {
             upgraded: false,
@@ -7103,7 +7135,13 @@ pub fn match_shot_color_consistency(
         let mut new_sat = old_sat as f64;
 
         let is_low_key = raw_y < 62.0;
-        if clips_scanned >= 2
+        if clips_scanned >= 2 && eff_y > before.median_luma + 38.0 && raw_y >= 95.0 {
+            let outlier_target = (before.median_luma + 32.0).min(target_luma).max(52.0);
+            let pull_b = ((outlier_target - raw_y) / 180.0).clamp(-0.18, 0.10);
+            if pull_b < new_b {
+                new_b = pull_b;
+            }
+        } else if clips_scanned >= 2
             && (eff_y - target_luma).abs() > 26.0
             && !(is_low_key && eff_y <= target_luma)
         {
@@ -7898,6 +7936,8 @@ pub fn clean_blank_frames(
         project
             .transitions
             .retain(|t| t.after_clip_index < max_tr_idx);
+    }
+    if clips_trimmed > 0 || clips_relocated > 0 || clips_removed > 0 {
         crate::grade::clamp_tracks_to_timeline_duration(project);
     }
 
