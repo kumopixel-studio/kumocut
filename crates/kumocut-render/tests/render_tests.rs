@@ -6433,3 +6433,112 @@ fn v2050_export_project_storyboard_sheet_and_markdown() {
     assert!(md.contains("v1") && md.contains("v2") && md.contains("v3"));
     assert!(md.contains("Opening Shot Note"));
 }
+
+#[test]
+fn v2053_post_brand_transitions_stay_100_and_exhausted_source_switches() {
+    use kumocut_render::{
+        BrandKitOptions, DirectorAutoEditOptions, DirectorGenre, apply_brand_kit,
+        apply_smart_transitions, audit_cut_continuity, director_auto_edit, evaluate_quality_gate,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let short_a = dir.path().join("short_a.mp4");
+    let long_b = dir.path().join("long_b.mp4");
+    let mid_c = dir.path().join("mid_c.mp4");
+
+    for (col, dur, p) in [
+        ("0x224466", "5.5", &short_a),
+        ("0x225544", "20.0", &long_b),
+        ("0x553322", "5.5", &mid_c),
+    ] {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={col}:size=480x270:rate=24:duration={dur}"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency=440:duration={dur}"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    }
+
+    // 1. Apply Brand Kit FIRST, then smart transitions (Crossfade shortens total_dur) -> MUST remain 100/100
+    let mut branded = TimelineProject::new_with_preset("brand_tr", ProjectPreset::Landscape16x9);
+    for p in [&short_a, &long_b, &mid_c] {
+        branded
+            .add_video_clip(
+                p.to_string_lossy().to_string(),
+                0.0,
+                4.8,
+                0.6,
+                false,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    apply_brand_kit(
+        &mut branded,
+        &BrandKitOptions {
+            genre: DirectorGenre::ExploreVlog,
+            brand_name: Some("KumoCut Test".to_string()),
+            badge_corner: "top-right".to_string(),
+            subtitle_style: None,
+            subtitle_animation: None,
+            lut_dir: None,
+            enable_room_tone: true,
+        },
+    );
+    let tr = apply_smart_transitions(&mut branded, DirectorGenre::ExploreVlog, 4, true).unwrap();
+    assert!(tr.transitions_added >= 2);
+    let gate = evaluate_quality_gate(&branded, None, 0).unwrap();
+    assert_eq!(
+        gate.score_0_100, 100,
+        "expected 100/100 after clamp: {gate:?}"
+    );
+
+    // 2. Exhausted short_a (5.5s) switches to long_b (20s) with zero duplicate source-range warnings
+    let opts = DirectorAutoEditOptions {
+        project_name: "v2053_exhaust".to_string(),
+        genre: DirectorGenre::ExploreVlog,
+        media_paths: vec![short_a, long_b],
+        media_descriptions: Vec::new(),
+        voice_text: None,
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: None,
+        subtitle_author: None,
+        chapters: Vec::new(),
+        quote_highlight: None,
+        target_duration_sec: Some(16.0),
+        work_dir: dir.path().join("work"),
+        allow_offline_tts: false,
+    };
+    let (proj, _) = director_auto_edit(&opts).unwrap();
+    let audit = audit_cut_continuity(&proj, None).unwrap();
+    assert!(
+        !audit
+            .pacing_warnings
+            .iter()
+            .any(|w| w.contains("duplicate source range")),
+        "unexpected duplicate warnings: {:?}, clips={:?}",
+        audit.pacing_warnings,
+        proj.video_track
+            .iter()
+            .map(|c| (&c.source, c.in_sec, c.out_sec))
+            .collect::<Vec<_>>()
+    );
+}

@@ -519,6 +519,10 @@ pub fn apply_smart_transitions(
         }
     }
 
+    if !placements.is_empty() {
+        crate::grade::clamp_tracks_to_timeline_duration(project);
+    }
+
     Ok(SmartTransitionReport {
         genre: genre.as_str().to_string(),
         transitions_added: placements.len(),

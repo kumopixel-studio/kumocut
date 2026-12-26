@@ -699,6 +699,39 @@ pub fn director_auto_edit(
                     }
                 }
             }
+            // Tier 2: if chosen source has no unused temporal gap >= tentative_len,
+            // switch to whichever other source has the largest remaining temporal headroom.
+            let max_unused_gap = |si: usize, req_len: f64| -> Option<f64> {
+                let dur = probed[si].1.duration_sec;
+                if dur <= 0.25 {
+                    return None;
+                }
+                let mut used_s = used_windows[si].clone();
+                used_s.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut best = 0.0_f64;
+                let mut cur = 0.0_f64;
+                for &(us, ue) in &used_s {
+                    let g = (us - 0.25 - cur).max(0.0);
+                    if g > best {
+                        best = g;
+                    }
+                    cur = cur.max(ue + 0.25);
+                }
+                let tail = (dur - cur).max(0.0);
+                if tail > best {
+                    best = tail;
+                }
+                (best >= req_len).then_some(best)
+            };
+            if max_unused_gap(chosen_idx, tentative_len).is_none() {
+                let best_alt = (0..probed.len())
+                    .filter(|&alt| alt != chosen_idx)
+                    .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
+                    .max_by(|a, b| a.1.total_cmp(&b.1));
+                if let Some((alt, _)) = best_alt {
+                    chosen_idx = alt;
+                }
+            }
         }
         let (ref p, ref info) = probed[chosen_idx];
         let is_still = info.duration_sec <= 0.25;

@@ -344,6 +344,51 @@ pub struct AutoFixReport {
 
 /// Self-healing quality gate pass: normalizes subtitles, clamps source-duration overshoots,
 /// adds subtle motion to static long clips (`>8.5s`), and optionally softens harsh luminance cuts.
+/// Clamps trailing `vector_overlays`, `sfx_track`, `markers`, `bgm_track`, and out-of-bounds
+/// subtitles so nothing overshoots `project.total_duration_sec()` after transitions shorten the cut.
+pub fn clamp_tracks_to_timeline_duration(project: &mut TimelineProject) -> usize {
+    let total_dur = project.total_duration_sec();
+    if total_dur <= 0.1 {
+        return 0;
+    }
+    let max_t = ((total_dur - 0.05).max(0.05) * 100.0).round() / 100.0;
+    let total_r = (total_dur * 100.0).round() / 100.0;
+    let mut fixed = 0_usize;
+
+    for v in &mut project.vector_overlays {
+        if v.end_sec > total_dur + 0.01 {
+            v.end_sec = max_t;
+            if v.start_sec >= v.end_sec - 0.1 {
+                v.start_sec = (v.end_sec - 0.5).max(0.0);
+            }
+            fixed += 1;
+        }
+    }
+    for s in &mut project.sfx_track {
+        if s.at_sec > total_dur {
+            s.at_sec = max_t;
+            fixed += 1;
+        }
+    }
+    for m in &mut project.markers {
+        if m.time_sec > total_dur + 0.01 {
+            m.time_sec = max_t;
+            fixed += 1;
+        }
+    }
+    for b in &mut project.bgm_track {
+        if let Some(end) = b.end_sec
+            && end > total_dur + 0.05
+        {
+            b.end_sec = Some(total_r);
+            fixed += 1;
+        }
+    }
+    let norm = normalize_subtitles(project, 0.02, 0.0);
+    fixed += norm.out_of_bounds_clamped;
+    fixed
+}
+
 pub fn auto_fix_quality_gate(
     project: &mut TimelineProject,
     apply_grade: bool,
@@ -386,6 +431,13 @@ pub fn auto_fix_quality_gate(
     if static_fixed > 0 {
         fixes_applied.push(format!(
             "added SlowZoomIn to {static_fixed} static long clip(s)"
+        ));
+    }
+
+    let tail_clamped = clamp_tracks_to_timeline_duration(project);
+    if tail_clamped > 0 {
+        fixes_applied.push(format!(
+            "clamped {tail_clamped} trailing track item(s) to timeline duration"
         ));
     }
 

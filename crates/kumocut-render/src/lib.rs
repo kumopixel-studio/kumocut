@@ -67,7 +67,8 @@ pub use ffmpeg::{
 pub use grade::{
     AutoFixReport, AutoGradeClipResult, AutoGradeReport, BrandKitOptions, BrandKitReport,
     CinemaLookReport, QualityGateReport, apply_brand_kit, apply_genre_cinema_look,
-    auto_fix_quality_gate, auto_grade_project, evaluate_quality_gate,
+    auto_fix_quality_gate, auto_grade_project, clamp_tracks_to_timeline_duration,
+    evaluate_quality_gate,
 };
 pub use highlight::{
     HighlightSelectionReport, HighlightWindow, ShotSimilarityReport, compare_media_shots,
