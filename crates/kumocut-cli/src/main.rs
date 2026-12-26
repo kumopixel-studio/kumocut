@@ -28,13 +28,13 @@ use kumocut_render::{
     apply_choreographed_speed_ramps, apply_dialogue_j_cuts, apply_edge_safe_blur_fill,
     apply_focal_ken_burns, apply_genre_cinema_look, apply_outro_breathing_hold,
     apply_smart_transitions_with_l_cut, apply_text_edits, apply_transcript_to_project, audit_audio,
-    audit_audio_continuity, audit_audio_mix_balance, audit_clip_framing, audit_cut_continuity,
-    audit_documentary, audit_publish_readiness, audit_retention_pacing, audit_shot_boundaries,
-    audit_story_coherence, audit_subtitle_readability, audit_transition_harmony,
-    audit_visual_overlays, audit_visual_pacing, auto_balance_audio_mix, auto_cut_into_project,
-    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project, balance_live_ambience,
-    build_chapter_cards, build_cold_open_hook, build_editable_transcript,
+    audit_audio_continuity, audit_audio_mix_balance, audit_clip_framing, audit_color_consistency,
+    audit_cut_continuity, audit_documentary, audit_publish_readiness, audit_retention_pacing,
+    audit_shot_boundaries, audit_story_coherence, audit_subtitle_readability,
+    audit_transition_harmony, audit_visual_overlays, audit_visual_pacing, auto_balance_audio_mix,
+    auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters, auto_grade_project,
+    auto_punch_in_project, auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project,
+    balance_live_ambience, build_chapter_cards, build_cold_open_hook, build_editable_transcript,
     build_editable_transcript_from_subtitles, build_short_project_from_candidate,
     build_social_delivery_pack, clean_shot_boundaries, compare_media_shots,
     detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
@@ -46,10 +46,10 @@ use kumocut_render::{
     extract_viral_shorts, fix_vertical_safe_zones, generate_contact_sheet,
     generate_project_proxies, ingest_media, inject_climax_stings, inject_music_breath_dropouts,
     inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
-    parse_chapter_list, plan_documentary_gaps, polish_subtitles, probe_clip_color_stats,
-    probe_media, probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
-    rebalance_genre_transitions, rebalance_subtitle_phrasing, remix_bgm_to_duration,
-    render_project, render_project_thumbnail_poster_with_layout,
+    match_shot_color_consistency, parse_chapter_list, plan_documentary_gaps, polish_subtitles,
+    probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
+    probe_subject_trajectory, rebalance_genre_transitions, rebalance_subtitle_phrasing,
+    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
     render_thumbnail_poster_with_layout, reposition_overlays_for_subject,
     resolve_vector_overlay_collisions, select_best_clip_segment, shape_pacing_curve,
     smooth_cut_luminance_seams, snap_dialogue_cuts_to_silence, snap_overlays_to_cuts,
@@ -1161,6 +1161,12 @@ enum TimelineCommands {
         project: PathBuf,
         #[arg(long, default_value_t = 0.24)]
         threshold: f64,
+    },
+    /// Gently harmonize multi-camera exposure and saturation while preserving low-key dark shots.
+    MatchColor {
+        project: PathBuf,
+        #[arg(long, default_value_t = 0.65)]
+        strength: f64,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -2318,6 +2324,8 @@ enum AuditCommands {
         #[arg(long, default_value_t = 0.24)]
         threshold: f64,
     },
+    /// Audit multi-camera exposure and saturation consistency (protecting low-key dark shots).
+    Color { project: PathBuf },
 }
 
 fn emit<T: serde::Serialize>(json_mode: bool, value: &T, human: &str) -> Result<()> {
@@ -4187,6 +4195,22 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                 ),
             )
         }
+        TimelineCommands::MatchColor { project, strength } => {
+            let (report, _) =
+                mutate_and_save(&project, |p| Ok(match_shot_color_consistency(p, strength)?))?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Color matched: {} -> {} | adjusted={} target_luma={:.1} target_sat={:.1}",
+                    report.before_score_0_100,
+                    report.after_score_0_100,
+                    report.clips_adjusted,
+                    report.target_luma,
+                    report.target_saturation
+                ),
+            )
+        }
         TimelineCommands::AddSplitScreen {
             project,
             left_source,
@@ -5668,6 +5692,21 @@ fn handle_audit(json_mode: bool, action: AuditCommands) -> Result<()> {
                     report.flash_head_count,
                     report.flash_tail_count,
                     report.internal_cuts_total
+                ),
+            )
+        }
+        AuditCommands::Color { project } => {
+            let proj = load_project(&project)?;
+            let report = audit_color_consistency(&proj)?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Color consistency audit: score={}/100 exposure_outliers={} sat_clashes={} ungraded_mc={}",
+                    report.color_score_0_100,
+                    report.exposure_outliers,
+                    report.saturation_clashes,
+                    report.ungraded_multi_camera
                 ),
             )
         }

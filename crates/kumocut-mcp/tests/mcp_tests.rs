@@ -154,7 +154,7 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 150);
+    assert_eq!(tools.len(), 152);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(tool_names.contains(&"audit_visual_pacing"));
@@ -1910,4 +1910,63 @@ fn mcp_v2142_audit_shot_boundaries_and_clean_boundaries() {
     assert_eq!(c2["clips_slipped"], 0, "{c2}");
     let b2 = parse_tool_payload(&resps[5]);
     assert_eq!(b2["boundary_score_0_100"], 100, "{b2}");
+}
+
+#[test]
+fn mcp_v2146_audit_color_and_match_color() {
+    let dir = TempDir::new().unwrap();
+    let muted = dir.path().join("muted.mp4");
+    let cyan = dir.path().join("cyan.mp4");
+    let noir = dir.path().join("noir.mp4");
+    for (p, color) in [
+        (&muted, "0x5A626C"),
+        (&cyan, "0x689EC0"),
+        (&noir, "0x181A20"),
+    ] {
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:size=320x180:rate=24:duration=2.0"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-y",
+                ])
+                .arg(p)
+                .status()
+                .expect("ffmpeg")
+                .success()
+        );
+    }
+
+    let project_path = dir.path().join("v2146.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2146","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":muted.to_string_lossy(),"in_sec":0.0,"out_sec":2.0}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":cyan.to_string_lossy(),"in_sec":0.0,"out_sec":2.0}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":noir.to_string_lossy(),"in_sec":0.0,"out_sec":2.0}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"audit_color_consistency","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_match_shot_color","arguments":{"project":proj,"strength":0.65}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"timeline_match_shot_color","arguments":{"project":proj}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(4) {
+        parse_tool_payload(r);
+    }
+    let bad = parse_tool_payload(&resps[4]);
+    assert!(bad["color_score_0_100"].as_u64().unwrap() < 80, "{bad}");
+    let m1 = parse_tool_payload(&resps[5]);
+    assert!(m1["clips_adjusted"].as_u64().unwrap() >= 1, "{m1}");
+    assert_eq!(m1["after_score_0_100"], 100, "{m1}");
+    let m2 = parse_tool_payload(&resps[6]);
+    assert_eq!(m2["clips_adjusted"], 0, "{m2}");
 }

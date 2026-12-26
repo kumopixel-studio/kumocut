@@ -2741,3 +2741,71 @@ fn cli_v2142_audit_shot_boundaries_and_clean_boundaries() {
     let b2 = run_cli_json(&["audit", "shot-boundaries", &proj, "--threshold", "0.24"]);
     assert_eq!(b2["boundary_score_0_100"], 100, "{b2}");
 }
+
+#[test]
+fn cli_v2146_audit_color_and_match_color() {
+    let dir = TempDir::new().unwrap();
+    let muted = dir.path().join("muted.mp4");
+    let cyan = dir.path().join("cyan.mp4");
+    let noir = dir.path().join("noir.mp4");
+    for (p, color) in [
+        (&muted, "0x5A626C"),
+        (&cyan, "0x689EC0"),
+        (&noir, "0x181A20"),
+    ] {
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:size=320x180:rate=24:duration=2.0"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-y",
+                ])
+                .arg(p)
+                .status()
+                .expect("ffmpeg")
+                .success()
+        );
+    }
+
+    let proj_path = dir.path().join("v2146_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2146_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    for p in [&muted, &cyan, &noir] {
+        run_cli_json(&[
+            "timeline",
+            "add-clip",
+            &proj,
+            "--source",
+            &p.to_string_lossy(),
+            "--in",
+            "0.0",
+            "--out",
+            "2.0",
+        ]);
+    }
+
+    let c_bad = run_cli_json(&["audit", "color", &proj]);
+    assert!(c_bad["color_score_0_100"].as_u64().unwrap() < 80, "{c_bad}");
+    let m1 = run_cli_json(&["timeline", "match-color", &proj, "--strength", "0.65"]);
+    assert!(m1["clips_adjusted"].as_u64().unwrap() >= 1, "{m1}");
+    assert_eq!(m1["after_score_0_100"], 100, "{m1}");
+    let m2 = run_cli_json(&["timeline", "match-color", &proj]);
+    assert_eq!(m2["clips_adjusted"], 0, "{m2}");
+}
