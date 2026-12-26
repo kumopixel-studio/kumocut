@@ -7,8 +7,8 @@ use serde::{Deserialize, Serialize};
 use image::{Rgba, RgbaImage};
 use kumocut_assets::{analyze_wav, synthesize_cinema_sfx};
 use kumocut_timeline::{
-    AudioBedKind, EasingKind, Keyframe, KeyframeProperty, TimelineProject, TransitionKind,
-    VectorOverlayKind, WeChatTheme,
+    AudioBedKind, ClipMotion, EasingKind, Keyframe, KeyframeProperty, TimelineProject,
+    TransitionKind, VectorOverlayKind, WeChatTheme,
 };
 
 use crate::director::DirectorGenre;
@@ -2041,4 +2041,124 @@ pub fn export_animated_preview(
         duration_sec: (dur * 100.0).round() / 100.0,
         size_bytes,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PatternInterruptItem {
+    pub clip_index: usize,
+    pub clip_id: String,
+    pub timeline_start_sec: f64,
+    pub duration_sec: f64,
+    pub action: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PatternInterruptReport {
+    pub genre: String,
+    pub max_hold_sec: f64,
+    pub clips_scanned: usize,
+    pub interrupts_added: usize,
+    pub skipped_already_dynamic: usize,
+    pub items: Vec<PatternInterruptItem>,
+}
+
+/// Injects restrained motion or midpoint `Scale` push-in pattern interrupts into static clips
+/// that exceed `max_hold_sec` (genre-tuned defaults) so retention never stalls.
+pub fn inject_pattern_interrupts(
+    project: &mut TimelineProject,
+    genre: DirectorGenre,
+    max_hold_sec: Option<f64>,
+) -> PatternInterruptReport {
+    let default_hold = match genre {
+        DirectorGenre::HypeMontage
+        | DirectorGenre::Tvc
+        | DirectorGenre::ShortDrama
+        | DirectorGenre::Explainer => 3.8_f64,
+        DirectorGenre::PodcastClip | DirectorGenre::KnowledgeTalk | DirectorGenre::Compare => 4.5,
+        DirectorGenre::Documentary | DirectorGenre::Vlog | DirectorGenre::ExploreVlog => 6.5,
+    };
+    let max_hold = max_hold_sec.unwrap_or(default_hold).clamp(2.0, 12.0);
+    let spans = project.inspect().video_clips;
+    let clips_scanned = spans.len();
+    let mut skipped_already_dynamic = 0_usize;
+    let mut items = Vec::new();
+    let mut zoom_toggle = 0_usize;
+
+    for (i, span) in spans.iter().enumerate() {
+        let Some(clip) = project.video_track.get_mut(i) else {
+            continue;
+        };
+        let is_dynamic = clip.motion != ClipMotion::None
+            || clip.keyframes.iter().any(|k| {
+                matches!(
+                    k.property,
+                    KeyframeProperty::Scale | KeyframeProperty::CropX
+                )
+            })
+            || clip.has_speed_ramp();
+        if is_dynamic {
+            skipped_already_dynamic += 1;
+            continue;
+        }
+        let dur = (span.timeline_end_sec - span.timeline_start_sec).max(0.0);
+        if dur < max_hold {
+            continue;
+        }
+        let action = if dur >= max_hold + 1.5 {
+            let t1 = ((dur * 0.48) * 100.0).round() / 100.0;
+            let t2 = ((dur * 0.58) * 100.0).round() / 100.0;
+            let t3 = (dur * 100.0).round() / 100.0;
+            clip.keyframes.extend([
+                Keyframe {
+                    time_sec: 0.0,
+                    property: KeyframeProperty::Scale,
+                    value: 1.0,
+                    easing: EasingKind::EaseInOut,
+                },
+                Keyframe {
+                    time_sec: t1,
+                    property: KeyframeProperty::Scale,
+                    value: 1.0,
+                    easing: EasingKind::EaseInOut,
+                },
+                Keyframe {
+                    time_sec: t2,
+                    property: KeyframeProperty::Scale,
+                    value: 1.08,
+                    easing: EasingKind::EaseInOut,
+                },
+                Keyframe {
+                    time_sec: t3,
+                    property: KeyframeProperty::Scale,
+                    value: 1.04,
+                    easing: EasingKind::EaseInOut,
+                },
+            ]);
+            "scale_push_in_1.08x"
+        } else if zoom_toggle.is_multiple_of(2) {
+            clip.motion = ClipMotion::SlowZoomIn;
+            zoom_toggle += 1;
+            "slow_zoom_in"
+        } else {
+            clip.motion = ClipMotion::SlowZoomOut;
+            zoom_toggle += 1;
+            "slow_zoom_out"
+        };
+        items.push(PatternInterruptItem {
+            clip_index: i,
+            clip_id: clip.id.clone(),
+            timeline_start_sec: (span.timeline_start_sec * 100.0).round() / 100.0,
+            duration_sec: (dur * 100.0).round() / 100.0,
+            action: action.to_string(),
+        });
+    }
+
+    PatternInterruptReport {
+        genre: genre.as_str().to_string(),
+        max_hold_sec: (max_hold * 100.0).round() / 100.0,
+        clips_scanned,
+        interrupts_added: items.len(),
+        skipped_already_dynamic,
+        items,
+    }
 }

@@ -1271,11 +1271,16 @@ pub fn director_auto_edit(
         })
         .clamp(1.2, 4.2)
         .min((total_dur - 0.8).max(1.2));
+        let title_y = if preset != ProjectPreset::ShortDrama9x16 && !vo_segments.is_empty() {
+            0.72
+        } else {
+            0.82
+        };
         let _ = project.add_vector_overlay(
             title_start,
             title_end,
             0.22,
-            0.82,
+            title_y,
             VectorOverlayKind::LowerThird {
                 title: title.to_string(),
                 subtitle: opts.subtitle_author.clone().unwrap_or_default(),
@@ -1374,6 +1379,97 @@ pub fn director_auto_edit(
                 if !cur.is_empty() {
                     chunks.push(cur);
                 }
+                // 1-pass CJK compound-noun & dangling-lead cohesion polish between adjacent chunks.
+                let is_dangling_lead = |w: &str| {
+                    matches!(
+                        w.trim(),
+                        "的" | "和"
+                            | "与"
+                            | "或"
+                            | "把"
+                            | "被"
+                            | "将"
+                            | "在"
+                            | "是"
+                            | "让"
+                            | "给"
+                            | "向"
+                            | "从"
+                            | "对"
+                    )
+                };
+                let is_bound_suffix_lead = |w: &str| {
+                    w.trim().chars().next().is_some_and(|c| {
+                        matches!(
+                            c,
+                            '声' | '者'
+                                | '感'
+                                | '度'
+                                | '化'
+                                | '性'
+                                | '率'
+                                | '力'
+                                | '器'
+                                | '机'
+                                | '线'
+                                | '面'
+                                | '点'
+                                | '段'
+                                | '层'
+                                | '区'
+                                | '的'
+                                | '了'
+                                | '着'
+                                | '过'
+                                | '们'
+                                | '中'
+                                | '里'
+                                | '上'
+                                | '下'
+                        )
+                    })
+                };
+                let chunk_units = |ch: &[&kumocut_timeline::TimedWord]| -> f64 {
+                    ch.iter().map(|w| text_units(&w.text)).sum()
+                };
+                for k in 0..chunks.len().saturating_sub(1) {
+                    if chunks[k].len() < 2 || chunks[k + 1].is_empty() {
+                        continue;
+                    }
+                    let last_tok = chunks[k].last().unwrap().text.as_str();
+                    let next_tok = chunks[k + 1][0].text.as_str();
+                    let needs_move = is_dangling_lead(last_tok) || is_bound_suffix_lead(next_tok);
+                    if !needs_move {
+                        continue;
+                    }
+                    let last_u = text_units(last_tok);
+                    let next_u = text_units(next_tok);
+                    let next_chunk_u = chunk_units(&chunks[k + 1]);
+                    let cur_chunk_u = chunk_units(&chunks[k]);
+                    if is_bound_suffix_lead(next_tok) && next_chunk_u + last_u <= max_u {
+                        let moved = chunks[k].pop().unwrap();
+                        chunks[k + 1].insert(0, moved);
+                        // If a dangling conjunction (e.g. "和") is now exposed at the tail of chunk k, pull it down too.
+                        if chunks[k].len() >= 2 && is_dangling_lead(&chunks[k].last().unwrap().text)
+                        {
+                            let conj_u = text_units(&chunks[k].last().unwrap().text);
+                            if chunk_units(&chunks[k + 1]) + conj_u <= max_u {
+                                let conj = chunks[k].pop().unwrap();
+                                chunks[k + 1].insert(0, conj);
+                            }
+                        }
+                    } else if is_bound_suffix_lead(next_tok)
+                        && chunks[k + 1].len() >= 2
+                        && cur_chunk_u + next_u <= max_u
+                    {
+                        let pulled = chunks[k + 1].remove(0);
+                        chunks[k].push(pulled);
+                    } else if is_dangling_lead(last_tok) && next_chunk_u + last_u <= max_u {
+                        let moved = chunks[k].pop().unwrap();
+                        chunks[k + 1].insert(0, moved);
+                    }
+                }
+                chunks.retain(|c| !c.is_empty());
                 for chunk in chunks {
                     let mut text = String::new();
                     let mut prev_ascii = false;

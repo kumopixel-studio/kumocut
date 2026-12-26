@@ -7272,3 +7272,196 @@ fn v2065_lcut_config_chapter_cleanup_contrast_audit_and_vertical_safe_zone() {
     let res = render_project(&proj, &RenderOptions::new(&out_mp4)).unwrap();
     assert!(out_mp4.exists() && res.duration_sec > 5.0);
 }
+
+#[test]
+fn v2069_amber_visualizer_bilingual_broll_saliency_reframe_and_retention_pacing() {
+    use kumocut_render::{
+        BrollBeatQuery, BrollCandidate, DirectorGenre, RenderOptions, audit_retention_pacing,
+        inject_pattern_interrupts, match_broll_to_script, probe_subject_trajectory, render_project,
+    };
+    use kumocut_timeline::{
+        AudioVisualizerConfig, AudioVisualizerStyle, FitMode, ProjectPreset, TimelineProject,
+    };
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Bilingual cross-lingual concept bridge matches CJK beats to English stems with empty descriptions
+    let cands = vec![
+        BrollCandidate {
+            id: "0".into(),
+            path: "art2_rollout_jan2026.mp4".into(),
+            description: String::new(),
+            tags: vec![],
+            duration_sec: 10.0,
+        },
+        BrollCandidate {
+            id: "1".into(),
+            path: "tokyo_yamanote_cc0.mp4".into(),
+            description: String::new(),
+            tags: vec![],
+            duration_sec: 10.0,
+        },
+        BrollCandidate {
+            id: "2".into(),
+            path: "ocean_waves_kalaloch.mp4".into(),
+            description: String::new(),
+            tags: vec![],
+            duration_sec: 10.0,
+        },
+    ];
+    let beats = vec![
+        BrollBeatQuery {
+            beat_id: "b0".into(),
+            text: "清晨的第一班列车穿过都市".into(),
+            start_sec: 0.0,
+            end_sec: 4.0,
+        },
+        BrollBeatQuery {
+            beat_id: "b1".into(),
+            text: "巨浪拍响海岸线".into(),
+            start_sec: 4.0,
+            end_sec: 8.0,
+        },
+        BrollBeatQuery {
+            beat_id: "b2".into(),
+            text: "人类把目光投向更远的星海".into(),
+            start_sec: 8.0,
+            end_sec: 12.0,
+        },
+    ];
+    let matched = match_broll_to_script(&beats, &cands);
+    assert_eq!(matched[0].candidate_id, "1", "{matched:?}");
+    assert_eq!(matched[1].candidate_id, "2", "{matched:?}");
+    assert_eq!(matched[2].candidate_id, "0", "{matched:?}");
+
+    // 2. Non-face structural saliency tracks off-center dark tower against bright sky
+    let tower = tmp.path().join("offcenter_tower.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x5098f0:size=320x180:rate=24:duration=2.0",
+        "-vf",
+        "drawbox=x=20:y=20:w=55:h=150:color=0x222222:t=fill",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        tower.to_str().unwrap(),
+    ]);
+    let traj = probe_subject_trajectory(&tower, 0.0, 2.0, 2.0).unwrap();
+    assert!(!traj.samples.is_empty());
+    let avg_x: f32 = traj.samples.iter().map(|s| s.crop_x).sum::<f32>() / traj.samples.len() as f32;
+    assert!(
+        avg_x < -0.25,
+        "expected saliency reframe to track left tower (crop_x < -0.25), got {avg_x:.3}"
+    );
+
+    // 3. Mono-summed AudioVisualizer renders rich #F59E0B amber (NOT washed-out white)
+    let dark_audio = tmp.path().join("dark_tone.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x0b0e14:size=320x180:rate=24:duration=2.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=2.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-y",
+        dark_audio.to_str().unwrap(),
+    ]);
+    let mut vp = TimelineProject::new_with_preset("v2069_viz", ProjectPreset::Landscape16x9);
+    vp.canvas.width = 320;
+    vp.canvas.height = 180;
+    vp.add_video_clip(
+        dark_audio.to_string_lossy().to_string(),
+        0.0,
+        2.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    vp.audio_visualizer = Some(AudioVisualizerConfig {
+        style: AudioVisualizerStyle::SpectrumBars,
+        x_ratio: 0.10,
+        y_ratio: 0.35,
+        width_ratio: 0.80,
+        height_ratio: 0.35,
+        color: "#F59E0B".to_string(),
+        opacity: 1.0,
+    });
+    let viz_mp4 = tmp.path().join("v2069_viz_out.mp4");
+    render_project(&vp, &RenderOptions::new(&viz_mp4)).unwrap();
+    let frame_out = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-ss",
+            "0.8",
+            "-i",
+            viz_mp4.to_str().unwrap(),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .output()
+        .expect("ffmpeg frame dump");
+    assert!(frame_out.status.success() && frame_out.stdout.len() >= 320 * 180 * 3);
+    let (mut sr, mut sg, mut sb, mut hits) = (0_u64, 0_u64, 0_u64, 0_u64);
+    for px in frame_out.stdout[..320 * 180 * 3].as_chunks::<3>().0 {
+        if px[0] >= 100 {
+            sr += px[0] as u64;
+            sg += px[1] as u64;
+            sb += px[2] as u64;
+            hits += 1;
+        }
+    }
+    assert!(
+        hits >= 20,
+        "expected visible spectrum bar pixels, got {hits}"
+    );
+    let (mr, mg, mb) = (sr / hits, sg / hits, sb / hits);
+    assert!(
+        mr > mg && mg > mb && mr - mb >= 60,
+        "expected rich #F59E0B amber bars (R>G>B, R-B>=60), got RGB=({mr},{mg},{mb}) hits={hits}"
+    );
+
+    // 4. Retention pacing audit flags static 7s clip & inject_pattern_interrupts cures it
+    let mut pp = TimelineProject::new_with_preset("v2069_pace", ProjectPreset::Landscape16x9);
+    pp.add_video_clip(
+        tower.to_string_lossy().to_string(),
+        0.0,
+        7.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let p_before = audit_retention_pacing(&pp, 4.5);
+    assert_eq!(p_before.drop_off_risks.len(), 1, "{p_before:?}");
+    let inj = inject_pattern_interrupts(&mut pp, DirectorGenre::Explainer, None);
+    assert_eq!(inj.interrupts_added, 1, "{inj:?}");
+    let p_after = audit_retention_pacing(&pp, 4.5);
+    assert!(p_after.drop_off_risks.is_empty(), "{p_after:?}");
+    assert!(
+        p_after.retention_score_0_100 > p_before.retention_score_0_100,
+        "before={p_before:?} after={p_after:?}"
+    );
+}

@@ -4,8 +4,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use kumocut_timeline::{
-    ClipMotion, SubtitlePosition, TimelineProject, TransitionKind, VectorOverlayItem,
-    VectorOverlayKind,
+    ClipMotion, KeyframeProperty, SubtitlePosition, TimelineProject, TransitionKind,
+    VectorOverlayItem, VectorOverlayKind,
 };
 
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
@@ -1458,4 +1458,176 @@ pub fn audit_subtitle_readability(
         vertical_safe_zone_warnings,
         samples,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PacingRiskZone {
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub duration_sec: f64,
+    pub clip_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RetentionPacingReport {
+    pub total_duration_sec: f64,
+    pub clip_count: usize,
+    pub avg_shot_len_sec: f64,
+    pub min_shot_len_sec: f64,
+    pub max_shot_len_sec: f64,
+    pub cuts_per_min: f64,
+    pub hook_ready: bool,
+    pub hook_notes: Vec<String>,
+    pub dynamic_clip_ratio: f64,
+    pub sfx_coverage_ratio: f64,
+    pub jl_cut_ratio: f64,
+    pub retention_score_0_100: u32,
+    pub drop_off_risks: Vec<PacingRiskZone>,
+}
+
+/// Evaluates creator-retention pacing: 3-second hook strength, average shot length,
+/// cuts/min, static-hold drop-off risk zones, motion ratio, SFX cut coverage & J/L-cut flow.
+pub fn audit_retention_pacing(
+    project: &TimelineProject,
+    max_static_hold_sec: f64,
+) -> RetentionPacingReport {
+    let max_hold = max_static_hold_sec.clamp(2.0, 12.0);
+    let clips = project.inspect().video_clips;
+    let total_dur = project.total_duration_sec().max(0.0);
+    if clips.is_empty() || total_dur <= 0.05 {
+        return RetentionPacingReport {
+            total_duration_sec: round2(total_dur),
+            clip_count: 0,
+            avg_shot_len_sec: 0.0,
+            min_shot_len_sec: 0.0,
+            max_shot_len_sec: 0.0,
+            cuts_per_min: 0.0,
+            hook_ready: false,
+            hook_notes: vec!["timeline has no video clips".to_string()],
+            dynamic_clip_ratio: 0.0,
+            sfx_coverage_ratio: 0.0,
+            jl_cut_ratio: 0.0,
+            retention_score_0_100: 0,
+            drop_off_risks: Vec::new(),
+        };
+    }
+
+    let first_cut = clips[0].timeline_end_sec;
+    let has_opening_cut = first_cut <= 3.8;
+    let has_opening_card = project.vector_overlays.iter().any(|v| v.start_sec <= 1.5);
+    let has_immediate_speech = project.subtitle_track.iter().any(|s| s.start_sec <= 1.0);
+    let has_opening_audio_hit = project.sfx_track.iter().any(|s| s.at_sec <= 1.5)
+        || project.bgm_track.iter().any(|b| b.start_sec <= 0.5);
+    let hook_ready =
+        has_opening_cut || has_opening_card || has_immediate_speech || has_opening_audio_hit;
+    let mut hook_notes = Vec::new();
+    if has_opening_cut {
+        hook_notes.push(format!("opening cut at {first_cut:.2}s"));
+    }
+    if has_opening_card {
+        hook_notes.push("opening graphic card <= 1.5s".to_string());
+    }
+    if has_immediate_speech {
+        hook_notes.push("immediate speech/subtitle <= 1.0s".to_string());
+    }
+    if has_opening_audio_hit {
+        hook_notes.push("opening SFX/BGM cue".to_string());
+    }
+    if !hook_ready {
+        hook_notes.push("no visual cut, card, speech, or audio cue inside opening 3s".to_string());
+    }
+
+    let mut sum_dur = 0.0_f64;
+    let mut min_dur = f64::INFINITY;
+    let mut max_dur = 0.0_f64;
+    let mut dynamic_clips = 0_usize;
+    let mut jl_clips = 0_usize;
+    let mut drop_off_risks = Vec::new();
+
+    for (i, span) in clips.iter().enumerate() {
+        let dur = (span.timeline_end_sec - span.timeline_start_sec).max(0.0);
+        sum_dur += dur;
+        min_dur = min_dur.min(dur);
+        max_dur = max_dur.max(dur);
+        let raw = project.video_track.get(i);
+        let is_dynamic = raw.is_some_and(|c| {
+            c.motion != ClipMotion::None
+                || c.keyframes.iter().any(|k| {
+                    matches!(
+                        k.property,
+                        KeyframeProperty::Scale | KeyframeProperty::CropX
+                    )
+                })
+                || c.has_speed_ramp()
+        }) || project.vector_overlays.iter().any(|v| {
+            v.start_sec > span.timeline_start_sec + 0.5 && v.start_sec < span.timeline_end_sec - 0.5
+        });
+        if is_dynamic {
+            dynamic_clips += 1;
+        }
+        if raw.is_some_and(|c| c.audio_lead_sec > 0.01 || c.audio_lag_sec > 0.01) {
+            jl_clips += 1;
+        }
+        if !is_dynamic && dur > max_hold {
+            drop_off_risks.push(PacingRiskZone {
+                start_sec: round2(span.timeline_start_sec),
+                end_sec: round2(span.timeline_end_sec),
+                duration_sec: round2(dur),
+                clip_id: span.id.clone(),
+                reason: format!(
+                    "static hold {dur:.1}s (> {max_hold:.1}s) without motion, zoom keyframe, or pattern interrupt"
+                ),
+            });
+        }
+    }
+
+    let n = clips.len();
+    let avg_shot_len = sum_dur / n as f64;
+    let internal_cuts = n.saturating_sub(1);
+    let cuts_per_min = (internal_cuts as f64) * 60.0 / total_dur.max(0.1);
+    let dynamic_clip_ratio = dynamic_clips as f64 / n as f64;
+    let jl_cut_ratio = jl_clips as f64 / n as f64;
+    let sfx_covered = (1..n)
+        .filter(|&i| {
+            let cut_t = clips[i].timeline_start_sec;
+            project
+                .sfx_track
+                .iter()
+                .any(|s| (s.at_sec - cut_t).abs() <= 0.75)
+        })
+        .count();
+    let sfx_coverage_ratio = if internal_cuts > 0 {
+        (sfx_covered as f64 / internal_cuts as f64).min(1.0)
+    } else {
+        0.0
+    };
+
+    let mut score: i32 = 100;
+    if !hook_ready {
+        score -= 15;
+    }
+    score -= ((drop_off_risks.len() as i32) * 12).min(48);
+    if avg_shot_len > 8.0 && dynamic_clip_ratio < 0.5 {
+        score -= 10;
+    }
+    if n >= 3 && sfx_coverage_ratio == 0.0 && jl_cut_ratio == 0.0 {
+        score -= 8;
+    }
+
+    RetentionPacingReport {
+        total_duration_sec: round2(total_dur),
+        clip_count: n,
+        avg_shot_len_sec: round2(avg_shot_len),
+        min_shot_len_sec: round2(min_dur),
+        max_shot_len_sec: round2(max_dur),
+        cuts_per_min: round2(cuts_per_min),
+        hook_ready,
+        hook_notes,
+        dynamic_clip_ratio: round2(dynamic_clip_ratio),
+        sfx_coverage_ratio: round2(sfx_coverage_ratio),
+        jl_cut_ratio: round2(jl_cut_ratio),
+        retention_score_0_100: score.clamp(0, 100) as u32,
+        drop_off_risks,
+    }
 }

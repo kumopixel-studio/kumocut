@@ -1129,10 +1129,14 @@ fn render_project_ffmpeg(
         let aa = viz.opacity.clamp(0.05, 1.0);
         let viz_gen = match viz.style {
             kumocut_timeline::AudioVisualizerStyle::Waveform => {
-                format!("showwaves=s={vw}x{vh}:mode=cline:colors={hex}:rate={fps:.4}")
+                format!(
+                    "aformat=channel_layouts=mono,showwaves=s={vw}x{vh}:mode=cline:colors={hex}:rate={fps:.4}"
+                )
             }
             kumocut_timeline::AudioVisualizerStyle::SpectrumBars => {
-                format!("showfreqs=s={vw}x{vh}:mode=bar:fscale=log:colors={hex},fps={fps:.4}")
+                format!(
+                    "aformat=channel_layouts=mono,showfreqs=s={vw}x{vh}:mode=bar:fscale=log:ascale=cbrt:colors={hex},fps={fps:.4}"
+                )
             }
         };
         filter_parts.push(format!(

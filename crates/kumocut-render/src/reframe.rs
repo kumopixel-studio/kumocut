@@ -131,15 +131,21 @@ pub fn probe_subject_trajectory(
             cur_luma[i] = 0.299 * r + 0.587 * g + 0.114 * b;
         }
 
-        let mut col_w = vec![0.0_f64; w];
-        let mut col_wy = vec![0.0_f64; w];
-        let mut total_w = 0.0_f64;
+        let mean_luma = (cur_luma.iter().sum::<f32>()) / (cur_luma.len().max(1) as f32);
+        let mut col_w_face = vec![0.0_f64; w];
+        let mut col_wy_face = vec![0.0_f64; w];
+        let mut total_w_face = 0.0_f64;
+        let mut col_w_sal = vec![0.0_f64; w];
+        let mut col_wy_sal = vec![0.0_f64; w];
+        let mut total_w_sal = 0.0_f64;
+        let mut skin_hits = 0_usize;
 
         // Skip 1px border so Sobel stays bounds-safe without branches.
         for y in 1..(h - 1) {
             let ny = y as f32 / (h - 1) as f32;
             // Upper-middle portrait prior strongly favors faces over floor/props.
             let prior_y = 0.45 + 1.15 * (-(ny - 0.34).powi(2) / 0.11).exp();
+            let sal_prior_y = 0.60 + 0.85 * (-(ny - 0.42).powi(2) / 0.18).exp();
             for x in 1..(w - 1) {
                 let idx = y * w + x;
                 let p = idx * 3;
@@ -155,12 +161,16 @@ pub fn probe_subject_trajectory(
                     && cur_luma[idx] > 38.0
                 {
                     let dc = ((cb - 102.0) / 25.0).powi(2) + ((cr - 153.0) / 20.0).powi(2);
-                    4.5 * (-dc).exp()
+                    let sv = 4.5 * (-dc).exp();
+                    if sv > 0.8 {
+                        skin_hits += 1;
+                    }
+                    sv
                 } else {
                     0.0
                 };
 
-                // Spatial gradient sharpness (kept modest so textured props do not steal focus).
+                // Spatial gradient sharpness (kept modest for face lock; boosted for non-face landmarks).
                 let gx = (cur_luma[idx + 1] - cur_luma[idx - 1]).abs();
                 let gy = (cur_luma[idx + w] - cur_luma[idx - w]).abs();
                 let edge = ((gx + gy) / 120.0).clamp(0.0, 2.0);
@@ -171,15 +181,30 @@ pub fn probe_subject_trajectory(
                     .map(|pl| ((cur_luma[idx] - pl[idx]).abs() / 40.0).clamp(0.0, 2.4))
                     .unwrap_or(0.0);
 
+                let ny_crop = ny * 2.0 - 1.0;
                 let wt = (skin + edge * 0.35 + motion * 1.15) * prior_y;
                 if wt > 0.25 {
-                    let ny_crop = ny * 2.0 - 1.0;
-                    col_w[x] += wt as f64;
-                    col_wy[x] += (wt * ny_crop) as f64;
-                    total_w += wt as f64;
+                    col_w_face[x] += wt as f64;
+                    col_wy_face[x] += (wt * ny_crop) as f64;
+                    total_w_face += wt as f64;
+                }
+
+                // Non-face structural saliency locks onto rockets, towers, trains & landmarks against sky/sea.
+                let luma_dev = ((cur_luma[idx] - mean_luma).abs() / 55.0).clamp(0.0, 2.2);
+                let swt = (edge * 1.35 + luma_dev * 0.90 + motion * 1.10) * sal_prior_y;
+                if swt > 0.45 {
+                    col_w_sal[x] += swt as f64;
+                    col_wy_sal[x] += (swt * ny_crop) as f64;
+                    total_w_sal += swt as f64;
                 }
             }
         }
+
+        let (col_w, col_wy, total_w) = if skin_hits >= 18 {
+            (&col_w_face, &col_wy_face, total_w_face)
+        } else {
+            (&col_w_sal, &col_wy_sal, total_w_sal)
+        };
 
         // Sliding horizontal density window (~23% width) picks the strongest subject peak
         // instead of averaging across empty space between two off-center speakers.

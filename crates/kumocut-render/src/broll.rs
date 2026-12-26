@@ -56,6 +56,124 @@ pub struct MultiAspectExportReport {
     pub exports: Vec<AspectExportItem>,
 }
 
+const BILINGUAL_CONCEPTS: &[(&str, &[&str])] = &[
+    (
+        "concept_train",
+        &[
+            "train", "rail", "yamanote", "subway", "metro", "station", "列车", "火车", "铁道",
+            "地铁", "山手", "电车", "车厢",
+        ],
+    ),
+    (
+        "concept_ocean",
+        &[
+            "ocean", "wave", "waves", "sea", "coast", "surf", "beach", "kalaloch", "tide", "海浪",
+            "大海", "海洋", "海岸", "浪花", "海风", "潮汐", "巨浪",
+        ],
+    ),
+    (
+        "concept_space",
+        &[
+            "rocket", "artemis", "art2", "space", "launch", "rollout", "orbit", "sls", "nasa",
+            "star", "moon", "火箭", "星海", "太空", "航天", "发射", "宇宙", "星辰", "登月",
+        ],
+    ),
+    (
+        "concept_city",
+        &[
+            "city",
+            "tokyo",
+            "street",
+            "meiji",
+            "crosswalk",
+            "urban",
+            "traffic",
+            "downtown",
+            "城市",
+            "东京",
+            "街头",
+            "都市",
+            "路口",
+            "高楼",
+            "清晨",
+            "街景",
+        ],
+    ),
+    (
+        "concept_crowd",
+        &[
+            "crowd",
+            "carnival",
+            "festival",
+            "people",
+            "parade",
+            "celebration",
+            "audience",
+            "人群",
+            "狂欢",
+            "庆典",
+            "欢呼",
+            "观众",
+            "出发",
+            "热潮",
+        ],
+    ),
+    (
+        "concept_night",
+        &[
+            "night",
+            "fireworks",
+            "aurora",
+            "eclipse",
+            "solar",
+            "sky",
+            "烟花",
+            "极光",
+            "日食",
+            "夜空",
+            "晴空",
+            "星空",
+        ],
+    ),
+    (
+        "concept_nature",
+        &[
+            "forest", "mountain", "river", "tree", "park", "nature", "森林", "山峰", "自然", "河流",
+        ],
+    ),
+    (
+        "concept_tech",
+        &[
+            "tech", "robot", "code", "studio", "screen", "ai", "科技", "算法", "代码", "屏幕",
+            "未来", "智能",
+        ],
+    ),
+    (
+        "concept_talk",
+        &[
+            "podcast",
+            "interview",
+            "speaker",
+            "mic",
+            "talk",
+            "播客",
+            "访谈",
+            "口播",
+            "对话",
+            "演讲",
+        ],
+    ),
+];
+
+fn expand_bilingual_concepts(text: &str, terms: &mut BTreeSet<String>) {
+    let lower = text.to_lowercase();
+    for (tag, triggers) in BILINGUAL_CONCEPTS {
+        if triggers.iter().any(|t| lower.contains(t)) {
+            terms.insert((*tag).to_string());
+        }
+    }
+}
+
 fn is_cjk(c: char) -> bool {
     ('\u{4E00}'..='\u{9FFF}').contains(&c)
 }
@@ -100,6 +218,7 @@ pub fn extract_bilingual_terms(text: &str) -> BTreeSet<String> {
     }
     flush_ascii(&mut ascii_buf, &mut terms);
     flush_cjk(&mut cjk_buf, &mut terms);
+    expand_bilingual_concepts(text, &mut terms);
     terms
 }
 
