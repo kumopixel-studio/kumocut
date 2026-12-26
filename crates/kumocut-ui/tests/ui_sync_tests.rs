@@ -2462,3 +2462,126 @@ fn v2075_ui_cold_open_hook_and_audio_mix_balance() {
     assert_eq!(pc2, 200, "pacing after failed: {prep2}");
     assert_eq!(prep2["report"]["hook_ready"], true, "{prep2}");
 }
+
+#[test]
+fn v2079_ui_auto_mix_and_dialogue_j_cuts() {
+    let tmp = TempDir::new().unwrap();
+    let clip = tmp.path().join("dlg_ui.mp4");
+    let bgm = tmp.path().join("bgm_ui.wav");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e293b:size=480x270:rate=24:duration=10.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=10.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-y",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let bgm_st = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:sample_rate=48000:duration=8.0",
+            "-y",
+            bgm.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(bgm_st.success());
+
+    let project_path = tmp.path().join("qa_v2079.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "qa_v2079",
+        kumocut_timeline::ProjectPreset::ShortDrama9x16,
+    );
+    project
+        .add_video_clip(
+            clip.to_string_lossy().to_string(),
+            0.0,
+            4.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            clip.to_string_lossy().to_string(),
+            1.5,
+            5.5,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_bgm(
+            bgm.to_string_lossy().as_ref(),
+            0.0,
+            Some(8.0),
+            -6.0,
+            true,
+            0.2,
+            0.3,
+            None,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (mc1, mrep1) = http_request(
+        &base,
+        "POST",
+        "/audit/mix",
+        Some(&json!({ "genre": "short-drama" }).to_string()),
+    );
+    assert_eq!(mc1, 200);
+    assert!(mrep1["report"]["mix_score_0_100"].as_u64().unwrap() < 80);
+
+    let (ac, arep) = http_request(
+        &base,
+        "POST",
+        "/director/auto-mix",
+        Some(&json!({ "genre": "short-drama" }).to_string()),
+    );
+    assert_eq!(ac, 200, "auto-mix failed: {arep}");
+    assert_eq!(arep["report"]["after_score"], 100, "{arep}");
+
+    let (jc, jrep) = http_request(
+        &base,
+        "POST",
+        "/director/apply-j-cuts",
+        Some(&json!({ "genre": "short-drama" }).to_string()),
+    );
+    assert_eq!(jc, 200, "apply-j-cuts failed: {jrep}");
+    assert_eq!(jrep["report"]["j_cuts_applied"], 1, "{jrep}");
+
+    let (pc, prep) = http_request(&base, "POST", "/audit/pacing", Some("{}"));
+    assert_eq!(pc, 200);
+    assert!(
+        prep["report"]["jl_cut_ratio"].as_f64().unwrap() > 0.0,
+        "{prep}"
+    );
+}

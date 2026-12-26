@@ -49,6 +49,8 @@
     btnColdOpenHook: document.getElementById("btn-cold-open-hook"),
     btnAuditMix: document.getElementById("btn-audit-mix"),
     mixStatus: document.getElementById("mix-status"),
+    btnAutoMix: document.getElementById("btn-auto-mix"),
+    btnApplyJCuts: document.getElementById("btn-apply-j-cuts"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -1997,6 +1999,44 @@
         showToast(msg, warns > 0 ? "warn" : "ok");
       } catch (err) { showToast(`混音体检失败：${err}`, "error"); }
       finally { els.btnAuditMix.disabled = false; }
+    });
+
+    els.btnAutoMix?.addEventListener("click", async () => {
+      els.btnAutoMix.disabled = true;
+      showToast(`正在按 [${selectedGenre}] 一键平衡混音（VO精修/闪避/SFX压限）…`);
+      try {
+        const res = await rpc("auto_mix", "POST", "/director/auto-mix", { genre: selectedGenre });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const fixes = (r.fixes_applied || []).length;
+        const msg = `混音自动平衡：${r.before_score ?? 0} → ${r.after_score ?? 0}/100（修复 ${fixes} 项）`;
+        if (els.mixStatus) {
+          els.mixStatus.textContent = msg;
+          els.mixStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`智能混音失败：${err}`, "error"); }
+      finally { els.btnAutoMix.disabled = false; }
+    });
+
+    els.btnApplyJCuts?.addEventListener("click", async () => {
+      els.btnApplyJCuts.disabled = true;
+      showToast(`正在按 [${selectedGenre}] 应用声音先入 (J-Cut)…`);
+      try {
+        const res = await rpc("apply_j_cuts", "POST", "/director/apply-j-cuts", {
+          genre: selectedGenre,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `J-Cut 声音先入：应用 ${r.j_cuts_applied ?? 0} 处（lead=${Number(r.target_lead_sec ?? 0).toFixed(2)}s）`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.j_cuts_applied ?? 0) > 0 ? "ok" : "info");
+      } catch (err) { showToast(`J-Cut 应用失败：${err}`, "error"); }
+      finally { els.btnApplyJCuts.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

@@ -97,9 +97,12 @@ input, select, textarea { user-select: text; }
 .btn-danger { background: rgba(239,68,68,0.16); border-color: rgba(239,68,68,0.5); color: #fca5a5; }
 
 .toast {
-  flex-shrink: 0;
-  padding: 5px 12px; font-size: 11px;
-  background: rgba(56,189,248,0.15); border-bottom: 1px solid var(--border); color: #e0f2fe;
+  position: fixed; right: 16px; bottom: 316px; z-index: 950;
+  padding: 7px 14px; font-size: 11px; max-width: 460px;
+  border-radius: 8px; border: 1px solid var(--border);
+  background: rgba(15,23,42,0.92); color: #e0f2fe;
+  box-shadow: 0 8px 24px rgba(0,0,0,0.45); backdrop-filter: blur(8px);
+  pointer-events: none;
 }
 .toast-ok { background: rgba(16,185,129,0.18); color: #d1fae5; }
 .toast-warn { background: rgba(245,158,11,0.20); color: #fef3c7; }
