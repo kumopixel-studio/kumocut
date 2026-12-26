@@ -1538,3 +1538,33 @@ fn v2017_bilingual_subtitles_srt_vtt_and_chapters_export() {
     assert!(chapters.contains("00:05 海岸线"));
     assert!(chapters.contains("01:02 日落转场"));
 }
+
+#[test]
+fn v2026_bilingual_srt_and_batch_translation_import() {
+    use kumocut_timeline::{apply_bilingual_translations, import_bilingual_srt};
+
+    let srt = "\u{feff}1\r\n00:00:00,500 --> 00:00:02,800\r\n第一句\r\nFirst line\r\n\r\n2\r\n00:00:03,000 --> 00:00:05,200\r\n第二句\r\nSecond line\r\ncontinued\r\n";
+    let mut p = TimelineProject::new_with_preset("v2026_bi", ProjectPreset::Landscape16x9);
+    let ids =
+        import_bilingual_srt(&mut p, srt, SubtitleStyle::Cinema, SubtitlePosition::Bottom).unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(p.subtitle_track[0].text, "第一句");
+    assert_eq!(
+        p.subtitle_track[0].secondary_text.as_deref(),
+        Some("First line")
+    );
+    assert_eq!(
+        p.subtitle_track[1].secondary_text.as_deref(),
+        Some("Second line continued")
+    );
+
+    let updated = apply_bilingual_translations(
+        &mut p,
+        &["Updated EN 1".to_string(), "Updated EN 2".to_string()],
+    );
+    assert_eq!(updated, 2);
+    assert_eq!(
+        p.subtitle_track[0].secondary_text.as_deref(),
+        Some("Updated EN 1")
+    );
+}

@@ -25,7 +25,7 @@ use kumocut_render::{
     TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
     apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
-    auto_cut_into_project, auto_grade_project, auto_reframe_project,
+    auto_cut_into_project, auto_grade_project, auto_punch_in_project, auto_reframe_project,
     auto_reframe_project_with_mode, build_editable_transcript,
     build_editable_transcript_from_subtitles, build_short_project_from_candidate,
     detect_available_hw_encoders, detect_faces_in_clip, detect_scene_cuts, detect_silence_gaps,
@@ -46,10 +46,10 @@ use kumocut_timeline::{
     MacroParams, NameplateAlign, OverlayKind, OverlayLayer, OverlayParams, ProjectPreset,
     SidechainSource, SplitScreenLayout, SubtitleAnimation, SubtitlePosition, SubtitleStyle,
     TimelineBatchOp, TimelineProject, TransitionKind, VectorOverlayKind, VoicePolishPreset,
-    WeChatTheme, apply_macro, export_chapters_text, export_edl, export_fcpxml, export_srt,
-    export_vtt, load_or_init_preview_state, load_project, mutate_preview_state_locked,
-    push_undo_snapshot, redo, save_project, touch_preview_state, undo, validate_project,
-    with_project_lock,
+    WeChatTheme, apply_bilingual_translations, apply_macro, export_chapters_text, export_edl,
+    export_fcpxml, export_srt, export_vtt, import_bilingual_srt, load_or_init_preview_state,
+    load_project, mutate_preview_state_locked, push_undo_snapshot, redo, save_project,
+    touch_preview_state, undo, validate_project, with_project_lock,
 };
 
 #[derive(Debug, Parser)]
@@ -803,6 +803,28 @@ enum TimelineCommands {
         dynamic: bool,
         #[arg(long, default_value = "auto")]
         mode: String,
+    },
+    /// Smooth same-source jump cuts with alternating Scale punch-ins and short J-cut audio leads.
+    AutoPunchIn {
+        project: PathBuf,
+        #[arg(long, default_value_t = 1.12)]
+        scale: f64,
+        #[arg(long, default_value_t = 0.10)]
+        j_cut: f64,
+    },
+    /// Import bilingual SRT cues or atomically attach secondary translation lines onto existing subtitles.
+    ImportBilingual {
+        project: PathBuf,
+        #[arg(long)]
+        srt: Option<PathBuf>,
+        #[arg(long)]
+        lines_file: Option<PathBuf>,
+        #[arg(long = "line")]
+        lines: Vec<String>,
+        #[arg(long, value_enum, default_value_t = CliSubtitleStyle::Cinema)]
+        style: CliSubtitleStyle,
+        #[arg(long, value_enum, default_value_t = CliSubtitlePosition::Bottom)]
+        position: CliSubtitlePosition,
     },
     /// Automatically match exposure and contrast across clips (and soften unavoidable dark/bright seams).
     AutoGrade {
@@ -2848,6 +2870,66 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                 report.clips_processed
             );
             emit(json_mode, &report, &msg)
+        }
+        TimelineCommands::AutoPunchIn {
+            project,
+            scale,
+            j_cut,
+        } => {
+            let (report, _) =
+                mutate_and_save(&project, |p| Ok(auto_punch_in_project(p, scale, j_cut)))?;
+            let msg = format!(
+                "Auto-punch-in applied {} punch-in(s) and {} J-cut(s) across {} clip(s)",
+                report.punch_ins_applied, report.j_cuts_applied, report.clips_scanned
+            );
+            emit(json_mode, &report, &msg)
+        }
+        TimelineCommands::ImportBilingual {
+            project,
+            srt,
+            lines_file,
+            lines,
+            style,
+            position,
+        } => {
+            if let Some(srt_path) = srt {
+                let raw = fs::read_to_string(&srt_path)
+                    .with_context(|| format!("failed to read SRT {}", srt_path.display()))?;
+                let (ids, _) = mutate_and_save(&project, |p| {
+                    Ok(import_bilingual_srt(
+                        p,
+                        &raw,
+                        style.into(),
+                        position.into(),
+                    )?)
+                })?;
+                emit(
+                    json_mode,
+                    &json!({ "mode": "srt", "created_ids": ids, "count": ids.len() }),
+                    &format!("Imported {} bilingual subtitle cue(s) from SRT", ids.len()),
+                )
+            } else {
+                let mut collected = Vec::new();
+                if let Some(lf) = lines_file {
+                    let raw = fs::read_to_string(&lf)
+                        .with_context(|| format!("failed to read lines file {}", lf.display()))?;
+                    for line in raw.strip_prefix('\u{feff}').unwrap_or(&raw).lines() {
+                        let t = line.trim();
+                        if !t.is_empty() {
+                            collected.push(t.to_string());
+                        }
+                    }
+                }
+                collected.extend(lines);
+                let (updated, _) = mutate_and_save(&project, |p| {
+                    Ok(apply_bilingual_translations(p, &collected))
+                })?;
+                emit(
+                    json_mode,
+                    &json!({ "mode": "batch_translations", "updated_count": updated }),
+                    &format!("Applied {updated} bilingual secondary translation line(s)"),
+                )
+            }
         }
         TimelineCommands::AutoGrade {
             project,

@@ -22,18 +22,18 @@ use kumocut_render::{
     TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
     apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
-    auto_cut_into_project, auto_grade_project, auto_reframe_project, build_editable_transcript,
-    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    detect_available_hw_encoders, detect_faces_in_clip, detect_scene_cuts, detect_silence_gaps,
-    director_auto_edit, director_polish, director_review_pack, download_face_model,
-    download_whisper_model, enhance_speech_file, ensure_ffmpeg, export_documentary_bundle,
-    export_multi_aspect, extract_viral_shorts, generate_contact_sheet, generate_project_proxies,
-    ingest_media, match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats,
-    probe_media, probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration,
-    render_project, render_project_thumbnail_poster_with_layout,
-    render_thumbnail_poster_with_layout, select_best_clip_segment, snap_range_to_cuts,
-    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
-    try_auto_transcribe_for_shorts, whisper_model_path,
+    auto_cut_into_project, auto_grade_project, auto_punch_in_project, auto_reframe_project,
+    build_editable_transcript, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, detect_available_hw_encoders, detect_faces_in_clip,
+    detect_scene_cuts, detect_silence_gaps, director_auto_edit, director_polish,
+    director_review_pack, download_face_model, download_whisper_model, enhance_speech_file,
+    ensure_ffmpeg, export_documentary_bundle, export_multi_aspect, extract_viral_shorts,
+    generate_contact_sheet, generate_project_proxies, ingest_media, match_broll_to_script,
+    plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_provider_account,
+    probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
+    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -42,9 +42,10 @@ use kumocut_timeline::{
     MacroParams, NameplateAlign, OverlayKind, OverlayLayer, OverlayParams, ProjectPreset,
     SidechainSource, SplitScreenLayout, SubtitleAnimation, SubtitlePosition, SubtitleStyle,
     TimelineBatchOp, TimelineError, TimelineProject, TransitionKind, VectorOverlayKind,
-    VoicePolishPreset, WeChatTheme, apply_macro, export_chapters_text, export_edl, export_fcpxml,
-    export_srt, export_vtt, load_or_init_preview_state, load_project, mutate_preview_state_locked,
-    push_undo_snapshot, redo, save_project, touch_preview_state, undo, with_project_lock,
+    VoicePolishPreset, WeChatTheme, apply_bilingual_translations, apply_macro,
+    export_chapters_text, export_edl, export_fcpxml, export_srt, export_vtt, import_bilingual_srt,
+    load_or_init_preview_state, load_project, mutate_preview_state_locked, push_undo_snapshot,
+    redo, save_project, touch_preview_state, undo, with_project_lock,
 };
 
 pub fn run_stdio_server() -> Result<()> {
@@ -1780,6 +1781,40 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             })?;
             Ok(serde_json::to_value(report)?)
         }
+        "timeline_auto_punch_in" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let scale = opt_f64(args, "scale").unwrap_or(1.12);
+            let j_cut = opt_f64(args, "j_cut_lead_sec").unwrap_or(0.10);
+            let (report, _) =
+                mutate_project(proj_path, |p| Ok(auto_punch_in_project(p, scale, j_cut)))?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_import_bilingual" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            if let Some(srt_path) = opt_str(args, "srt_path") {
+                let raw = std::fs::read_to_string(srt_path)?;
+                let style = parse_subtitle_style(opt_str(args, "style").or(Some("cinema")))?;
+                let pos = parse_subtitle_position(opt_str(args, "position"))?;
+                let (ids, _) = mutate_project(proj_path, |p| {
+                    Ok(import_bilingual_srt(p, &raw, style, pos)?)
+                })?;
+                Ok(json!({ "mode": "srt", "created_ids": ids, "count": ids.len() }))
+            } else {
+                let translations: Vec<String> = args
+                    .get("translations")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(ToString::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let (updated, _) = mutate_project(proj_path, |p| {
+                    Ok(apply_bilingual_translations(p, &translations))
+                })?;
+                Ok(json!({ "mode": "batch_translations", "updated_count": updated }))
+            }
+        }
         "timeline_auto_grade" => {
             let proj_path = Path::new(req_str(args, "project")?);
             let target_y = opt_f64(args, "target_y");
@@ -3470,6 +3505,34 @@ fn tool_definitions() -> Value {
                     "project": { "type": "string" },
                     "sample_fps": { "type": "number" },
                     "dynamic": { "type": "boolean" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_auto_punch_in",
+            "description": "Smooth same-source talking-head jump cuts by alternating subtle Scale punch-ins and optional short J-cut audio leads.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "scale": { "type": "number" },
+                    "j_cut_lead_sec": { "type": "number" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_import_bilingual",
+            "description": "Import a bilingual SRT file or atomically apply an ordered array of secondary_text translations onto existing subtitles.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "srt_path": { "type": "string" },
+                    "translations": { "type": "array", "items": { "type": "string" } },
+                    "style": { "type": "string" },
+                    "position": { "type": "string" }
                 },
                 "required": ["project"]
             }

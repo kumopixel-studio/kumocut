@@ -565,3 +565,72 @@ pub fn auto_reframe_project_with_mode(
         clips: clips_rep,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoPunchInReport {
+    pub clips_scanned: usize,
+    pub punch_ins_applied: usize,
+    pub j_cuts_applied: usize,
+    pub punch_scale: f64,
+}
+
+fn normalize_source_key(path: &str) -> String {
+    path.trim().replace('\\', "/").to_ascii_lowercase()
+}
+
+/// Smooths same-source talking-head jump cuts by alternating subtle `Scale` punch-ins
+/// (`1.0 -> scale -> 1.0`) and optional short J-cut audio leads (`audio_lead_sec`).
+pub fn auto_punch_in_project(
+    project: &mut TimelineProject,
+    punch_scale: f64,
+    j_cut_lead_sec: f64,
+) -> AutoPunchInReport {
+    let scale = ((punch_scale.clamp(1.04, 1.30)) * 1000.0).round() / 1000.0;
+    let lead = ((j_cut_lead_sec.clamp(0.0, 0.25)) * 100.0).round() / 100.0;
+    let mut punch_ins_applied = 0_usize;
+    let mut j_cuts_applied = 0_usize;
+    let mut prev_punched = false;
+
+    for i in 1..project.video_track.len() {
+        let same_source = normalize_source_key(&project.video_track[i].source)
+            == normalize_source_key(&project.video_track[i - 1].source);
+        if !same_source {
+            prev_punched = false;
+            continue;
+        }
+        let clip = &mut project.video_track[i];
+        let has_scale_kf = clip
+            .keyframes
+            .iter()
+            .any(|k| k.property == KeyframeProperty::Scale);
+        if !prev_punched && !has_scale_kf {
+            clip.keyframes.push(Keyframe {
+                time_sec: 0.0,
+                property: KeyframeProperty::Scale,
+                value: scale,
+                easing: EasingKind::Linear,
+            });
+            punch_ins_applied += 1;
+            prev_punched = true;
+        } else {
+            prev_punched = false;
+        }
+
+        if lead > 0.0
+            && !clip.mute
+            && clip.audio_lead_sec == 0.0
+            && clip.in_sec >= lead
+            && clip.duration_sec() >= 0.6
+        {
+            clip.audio_lead_sec = lead;
+            j_cuts_applied += 1;
+        }
+    }
+
+    AutoPunchInReport {
+        clips_scanned: project.video_track.len(),
+        punch_ins_applied,
+        j_cuts_applied,
+        punch_scale: scale,
+    }
+}

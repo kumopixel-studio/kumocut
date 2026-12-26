@@ -3,9 +3,10 @@ use std::fmt::Write;
 use std::path::Path;
 
 use crate::model::{
-    AudioBedKind, ProtectedZoneKind, SubtitleSource, TimelineProject,
-    effective_transition_overlap_sec,
+    AudioBedKind, ProtectedZoneKind, SubtitlePosition, SubtitleSource, SubtitleStyle,
+    TimelineProject, effective_transition_overlap_sec,
 };
+use crate::ops::TimelineError;
 
 fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
@@ -628,4 +629,105 @@ pub fn export_chapters_text(project: &TimelineProject) -> String {
         let _ = writeln!(out, "{} {title}", format_chapter_ts(t));
     }
     out
+}
+
+/// Applies ordered secondary translations onto existing subtitle cues sorted chronologically.
+/// Empty strings are skipped so callers can selectively leave cues monolingual.
+pub fn apply_bilingual_translations(
+    project: &mut TimelineProject,
+    translations: &[String],
+) -> usize {
+    let mut idxs: Vec<usize> = (0..project.subtitle_track.len()).collect();
+    idxs.sort_by(|&a, &b| {
+        project.subtitle_track[a]
+            .start_sec
+            .total_cmp(&project.subtitle_track[b].start_sec)
+    });
+    let mut updated = 0_usize;
+    for (pos, tr) in translations.iter().enumerate() {
+        let Some(&sub_idx) = idxs.get(pos) else {
+            break;
+        };
+        let clean = tr.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        project.subtitle_track[sub_idx].secondary_text = Some(clean.to_string());
+        updated += 1;
+    }
+    updated
+}
+
+fn parse_srt_ts(raw: &str) -> Option<f64> {
+    let s = raw.trim().replace(',', ".");
+    let mut parts = s.split(':');
+    let h: f64 = parts.next()?.trim().parse().ok()?;
+    let m: f64 = parts.next()?.trim().parse().ok()?;
+    let sec: f64 = parts.next()?.trim().parse().ok()?;
+    if parts.next().is_some() || !h.is_finite() || !m.is_finite() || !sec.is_finite() {
+        return None;
+    }
+    Some(h * 3600.0 + m * 60.0 + sec)
+}
+
+/// Parses a standard or bilingual SubRip (`.srt`) string into `project.subtitle_track`.
+/// Line 1 of each cue becomes `text`; remaining lines (joined by spaces) become `secondary_text`.
+pub fn import_bilingual_srt(
+    project: &mut TimelineProject,
+    srt_text: &str,
+    style: SubtitleStyle,
+    position: SubtitlePosition,
+) -> Result<Vec<String>, TimelineError> {
+    let normalized = srt_text
+        .strip_prefix('\u{feff}')
+        .unwrap_or(srt_text)
+        .replace("\r\n", "\n")
+        .replace('\r', "\n");
+    let mut ids = Vec::new();
+
+    for block in normalized.split("\n\n") {
+        let lines: Vec<&str> = block
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let Some(ts_idx) = lines.iter().position(|l| l.contains("-->")) else {
+            continue;
+        };
+        let Some((st_s, en_s)) = lines[ts_idx].split_once("-->") else {
+            continue;
+        };
+        let (Some(start), Some(end)) = (parse_srt_ts(st_s), parse_srt_ts(en_s)) else {
+            continue;
+        };
+        if end <= start + 0.05 {
+            continue;
+        }
+        let text_lines = &lines[ts_idx + 1..];
+        if text_lines.is_empty() {
+            continue;
+        }
+        let primary = text_lines[0].to_string();
+        let secondary = if text_lines.len() >= 2 {
+            let joined = text_lines[1..].join(" ");
+            if joined.trim().is_empty() {
+                None
+            } else {
+                Some(joined)
+            }
+        } else {
+            None
+        };
+        let id = project.add_subtitle(start, end, primary, style, position)?;
+        if let Some(sec) = secondary
+            && let Some(item) = project.subtitle_track.iter_mut().find(|s| s.id == id)
+        {
+            item.secondary_text = Some(sec);
+        }
+        ids.push(id);
+    }
+    Ok(ids)
 }

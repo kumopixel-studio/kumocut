@@ -5230,3 +5230,86 @@ fn v2025_sentence_pause_snap_tail_absorb_and_short_title_guard() {
         "expected multi-char title skipping 1-char fragment, got '{title}'"
     );
 }
+
+#[test]
+fn v2026_auto_punch_in_jump_cuts_and_j_cuts() {
+    use kumocut_render::{RenderBackend, RenderOptions, auto_punch_in_project, render_project};
+    use kumocut_timeline::KeyframeProperty;
+
+    let dir = TempDir::new().unwrap();
+    let talk = dir.path().join("talk_head.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=6.0:size=640x360:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=6.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        talk.to_str().unwrap(),
+    ]);
+
+    let mut proj = TimelineProject::new_with_preset("v2026_punch", ProjectPreset::Landscape16x9);
+    for (s, e) in [(0.0, 1.8), (2.2, 4.0), (4.2, 5.8)] {
+        proj.add_video_clip(
+            talk.to_string_lossy().to_string(),
+            s,
+            e,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    }
+
+    let rep = auto_punch_in_project(&mut proj, 1.12, 0.10);
+    assert_eq!(rep.clips_scanned, 3);
+    assert_eq!(rep.punch_ins_applied, 1);
+    assert_eq!(rep.j_cuts_applied, 2);
+    assert!(
+        proj.video_track[0]
+            .keyframes
+            .iter()
+            .all(|k| k.property != KeyframeProperty::Scale)
+    );
+    assert!(
+        proj.video_track[1]
+            .keyframes
+            .iter()
+            .any(|k| k.property == KeyframeProperty::Scale && (k.value - 1.12).abs() < 0.01)
+    );
+    assert!(
+        proj.video_track[2]
+            .keyframes
+            .iter()
+            .all(|k| k.property != KeyframeProperty::Scale)
+    );
+    assert!((proj.video_track[1].audio_lead_sec - 0.10).abs() < 0.001);
+
+    let out_mp4 = dir.path().join("punch_out.mp4");
+    render_project(
+        &proj,
+        &RenderOptions {
+            output_path: out_mp4.clone(),
+            crf: 32,
+            preset: "ultrafast".to_string(),
+            font_name: None,
+            backend: RenderBackend::Ffmpeg,
+            target_lufs: None,
+            hw_accel: false,
+        },
+    )
+    .unwrap();
+    assert!(out_mp4.is_file());
+}
