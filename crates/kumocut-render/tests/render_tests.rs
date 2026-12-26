@@ -8713,3 +8713,334 @@ fn v2089_asr_hygiene_climax_stings_speed_ramps_and_chronological_acts() {
         );
     }
 }
+
+#[test]
+fn v2093_auto_target_lufs_vector_sfx_pacing_curve_and_drama_continuity() {
+    use kumocut_render::{
+        DirectorAutoEditOptions, DirectorGenre, audit_audio_mix_balance, director_auto_edit,
+        shape_pacing_curve, spot_vector_sfx,
+    };
+    use kumocut_timeline::{
+        AudioBedKind, AudioBedParams, ClipMotion, EffectKind, VectorOverlayKind, validate_project,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let specs = [
+        ("act0.mp4", "0xB02222", "0xE06020", "0x701840", "330"),
+        ("act1.mp4", "0x1C48B0", "0x1890A8", "0x2A2078", "440"),
+        ("act2.mp4", "0x1E7838", "0x789820", "0x105050", "550"),
+        ("act3.mp4", "0x8830B0", "0xD89020", "0x382050", "660"),
+    ];
+    let mut clips = Vec::new();
+    for (name, c0, c1, c2, freq) in specs {
+        let p = tmp.path().join(name);
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={c0}:size=320x180:rate=24:duration=4.0"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={c1}:size=320x180:rate=24:duration=4.0"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={c2}:size=320x180:rate=24:duration=4.0"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency={freq}:duration=12.0"),
+            "-filter_complex",
+            "[0:v][1:v][2:v]concat=n=3:v=1:a=0[v]",
+            "-map",
+            "[v]",
+            "-map",
+            "3:a",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+        clips.push(p);
+    }
+    let quiet_bgm = tmp.path().join("quiet_bgm.wav");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=110:duration=20.0,volume=0.05",
+        "-ar",
+        "44100",
+        "-ac",
+        "2",
+        "-y",
+        quiet_bgm.to_str().unwrap(),
+    ]);
+
+    // 1. Auto-persisted genre target_lufs + automatic loudnorm when RenderOptions.target_lufs is None
+    let (mut hp, _) = director_auto_edit(&DirectorAutoEditOptions {
+        project_name: "v2093_hype_lufs".to_string(),
+        genre: DirectorGenre::HypeMontage,
+        media_paths: clips.clone(),
+        media_descriptions: Vec::new(),
+        voice_text: None,
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: Some(quiet_bgm.clone()),
+        bgm_source_in_sec: 0.0,
+        title: None,
+        subtitle_author: None,
+        chapters: Vec::new(),
+        quote_highlight: None,
+        target_duration_sec: Some(18.0),
+        work_dir: tmp.path().join("hype_work"),
+        allow_offline_tts: false,
+    })
+    .unwrap();
+    assert_eq!(hp.target_lufs, Some(-14.0));
+    hp.canvas.width = 320;
+    hp.canvas.height = 180;
+    let hype_mp4 = tmp.path().join("v2093_hype_auto_lufs.mp4");
+    render_project(&hp, &RenderOptions::new(&hype_mp4)).unwrap();
+    let mix =
+        audit_audio_mix_balance(&hp, Some(&hype_mp4), Some(DirectorGenre::HypeMontage)).unwrap();
+    assert_eq!(mix.mix_score_0_100, 100, "{mix:?}");
+    let indices: Vec<usize> = hp
+        .video_track
+        .iter()
+        .map(|c| {
+            clips
+                .iter()
+                .position(|p| p.to_string_lossy() == c.source)
+                .unwrap()
+        })
+        .collect();
+    for w in indices.windows(2) {
+        assert!(
+            w[1] >= w[0],
+            "expected monotonic chronological act order w/ final-act hold, got {indices:?}"
+        );
+    }
+
+    let (ep, _) = director_auto_edit(&DirectorAutoEditOptions {
+        project_name: "v2093_exp_lufs".to_string(),
+        genre: DirectorGenre::Explainer,
+        media_paths: clips.clone(),
+        media_descriptions: Vec::new(),
+        voice_text: None,
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: None,
+        subtitle_author: None,
+        chapters: Vec::new(),
+        quote_highlight: None,
+        target_duration_sec: Some(12.0),
+        work_dir: tmp.path().join("exp_work"),
+        allow_offline_tts: false,
+    })
+    .unwrap();
+    assert_eq!(ep.target_lufs, Some(-16.0));
+
+    // 2. Tactile Vector SFX Spotting (#125)
+    let mut vp = TimelineProject::new_with_preset("v2093_vsfx", ProjectPreset::Landscape16x9);
+    for c in &clips {
+        vp.add_video_clip(
+            c.to_string_lossy().to_string(),
+            0.0,
+            4.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    }
+    vp.add_vector_overlay(
+        0.5,
+        3.5,
+        0.2,
+        0.2,
+        VectorOverlayKind::LocationStamp {
+            location: "Tokyo".to_string(),
+            detail: "Act 1".to_string(),
+            coords_or_time: None,
+            accent_color: "#F59E0B".to_string(),
+        },
+    )
+    .unwrap();
+    vp.add_vector_overlay(
+        4.0,
+        7.5,
+        0.25,
+        0.25,
+        VectorOverlayKind::InfoCard {
+            heading: "Key".to_string(),
+            body: "Detail".to_string(),
+            badge: Some("INFO".to_string()),
+            accent_color: "#38BDF8".to_string(),
+        },
+    )
+    .unwrap();
+    vp.add_vector_overlay(
+        8.0,
+        11.0,
+        0.5,
+        0.3,
+        VectorOverlayKind::StatCallout {
+            value: "126".to_string(),
+            label: "MCP Tools".to_string(),
+            accent_color: "#F59E0B".to_string(),
+        },
+    )
+    .unwrap();
+    vp.add_vector_overlay(
+        0.0,
+        16.0,
+        0.5,
+        0.98,
+        VectorOverlayKind::ProgressTracker {
+            accent_color: "#F59E0B".to_string(),
+            total_duration_sec: 16.0,
+            label: None,
+            position_top: false,
+        },
+    )
+    .unwrap();
+    let sfx_dir = tmp.path().join("vsfx");
+    let vs1 = spot_vector_sfx(&mut vp, &sfx_dir, None, 0.8).unwrap();
+    assert_eq!(vs1.sfx_added, 3, "{vs1:?}");
+    assert_eq!(vs1.skipped_non_tactile, 1, "{vs1:?}");
+    assert!(
+        vs1.items
+            .iter()
+            .any(|i| i.sfx_file == "sfx_cinema_whoosh_soft.wav")
+    );
+    assert!(vs1.items.iter().any(|i| i.sfx_file == "sfx_whoosh_01.wav"));
+    assert!(vs1.items.iter().any(|i| i.sfx_file == "sfx_ui_ping_01.wav"));
+    let vmix = audit_audio_mix_balance(&vp, None, Some(DirectorGenre::Explainer)).unwrap();
+    assert_eq!(vmix.mix_score_0_100, 100, "{vmix:?}");
+    let vs2 = spot_vector_sfx(&mut vp, &sfx_dir, None, 0.8).unwrap();
+    assert_eq!(vs2.sfx_added, 0, "must be idempotent: {vs2:?}");
+    assert_eq!(vs2.skipped_existing, 3, "{vs2:?}");
+
+    // 3. Emotional Pacing Curve (#126): accelerando, wave, and VO zero-drift mode
+    let mut pp = TimelineProject::new_with_preset("v2093_curve", ProjectPreset::Landscape16x9);
+    for (idx, c) in clips.iter().enumerate() {
+        let mute = idx != 1; // clip 1 audible dialogue must be skipped
+        let vol = if mute { 0.0 } else { 1.0 };
+        pp.add_video_clip(
+            c.to_string_lossy().to_string(),
+            0.0,
+            3.2,
+            vol,
+            mute,
+            FitMode::Cover,
+        )
+        .unwrap();
+    }
+    pp.add_effect(EffectKind::FadeOut { duration_sec: 0.6 }, 12.2)
+        .unwrap();
+    let pc1 = shape_pacing_curve(&mut pp, "accelerando").unwrap();
+    assert!(!pc1.already_applied);
+    assert!(pc1.clips_adjusted >= 2, "{pc1:?}");
+    assert_eq!(pc1.skipped_dialogue, 1, "{pc1:?}");
+    assert_eq!(pp.video_track[3].motion, ClipMotion::SlowZoomIn);
+    let errs: Vec<_> = validate_project(&pp)
+        .into_iter()
+        .filter(|i| i.severity == kumocut_timeline::IssueSeverity::Error)
+        .collect();
+    assert!(errs.is_empty(), "{errs:?}");
+    let pc2 = shape_pacing_curve(&mut pp, "accelerando").unwrap();
+    assert!(pc2.already_applied);
+    assert_eq!(pc2.clips_adjusted, 0);
+
+    let mut wp = TimelineProject::new_with_preset("v2093_wave", ProjectPreset::Landscape16x9);
+    for c in &clips {
+        wp.add_video_clip(
+            c.to_string_lossy().to_string(),
+            0.0,
+            3.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    }
+    let wc = shape_pacing_curve(&mut wp, "wave").unwrap();
+    assert!(wc.clips_adjusted >= 2, "{wc:?}");
+
+    let mut vop = TimelineProject::new_with_preset("v2093_vo_curve", ProjectPreset::Landscape16x9);
+    for c in &clips {
+        vop.add_video_clip(
+            c.to_string_lossy().to_string(),
+            0.0,
+            3.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    }
+    vop.add_audio_bed(AudioBedParams {
+        source: quiet_bgm.to_string_lossy().to_string(),
+        kind: AudioBedKind::Voiceover,
+        start_sec: 0.0,
+        end_sec: Some(12.0),
+        source_in_sec: 0.0,
+        volume_db: 0.0,
+        loop_audio: false,
+        fade_in_sec: 0.0,
+        fade_out_sec: 0.0,
+        voice_polish: false,
+        voice_preset: kumocut_timeline::VoicePolishPreset::BroadcastWarm,
+    })
+    .unwrap();
+    let voc = shape_pacing_curve(&mut vop, "wave").unwrap();
+    assert!(voc.clips_adjusted >= 2, "{voc:?}");
+    assert!(
+        (voc.total_duration_after_sec - voc.total_duration_before_sec).abs() < 1e-6,
+        "VO pacing curve must keep zero duration drift: {voc:?}"
+    );
+
+    // 4. Single-source ShortDrama chronological order
+    let (sdp, _) = director_auto_edit(&DirectorAutoEditOptions {
+        project_name: "v2093_drama_chrono".to_string(),
+        genre: DirectorGenre::ShortDrama,
+        media_paths: vec![clips[0].clone()],
+        media_descriptions: Vec::new(),
+        voice_text: None,
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: None,
+        subtitle_author: None,
+        chapters: Vec::new(),
+        quote_highlight: None,
+        target_duration_sec: Some(10.0),
+        work_dir: tmp.path().join("sd_chrono_work"),
+        allow_offline_tts: false,
+    })
+    .unwrap();
+    if sdp.video_track.len() >= 3 {
+        for w in sdp.video_track.windows(2) {
+            assert!(
+                w[1].in_sec >= w[0].in_sec - 0.01,
+                "expected ascending in_sec for single-source ShortDrama, got {:?}",
+                sdp.video_track
+                    .iter()
+                    .map(|c| (c.in_sec, c.out_sec))
+                    .collect::<Vec<_>>()
+            );
+        }
+    }
+}

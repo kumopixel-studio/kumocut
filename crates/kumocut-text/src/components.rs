@@ -1657,14 +1657,14 @@ fn render_info_card(
     let base_scale = (canvas_w.min(canvas_h) as f32 / 1080.0).clamp(0.45, 2.0);
     let s = (base_scale * kf_scale).clamp(0.25, 4.0);
     let accent = parse_hex_color(accent_color, [56, 189, 248, 255]);
-    let card_bg = [12, 18, 34, 224];
+    let card_bg = [12, 18, 34, 236];
     let border_col = [accent[0], accent[1], accent[2], 110];
     let head_col = [248, 250, 252, 255];
     let body_col = [203, 213, 225, 255];
 
     let max_w = (canvas_w as f32 * 0.44).clamp(200.0, 560.0 * s);
-    let pad_x = 26.0 * s;
-    let pad_y = 22.0 * s;
+    let pad_x = 30.0 * s;
+    let pad_y = 26.0 * s;
     let inner_w = (max_w - pad_x * 2.0).max(120.0);
 
     let mut badge_buf = badge.filter(|b| !b.trim().is_empty()).map(|txt| {
@@ -1689,8 +1689,8 @@ fn render_info_card(
         .map(|b| measure_buffer(font_system, b, (26.0 * s).max(12.0)))
         .unwrap_or((0.0, 0.0));
 
-    let h_font = (32.0 * s).max(12.0);
-    let h_lh = (42.0 * s).max(16.0);
+    let h_font = (36.0 * s).max(13.0);
+    let h_lh = (46.0 * s).max(17.0);
     let mut h_buf = Buffer::new(font_system, Metrics::new(h_font, h_lh));
     {
         let attrs = Attrs::new()
@@ -1704,8 +1704,8 @@ fn render_info_card(
     }
     let (h_w, h_h) = measure_buffer(font_system, &mut h_buf, h_lh);
 
-    let b_font = (24.0 * s).max(10.0);
-    let b_lh = (34.0 * s).max(14.0);
+    let b_font = (28.0 * s).max(11.0);
+    let b_lh = (39.0 * s).max(16.0);
     let has_body = !body.trim().is_empty();
     let mut b_buf = if has_body {
         let mut buf = Buffer::new(font_system, Metrics::new(b_font, b_lh));

@@ -1319,4 +1319,7 @@ pub struct TimelineProject {
     /// Reverse-ducking attenuation in dB applied to original camera audio when AI narration speaks (e.g. `-11.0`).
     #[serde(default)]
     pub original_duck_db: Option<f32>,
+    /// Optional default EBU R128 integrated loudness target in LUFS (e.g. `-14.0` hype, `-16.0` explainer/drama).
+    #[serde(default)]
+    pub target_lufs: Option<f64>,
 }

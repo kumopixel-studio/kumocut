@@ -355,6 +355,7 @@ pub fn director_auto_edit(
 
     let preset = opts.genre.recommended_preset();
     let mut project = TimelineProject::new_with_preset(&opts.project_name, preset);
+    project.target_lufs = Some(opts.genre.default_target_lufs());
 
     // 1. Optional neural voiceover synthesis with VTT segment cues
     let mut vo_backend = None;
@@ -708,6 +709,7 @@ pub fn director_auto_edit(
             idx % probed.len()
         };
         // Skip stationary/tripod sources that have no remaining perceptually distinct shots.
+        let mut held_final: Option<(usize, f64, f64, f64)> = None;
         if !used_windows[chosen_idx].is_empty() && probed.len() >= 2 {
             let has_vis_cand = |si: usize,
                                 hl_c: &mut [Option<
@@ -863,8 +865,60 @@ pub fn director_auto_edit(
                 });
                 if let Some(alt) = fwd_cands.first().map(|x| x.2) {
                     chosen_idx = alt;
-                } else if let Some(alt) =
-                    pick_least_used_alt(req_div, chosen_idx, true, &used_windows, &mut hl_cache)
+                } else {
+                    let mut held = false;
+                    if chosen_idx + 1 == probed.len() {
+                        let max_d = probed[chosen_idx].1.duration_sec;
+                        let last_src = probed[chosen_idx].0.to_string_lossy();
+                        if max_d > 0.25
+                            && let Some(prev) = project.video_track.last_mut()
+                            && prev.source == last_src.as_ref()
+                        {
+                            let prev_dur = (prev.out_sec - prev.in_sec).max(0.0);
+                            let mut safe_min_in = 0.0_f64;
+                            let mut safe_max_out = max_d;
+                            if used_windows[chosen_idx].len() > 1 {
+                                let prev_count = used_windows[chosen_idx].len() - 1;
+                                for &(us, ue) in &used_windows[chosen_idx][..prev_count] {
+                                    if ue <= prev.in_sec + 0.01 {
+                                        safe_min_in = safe_min_in.max((ue + 0.25).min(prev.in_sec));
+                                    }
+                                    if us >= prev.out_sec - 0.01 {
+                                        safe_max_out =
+                                            safe_max_out.min((us - 0.25).max(prev.out_sec));
+                                    }
+                                }
+                            }
+                            let ext_target = slot_rem.min((5.0 - prev_dur).max(0.0));
+                            let add_out = (safe_max_out - prev.out_sec).max(0.0).min(ext_target);
+                            let pull = (ext_target - add_out)
+                                .max(0.0)
+                                .min((prev.in_sec - safe_min_in).max(0.0));
+                            let added = add_out + pull;
+                            if added >= 0.25 {
+                                prev.in_sec =
+                                    ((prev.in_sec - pull).max(safe_min_in) * 100.0).round() / 100.0;
+                                prev.out_sec = ((prev.out_sec + add_out).min(safe_max_out) * 100.0)
+                                    .round()
+                                    / 100.0;
+                                if prev.out_sec - prev.in_sec > 3.0
+                                    && prev.motion == ClipMotion::None
+                                {
+                                    prev.motion = ClipMotion::SlowZoomIn;
+                                }
+                                held_final = Some((chosen_idx, prev.in_sec, prev.out_sec, added));
+                                held = true;
+                            }
+                        }
+                    }
+                    if !held
+                        && let Some(alt) = pick_least_used_alt(
+                            req_div,
+                            chosen_idx,
+                            true,
+                            &used_windows,
+                            &mut hl_cache,
+                        )
                         .or_else(|| {
                             pick_least_used_alt(
                                 req_div,
@@ -874,8 +928,9 @@ pub fn director_auto_edit(
                                 &mut hl_cache,
                             )
                         })
-                {
-                    chosen_idx = alt;
+                    {
+                        chosen_idx = alt;
+                    }
                 }
             } else if !keep_semantic
                 && (consec >= 2
@@ -897,7 +952,8 @@ pub fn director_auto_edit(
             }
             // Tier 2: if chosen source has no unused temporal gap >= tentative_len,
             // switch to whichever other source has the largest remaining temporal headroom.
-            let chosen_exhausted = max_unused_gap(chosen_idx, tentative_len).is_none();
+            let chosen_exhausted =
+                held_final.is_none() && max_unused_gap(chosen_idx, tentative_len).is_none();
             let chosen_vis_ok = has_vis_cand(chosen_idx, &mut hl_cache);
             if chosen_exhausted {
                 let fwd_best = if chronological_montage {
@@ -1010,6 +1066,16 @@ pub fn director_auto_edit(
                     }
                 }
             }
+        }
+        if let Some((h_idx, h_in, h_out, added)) = held_final {
+            if let Some(last_w) = used_windows[h_idx].last_mut() {
+                *last_w = (h_in, h_out);
+            }
+            cur_t += added;
+            if target_dur - cur_t <= 0.85 {
+                break;
+            }
+            continue;
         }
         let (ref p, ref info) = probed[chosen_idx];
         let is_still = info.duration_sec <= 0.25;
@@ -1237,6 +1303,9 @@ pub fn director_auto_edit(
                     clip.speed = 1.55;
                     clip.speed_end = Some(0.62);
                 }
+                if clip.motion == ClipMotion::None {
+                    clip.motion = ClipMotion::SlowZoomIn;
+                }
             }
         }
         cur_t += out_s - in_s;
@@ -1244,6 +1313,15 @@ pub fn director_auto_edit(
         if idx >= 40 {
             break;
         }
+    }
+
+    if opts.genre == DirectorGenre::ShortDrama
+        && probed.len() == 1
+        && project.video_track.len() >= 3
+    {
+        project
+            .video_track
+            .sort_by(|a, b| a.in_sec.total_cmp(&b.in_sec));
     }
 
     if opts.genre == DirectorGenre::ShortDrama && vo_dur_opt.is_none() {

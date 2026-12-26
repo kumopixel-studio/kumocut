@@ -605,6 +605,7 @@ impl TimelineProject {
             protected_zones: Vec::new(),
             narration_segments: Vec::new(),
             original_duck_db: None,
+            target_lufs: None,
         }
     }
 

@@ -488,7 +488,7 @@ fn render_project_ffmpeg(
             let raw_a = if is_vert {
                 115.0 * t.powf(1.20)
             } else {
-                88.0 * t.powf(1.25)
+                100.0 * t.powf(1.25)
             };
             let alpha = raw_a.round().clamp(0.0, 255.0) as u8;
             scrim_img.put_pixel(0, y, image::Rgba([0, 0, 0, alpha]));
@@ -1177,7 +1177,7 @@ fn render_project_ffmpeg(
     append_audio_mix_and_ducking(
         project,
         total_dur,
-        opts.target_lufs,
+        opts.target_lufs.or(project.target_lufs),
         &bgm_input_indices,
         &bed_input_indices,
         &sfx_audio_labels,
@@ -1458,7 +1458,12 @@ fn render_project_gpu(
 
     let temp_dir = TempDir::new()?;
     let audio_wav = temp_dir.path().join("gpu_audio.wav");
-    render_audio_mix_wav(project, total_dur, opts.target_lufs, &audio_wav)?;
+    render_audio_mix_wav(
+        project,
+        total_dur,
+        opts.target_lufs.or(project.target_lufs),
+        &audio_wav,
+    )?;
 
     let mut gpu = GpuRenderer::new_headless()?;
     let mut text_renderer = TextRenderer::new();

@@ -1428,7 +1428,7 @@ pub fn audit_subtitle_readability(
                 let alpha = if is_vertical {
                     (115.0 * t.powf(1.20)) / 255.0
                 } else {
-                    (88.0 * t.powf(1.25)) / 255.0
+                    (100.0 * t.powf(1.25)) / 255.0
                 };
                 1.0 - alpha.clamp(0.0, 0.9)
             } else {

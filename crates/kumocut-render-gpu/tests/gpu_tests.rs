@@ -340,6 +340,7 @@ fn test_render_project_frame_rgba_with_transitions_overlays_fx_and_vectors() {
         protected_zones: Vec::new(),
         narration_segments: Vec::new(),
         original_duck_db: None,
+        target_lufs: None,
     };
 
     project

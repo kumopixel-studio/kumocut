@@ -1038,6 +1038,12 @@ pub fn auto_balance_audio_mix(
         fixes_applied.push("added subtle room_tone_db=-46.0 dB".to_string());
     }
 
+    if project.target_lufs.is_none() {
+        let lufs = genre.default_target_lufs();
+        project.target_lufs = Some(lufs);
+        fixes_applied.push(format!("persisted genre target_lufs={lufs:.1} LUFS"));
+    }
+
     let after = crate::audit::audit_audio_mix_balance(project, None, Some(genre))?;
     Ok(AutoMixBalanceReport {
         genre: genre.as_str().to_string(),

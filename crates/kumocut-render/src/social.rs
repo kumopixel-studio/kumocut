@@ -5,7 +5,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use image::{Rgba, RgbaImage};
-use kumocut_assets::{analyze_wav, synthesize_cinema_sfx};
+use kumocut_assets::{analyze_wav, synthesize_cinema_sfx, synthesize_starter_sfx};
 use kumocut_timeline::{
     AudioBedKind, ClipMotion, EasingKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty,
     SubtitlePosition, TimelineProject, TransitionKind, VectorOverlayKind, VideoClip, WeChatTheme,
@@ -3708,6 +3708,9 @@ pub fn apply_choreographed_speed_ramps(
         let dur_before = r2(clip.duration_sec());
         clip.speed = v0;
         clip.speed_end = Some(ve);
+        if clip.motion == ClipMotion::None {
+            clip.motion = ClipMotion::SlowZoomIn;
+        }
         let dur_after = r2(clip.duration_sec());
         items.push(SpeedRampItem {
             clip_id: clip.id.clone(),
@@ -3745,4 +3748,405 @@ pub fn apply_choreographed_speed_ramps(
         total_duration_after_sec: after_total_r,
         items,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VectorSfxItem {
+    pub overlay_id: String,
+    pub overlay_kind: String,
+    pub sfx_id: String,
+    pub sfx_file: String,
+    pub at_sec: f64,
+    pub volume_db: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VectorSfxReport {
+    pub overlays_scanned: usize,
+    pub sfx_added: usize,
+    pub skipped_existing: usize,
+    pub skipped_non_tactile: usize,
+    pub sfx_dir: String,
+    pub items: Vec<VectorSfxItem>,
+}
+
+/// Tactile Foley Spotting ("图形动效拟音点映"): attaches restrained procedural CC0 foley
+/// (soft air whoosh, shutter, subtle ping) onto `vector_overlays` entry times, idempotently.
+pub fn spot_vector_sfx(
+    project: &mut TimelineProject,
+    sfx_dir: &Path,
+    volume_db: Option<f32>,
+    min_spacing_sec: f64,
+) -> Result<VectorSfxReport, RenderError> {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let eff_spacing = min_spacing_sec.clamp(0.4, 4.0);
+    let overlays_scanned = project.vector_overlays.len();
+    if overlays_scanned == 0 {
+        return Ok(VectorSfxReport {
+            overlays_scanned,
+            sfx_added: 0,
+            skipped_existing: 0,
+            skipped_non_tactile: 0,
+            sfx_dir: sfx_dir.to_string_lossy().to_string(),
+            items: Vec::new(),
+        });
+    }
+
+    fs::create_dir_all(sfx_dir)?;
+    let need_cinema = ["sfx_cinema_whoosh_soft.wav", "sfx_cinema_shutter.wav"]
+        .iter()
+        .any(|f| !sfx_dir.join(f).exists());
+    if need_cinema {
+        synthesize_cinema_sfx(sfx_dir).map_err(|e| RenderError::Probe(e.to_string()))?;
+    }
+    let need_starter = ["sfx_whoosh_01.wav", "sfx_ui_ping_01.wav"]
+        .iter()
+        .any(|f| !sfx_dir.join(f).exists());
+    if need_starter {
+        synthesize_starter_sfx(sfx_dir).map_err(|e| RenderError::Probe(e.to_string()))?;
+    }
+
+    let mut snaps: Vec<(String, f64, String, &'static str, f32)> = Vec::new();
+    let mut skipped_non_tactile = 0_usize;
+    for ov in &project.vector_overlays {
+        let mapping = match ov.kind {
+            VectorOverlayKind::ProgressTracker { .. } => {
+                skipped_non_tactile += 1;
+                None
+            }
+            VectorOverlayKind::HookTitleCard { .. } => {
+                Some(("hook_title_card", "sfx_cinema_whoosh_soft.wav", -21.0_f32))
+            }
+            VectorOverlayKind::ChapterBar { .. } => {
+                Some(("chapter_bar", "sfx_cinema_whoosh_soft.wav", -21.0_f32))
+            }
+            VectorOverlayKind::LowerThird { .. } => {
+                Some(("lower_third", "sfx_cinema_whoosh_soft.wav", -21.0_f32))
+            }
+            VectorOverlayKind::LocationStamp { .. } => {
+                Some(("location_stamp", "sfx_cinema_whoosh_soft.wav", -21.0_f32))
+            }
+            VectorOverlayKind::InfoCard { .. } => {
+                Some(("info_card", "sfx_whoosh_01.wav", -20.0_f32))
+            }
+            VectorOverlayKind::QuoteCard { .. } => {
+                Some(("quote_card", "sfx_whoosh_01.wav", -20.0_f32))
+            }
+            VectorOverlayKind::BarChart { .. } => {
+                Some(("bar_chart", "sfx_cinema_shutter.wav", -20.0_f32))
+            }
+            VectorOverlayKind::CompareLabel { .. } => {
+                Some(("compare_label", "sfx_cinema_shutter.wav", -20.0_f32))
+            }
+            VectorOverlayKind::StatCallout { .. } => {
+                Some(("stat_callout", "sfx_ui_ping_01.wav", -19.5_f32))
+            }
+            VectorOverlayKind::CalloutPointer { .. } => {
+                Some(("callout_pointer", "sfx_ui_ping_01.wav", -19.5_f32))
+            }
+            VectorOverlayKind::HighlightBox { .. } => {
+                Some(("highlight_box", "sfx_ui_ping_01.wav", -19.5_f32))
+            }
+            VectorOverlayKind::WeChatPopup { .. } => {
+                Some(("wechat_popup", "sfx_ui_ping_01.wav", -19.5_f32))
+            }
+            VectorOverlayKind::CharacterNameplate { .. } => {
+                Some(("character_nameplate", "sfx_ui_ping_01.wav", -19.5_f32))
+            }
+            VectorOverlayKind::FancyCaption { .. } => {
+                Some(("fancy_caption", "sfx_ui_ping_01.wav", -19.5_f32))
+            }
+        };
+        if let Some((kind_lbl, fname, default_db)) = mapping {
+            let eff_db = volume_db
+                .map(|v| v.clamp(-28.0, -14.0))
+                .unwrap_or(default_db);
+            snaps.push((
+                ov.id.clone(),
+                ov.start_sec.max(0.0),
+                kind_lbl.to_string(),
+                fname,
+                eff_db,
+            ));
+        }
+    }
+    snaps.sort_by(|a, b| a.1.total_cmp(&b.1));
+
+    let mut skipped_existing = 0_usize;
+    let mut last_spotted_at: Option<f64> = None;
+    let mut items = Vec::new();
+    let total_dur = project.total_duration_sec();
+
+    for (ov_id, at_sec, ov_kind, fname, eff_db) in snaps {
+        if total_dur > 0.2 && at_sec >= total_dur - 0.15 {
+            continue;
+        }
+        let near_existing = project
+            .sfx_track
+            .iter()
+            .any(|s| (s.at_sec - at_sec).abs() <= 0.45);
+        let too_close_pass =
+            last_spotted_at.is_some_and(|prev| (at_sec - prev).abs() < eff_spacing);
+        if near_existing || too_close_pass {
+            skipped_existing += 1;
+            continue;
+        }
+        let fpath = sfx_dir.join(fname);
+        let hit_point = analyze_wav(&fpath).map(|m| m.hit_point_sec).unwrap_or(0.05);
+        let at_r = r2(at_sec);
+        let sid = project
+            .add_sfx(
+                fpath.to_string_lossy().as_ref(),
+                at_r,
+                hit_point,
+                0.0,
+                None,
+                eff_db,
+                None,
+            )
+            .map_err(|e| RenderError::Timeline(e.to_string()))?;
+        last_spotted_at = Some(at_r);
+        items.push(VectorSfxItem {
+            overlay_id: ov_id,
+            overlay_kind: ov_kind,
+            sfx_id: sid,
+            sfx_file: fname.to_string(),
+            at_sec: at_r,
+            volume_db: eff_db,
+        });
+    }
+
+    Ok(VectorSfxReport {
+        overlays_scanned,
+        sfx_added: items.len(),
+        skipped_existing,
+        skipped_non_tactile,
+        sfx_dir: sfx_dir.to_string_lossy().to_string(),
+        items,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PacingCurveClipItem {
+    pub clip_id: String,
+    pub clip_index: usize,
+    pub phase: String,
+    pub duration_before_sec: f64,
+    pub duration_after_sec: f64,
+    pub motion_added: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PacingCurveReport {
+    pub curve: String,
+    pub clips_scanned: usize,
+    pub clips_adjusted: usize,
+    pub skipped_dialogue: usize,
+    pub already_applied: bool,
+    pub total_duration_before_sec: f64,
+    pub total_duration_after_sec: f64,
+    pub items: Vec<PacingCurveClipItem>,
+}
+
+/// Emotional pacing curve shaper ("情绪呼吸曲线 · Accelerando / Wave"):
+/// tightens tension shots and breathes out on the closing release shot for wordless timelines,
+/// or injects non-destructive breathing camera motion with zero duration drift when VO is present.
+pub fn shape_pacing_curve(
+    project: &mut TimelineProject,
+    curve: &str,
+) -> Result<PacingCurveReport, RenderError> {
+    let norm_curve = match curve.trim().to_ascii_lowercase().as_str() {
+        "" | "accelerando" => "accelerando",
+        "wave" => "wave",
+        other => {
+            return Err(RenderError::Timeline(format!(
+                "unknown pacing curve '{other}'; expected 'accelerando' or 'wave'"
+            )));
+        }
+    };
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let before_total = r2(project.total_duration_sec());
+    let clips_scanned = project.video_track.len();
+
+    if project
+        .markers
+        .iter()
+        .any(|m| m.label.starts_with("Pacing Curve:"))
+    {
+        return Ok(PacingCurveReport {
+            curve: norm_curve.to_string(),
+            clips_scanned,
+            clips_adjusted: 0,
+            skipped_dialogue: 0,
+            already_applied: true,
+            total_duration_before_sec: before_total,
+            total_duration_after_sec: before_total,
+            items: Vec::new(),
+        });
+    }
+
+    if clips_scanned < 4 {
+        return Ok(PacingCurveReport {
+            curve: norm_curve.to_string(),
+            clips_scanned,
+            clips_adjusted: 0,
+            skipped_dialogue: 0,
+            already_applied: false,
+            total_duration_before_sec: before_total,
+            total_duration_after_sec: before_total,
+            items: Vec::new(),
+        });
+    }
+
+    let has_vo = project
+        .audio_beds
+        .iter()
+        .any(|b| b.kind == AudioBedKind::Voiceover);
+    let mut skipped_dialogue = 0_usize;
+    let mut items = Vec::new();
+    let n = clips_scanned;
+
+    // Probe final clip source duration when extending wordless closing release shot.
+    let final_src_dur = if !has_vo {
+        let last_src = &project.video_track[n - 1].source;
+        let p = Path::new(last_src);
+        if p.exists() && !is_still_image_source(last_src) {
+            probe_media(p)
+                .ok()
+                .map(|i| i.duration_sec)
+                .unwrap_or(project.video_track[n - 1].out_sec)
+        } else {
+            project.video_track[n - 1].out_sec
+        }
+    } else {
+        0.0
+    };
+
+    for (i, clip) in project.video_track.iter_mut().enumerate().skip(1) {
+        if !clip.mute && clip.volume > 0.20 {
+            skipped_dialogue += 1;
+            continue;
+        }
+        let dur_before = r2(clip.duration_sec());
+        let mut motion_added = false;
+
+        if has_vo {
+            if clip.motion == ClipMotion::None {
+                clip.motion = if i == n - 1 || i.is_multiple_of(2) {
+                    ClipMotion::SlowZoomIn
+                } else {
+                    ClipMotion::SlowZoomOut
+                };
+                motion_added = true;
+                items.push(PacingCurveClipItem {
+                    clip_id: clip.id.clone(),
+                    clip_index: i,
+                    phase: "vo_motion_breath".to_string(),
+                    duration_before_sec: dur_before,
+                    duration_after_sec: dur_before,
+                    motion_added,
+                });
+            }
+            continue;
+        }
+
+        if i == n - 1 {
+            let max_out = final_src_dur.max(clip.out_sec);
+            let target_out = (clip.out_sec + 0.80).min(clip.in_sec + 5.0).min(max_out);
+            let extended = target_out > clip.out_sec + 0.05;
+            if extended {
+                clip.out_sec = r2(target_out);
+            }
+            if clip.motion == ClipMotion::None {
+                clip.motion = ClipMotion::SlowZoomIn;
+                motion_added = true;
+            }
+            if extended || motion_added {
+                items.push(PacingCurveClipItem {
+                    clip_id: clip.id.clone(),
+                    clip_index: i,
+                    phase: "release".to_string(),
+                    duration_before_sec: dur_before,
+                    duration_after_sec: r2(clip.duration_sec()),
+                    motion_added,
+                });
+            }
+        } else if norm_curve == "accelerando" {
+            let progress = (i - 1) as f64 / (n - 2).max(1) as f64;
+            let factor = 0.94 - 0.14 * progress;
+            let raw_span = (clip.out_sec - clip.in_sec).max(0.0);
+            let new_span = (raw_span * factor).max(1.35).min(raw_span);
+            if raw_span - new_span >= 0.05 {
+                clip.out_sec = r2(clip.in_sec + new_span);
+                items.push(PacingCurveClipItem {
+                    clip_id: clip.id.clone(),
+                    clip_index: i,
+                    phase: "accelerando".to_string(),
+                    duration_before_sec: dur_before,
+                    duration_after_sec: r2(clip.duration_sec()),
+                    motion_added: false,
+                });
+            }
+        } else {
+            // "wave": alternate tension trim and breathing hold
+            if !i.is_multiple_of(2) {
+                let raw_span = (clip.out_sec - clip.in_sec).max(0.0);
+                let new_span = (raw_span * 0.84).max(1.35).min(raw_span);
+                if raw_span - new_span >= 0.05 {
+                    clip.out_sec = r2(clip.in_sec + new_span);
+                    items.push(PacingCurveClipItem {
+                        clip_id: clip.id.clone(),
+                        clip_index: i,
+                        phase: "tension".to_string(),
+                        duration_before_sec: dur_before,
+                        duration_after_sec: r2(clip.duration_sec()),
+                        motion_added: false,
+                    });
+                }
+            } else if clip.motion == ClipMotion::None {
+                clip.motion = ClipMotion::SlowZoomIn;
+                motion_added = true;
+                items.push(PacingCurveClipItem {
+                    clip_id: clip.id.clone(),
+                    clip_index: i,
+                    phase: "breath".to_string(),
+                    duration_before_sec: dur_before,
+                    duration_after_sec: dur_before,
+                    motion_added,
+                });
+            }
+        }
+    }
+
+    let clips_adjusted = items.len();
+    if clips_adjusted > 0 {
+        let after_total = project.total_duration_sec();
+        for fx in &mut project.effects {
+            if let kumocut_timeline::EffectKind::FadeOut { duration_sec } = fx.kind
+                && (fx.start_sec + duration_sec - before_total).abs() <= 0.6
+            {
+                fx.start_sec = r2((after_total - duration_sec).max(0.0));
+            }
+        }
+        crate::grade::clamp_tracks_to_timeline_duration(project);
+        let _ = project.add_marker(
+            0.0,
+            format!("Pacing Curve: {norm_curve}"),
+            Some("#38BDF8".to_string()),
+            "ai",
+            Some("Vox/Creator emotional pacing curve".to_string()),
+        );
+    }
+    let after_total_r = r2(project.total_duration_sec());
+
+    Ok(PacingCurveReport {
+        curve: norm_curve.to_string(),
+        clips_scanned,
+        clips_adjusted,
+        skipped_dialogue,
+        already_applied: false,
+        total_duration_before_sec: before_total,
+        total_duration_after_sec: after_total_r,
+        items,
+    })
 }
