@@ -363,7 +363,22 @@ fn build_karaoke_pop_text(
 ) -> String {
     let base_col = style_base_color(style_name);
     let active_col = "&H38D8FF&";
+    let hl_col = "&H68D4FF&";
     if !words.is_empty() {
+        let mut hl_spans: Vec<String> = Vec::new();
+        let mut rest_hl = input;
+        while let Some(open_idx) = rest_hl.find("**") {
+            let after_open = &rest_hl[open_idx + 2..];
+            if let Some(close_idx) = after_open.find("**") {
+                let span = after_open[..close_idx].trim();
+                if !span.is_empty() {
+                    hl_spans.push(span.to_string());
+                }
+                rest_hl = &after_open[close_idx + 2..];
+            } else {
+                break;
+            }
+        }
         let mut out = String::with_capacity(words.len() * 64);
         let mut line_units = 0.0_f64;
         for (idx, w) in words.iter().enumerate() {
@@ -371,6 +386,13 @@ fn build_karaoke_pop_text(
             if clean.is_empty() {
                 continue;
             }
+            let w_trim = clean.trim();
+            let is_hl = !w_trim.is_empty()
+                && hl_spans
+                    .iter()
+                    .any(|s| s.contains(w_trim) || w_trim.contains(s.as_str()));
+            let word_base = if is_hl { hl_col } else { base_col };
+            let word_scale = if is_hl { 108 } else { 100 };
             let w_units: f64 = clean.chars().map(char_unit_weight).sum();
             let needs_space = idx > 0
                 && !clean.starts_with(' ')
@@ -393,7 +415,7 @@ fn build_karaoke_pop_text(
             let t_peak = (t0 + 45).min(t1);
             let _ = write!(
                 out,
-                "{{\\c{base_col}\\fscx100\\fscy100\\t({t0},{t_peak},\\c{active_col}\\fscx114\\fscy114)\\t({t_peak},{t1},\\c{base_col}\\fscx100\\fscy100)}}{clean}"
+                "{{\\c{word_base}\\fscx{word_scale}\\fscy{word_scale}\\t({t0},{t_peak},\\c{active_col}\\fscx114\\fscy114)\\t({t_peak},{t1},\\c{word_base}\\fscx{word_scale}\\fscy{word_scale})}}{clean}"
             );
             line_units += w_units;
         }

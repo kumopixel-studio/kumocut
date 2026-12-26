@@ -476,12 +476,21 @@ fn render_project_ffmpeg(
             )
         });
     let scrim_input = if needs_cinema_scrim {
-        let scrim_h = ((h as f64) * 0.22).round().max(32.0) as u32;
+        let is_vert = h > w;
+        let scrim_frac = if is_vert { 0.30 } else { 0.24 };
+        let scrim_h = ((h as f64) * scrim_frac)
+            .round()
+            .max(if is_vert { 48.0 } else { 32.0 }) as u32;
         let mut scrim_img = image::RgbaImage::new(1, scrim_h);
         let denom = (scrim_h.saturating_sub(1)).max(1) as f64;
         for y in 0..scrim_h {
             let t = y as f64 / denom;
-            let alpha = (68.0 * t * t).round().clamp(0.0, 255.0) as u8;
+            let raw_a = if is_vert {
+                115.0 * t.powf(1.20)
+            } else {
+                88.0 * t.powf(1.25)
+            };
+            let alpha = raw_a.round().clamp(0.0, 255.0) as u8;
             scrim_img.put_pixel(0, y, image::Rgba([0, 0, 0, alpha]));
         }
         let scrim_path = temp_dir.path().join("cinema_sub_scrim.png");

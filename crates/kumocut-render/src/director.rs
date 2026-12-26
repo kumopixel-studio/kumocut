@@ -667,9 +667,12 @@ pub fn director_auto_edit(
                 }
             }
         }
-        let tentative_len = (base_shot_len * PACE_WAVE[idx % PACE_WAVE.len()])
+        let mut tentative_len = (base_shot_len * PACE_WAVE[idx % PACE_WAVE.len()])
             .max(1.2)
             .min(slot_rem);
+        if opts.genre == DirectorGenre::ShortDrama && vo_dur_opt.is_none() && idx == 0 {
+            tentative_len = tentative_len.min(2.60);
+        }
         let semantic_hit = if !semantic_spans.is_empty() {
             let probe_t = cur_t + tentative_len * 0.45;
             semantic_spans
@@ -743,27 +746,8 @@ pub fn director_auto_edit(
                     }
                 }
             }
-            // Soft consecutive same-source guard (<= 3) to keep act pacing energetic,
-            // while honoring an explicit semantic match if that clip has not yet been used.
-            let target_src = probed[chosen_idx].0.to_string_lossy();
-            let consec = project
-                .video_track
-                .iter()
-                .rev()
-                .take_while(|c| c.source == target_src.as_ref())
-                .count();
-            let keep_semantic =
-                semantic_hit == Some(chosen_idx) && used_windows[chosen_idx].is_empty();
-            if consec >= 3 && !keep_semantic {
-                for alt in (chosen_idx + 1..probed.len()).chain(0..chosen_idx) {
-                    if has_vis_cand(alt, &mut hl_cache) {
-                        chosen_idx = alt;
-                        break;
-                    }
-                }
-            }
-            // Tier 2: if chosen source has no unused temporal gap >= tentative_len,
-            // switch to whichever other source has the largest remaining temporal headroom.
+            // Stricter source-diversity balancing: never stack >=2 consecutive shots or let one
+            // long clip dominate shorter clips that still have unused distinct footage.
             let max_unused_gap = |si: usize, req_len: f64| -> Option<f64> {
                 let dur = probed[si].1.duration_sec;
                 if dur <= 0.25 {
@@ -791,6 +775,67 @@ pub fn director_auto_edit(
                     .iter()
                     .position(|(pp, _)| pp.to_string_lossy() == last.source)
             });
+            let target_src = probed[chosen_idx].0.to_string_lossy();
+            let consec = project
+                .video_track
+                .iter()
+                .rev()
+                .take_while(|c| c.source == target_src.as_ref())
+                .count();
+            let keep_semantic =
+                semantic_hit == Some(chosen_idx) && used_windows[chosen_idx].is_empty();
+            let pick_least_used_alt =
+                |req_len: f64,
+                 exclude: usize,
+                 avoid_prev: bool,
+                 used_w: &[Vec<(f64, f64)>],
+                 hl_c: &mut [Option<crate::highlight::HighlightSelectionReport>]|
+                 -> Option<usize> {
+                    let mut cands: Vec<(bool, usize, f64, usize)> = Vec::new();
+                    for (alt, alt_used) in used_w.iter().enumerate().take(probed.len()) {
+                        if alt == exclude || (avoid_prev && Some(alt) == prev_src_idx) {
+                            continue;
+                        }
+                        if let Some(gap) = max_unused_gap(alt, req_len) {
+                            let vis_ok = has_vis_cand(alt, hl_c);
+                            cands.push((vis_ok, alt_used.len(), gap, alt));
+                        }
+                    }
+                    cands.sort_by(|a, b| {
+                        b.0.cmp(&a.0)
+                            .then_with(|| a.1.cmp(&b.1))
+                            .then_with(|| b.2.total_cmp(&a.2))
+                    });
+                    cands.first().map(|x| x.3)
+                };
+            let req_div = tentative_len.min(2.2);
+            let chosen_overused = used_windows[chosen_idx].len() >= 2
+                && (0..probed.len()).any(|alt| {
+                    alt != chosen_idx
+                        && Some(alt) != prev_src_idx
+                        && used_windows[alt].len() < used_windows[chosen_idx].len()
+                        && max_unused_gap(alt, req_div).is_some()
+                });
+            if !keep_semantic
+                && (consec >= 2
+                    || (!chronological_montage && prev_src_idx == Some(chosen_idx))
+                    || chosen_overused)
+                && let Some(alt) =
+                    pick_least_used_alt(req_div, chosen_idx, true, &used_windows, &mut hl_cache)
+                        .or_else(|| {
+                            pick_least_used_alt(
+                                req_div,
+                                chosen_idx,
+                                false,
+                                &used_windows,
+                                &mut hl_cache,
+                            )
+                        })
+            {
+                chosen_idx = alt;
+            }
+            // Tier 2: if chosen source has no unused temporal gap >= tentative_len,
+            // switch to whichever other source has the largest remaining temporal headroom.
             let chosen_exhausted = max_unused_gap(chosen_idx, tentative_len).is_none();
             let chosen_vis_ok = has_vis_cand(chosen_idx, &mut hl_cache);
             if chosen_exhausted {
@@ -892,7 +937,10 @@ pub fn director_auto_edit(
         }
         let (ref p, ref info) = probed[chosen_idx];
         let is_still = info.duration_sec <= 0.25;
-        let varied_len = (base_shot_len * PACE_WAVE[idx % PACE_WAVE.len()]).max(1.2);
+        let mut varied_len = (base_shot_len * PACE_WAVE[idx % PACE_WAVE.len()]).max(1.2);
+        if opts.genre == DirectorGenre::ShortDrama && vo_dur_opt.is_none() && idx == 0 {
+            varied_len = varied_len.min(2.60);
+        }
         let mut shot_len = varied_len.min(slot_rem);
         if !vo_segments.is_empty() && slot_rem > 2.2 {
             let remaining_distinct = probed.len().saturating_sub(idx + 1);
@@ -1687,64 +1735,135 @@ pub fn director_auto_edit(
             })
             .collect();
         let mut added_any = false;
+        let max_tl_end = (total_dur - 0.12).max(0.3);
+        let emit_drama_seg = |proj: &mut TimelineProject,
+                              text: &str,
+                              tl_start: f64,
+                              tl_end: f64,
+                              clip_tl_end: f64|
+         -> bool {
+            let clean = text.trim();
+            let non_ws_chars = clean.chars().filter(|c| !c.is_whitespace()).count();
+            let is_bracket_noise = (clean.starts_with('[') && clean.ends_with(']'))
+                || (clean.starts_with('(') && clean.ends_with(')'))
+                || (clean.starts_with('（') && clean.ends_with('）'));
+            if non_ws_chars < 2 || is_bracket_noise {
+                return false;
+            }
+            let max_end = clip_tl_end.min(max_tl_end);
+            let adj_end = (tl_end.max(tl_start + 0.90)).min(max_end);
+            if adj_end <= tl_start + 0.22 {
+                return false;
+            }
+            let parts = split_chinese_clauses(clean, 13);
+            let total_chars: usize = parts.iter().map(|s| s.chars().count().max(1)).sum();
+            let mut cursor = tl_start;
+            let span_d = (adj_end - tl_start).max(0.3);
+            let mut wrote = false;
+            for part in parts {
+                let frac = part.chars().count().max(1) as f64 / total_chars.max(1) as f64;
+                let piece_dur = (span_d * frac).max(0.45);
+                let end_t = (cursor + piece_dur - 0.03).min(max_end);
+                if end_t > cursor + 0.20 {
+                    let _ = proj.add_subtitle(
+                        (cursor * 100.0).round() / 100.0,
+                        (end_t * 100.0).round() / 100.0,
+                        part,
+                        SubtitleStyle::Punch,
+                        SubtitlePosition::Bottom,
+                    );
+                    if let Some(last) = proj.subtitle_track.last_mut() {
+                        last.animation = SubtitleAnimation::KaraokePop;
+                        last.source = kumocut_timeline::SubtitleSource::LiveDialogue;
+                    }
+                    wrote = true;
+                }
+                cursor += piece_dur;
+            }
+            wrote
+        };
+
         for (ci, (src, clip_in, clip_out, clip_speed, mute, vol)) in
             clip_metas.into_iter().enumerate()
         {
             if mute || vol <= 0.05 {
                 continue;
             }
-            let Some(Some(tr)) = asr_cache.get(&src) else {
-                continue;
-            };
             let Some(span) = spans.get(ci) else {
                 continue;
             };
-            for seg in &tr.segments {
-                let clean = seg.text.trim();
-                let non_ws_chars = clean.chars().filter(|c| !c.is_whitespace()).count();
-                let is_bracket_noise = (clean.starts_with('[') && clean.ends_with(']'))
-                    || (clean.starts_with('(') && clean.ends_with(')'))
-                    || (clean.starts_with('（') && clean.ends_with('）'));
-                if non_ws_chars < 2 || is_bracket_noise {
-                    continue;
-                }
-                let seg_dur = (seg.end_sec - seg.start_sec).max(0.01);
-                let ov_start = seg.start_sec.max(clip_in);
-                let ov_end = seg.end_sec.min(clip_out);
-                let ov = ov_end - ov_start;
-                if ov < 0.25 || ov < seg_dur * 0.45 {
-                    continue;
-                }
-                let tl_start =
-                    (span.timeline_start_sec + (ov_start - clip_in) / clip_speed).max(0.0);
-                let tl_end = (span.timeline_start_sec + (ov_end - clip_in) / clip_speed)
-                    .min(total_dur - 0.12);
-                if tl_end <= tl_start + 0.25 {
-                    continue;
-                }
-                let parts = split_chinese_clauses(clean, 13);
-                let total_chars: usize = parts.iter().map(|s| s.chars().count().max(1)).sum();
-                let mut cursor = tl_start;
-                let span_d = (tl_end - tl_start).max(0.3);
-                for part in parts {
-                    let frac = part.chars().count().max(1) as f64 / total_chars.max(1) as f64;
-                    let piece_dur = (span_d * frac).max(0.45);
-                    let end_t = (cursor + piece_dur - 0.03).min(tl_end);
-                    if end_t > cursor + 0.20 {
-                        let _ = project.add_subtitle(
-                            (cursor * 100.0).round() / 100.0,
-                            (end_t * 100.0).round() / 100.0,
-                            part,
-                            SubtitleStyle::Punch,
-                            SubtitlePosition::Bottom,
-                        );
-                        if let Some(last) = project.subtitle_track.last_mut() {
-                            last.animation = SubtitleAnimation::KaraokePop;
-                            last.source = kumocut_timeline::SubtitleSource::LiveDialogue;
-                        }
+            let mut clip_had_sub = false;
+            if let Some(Some(tr)) = asr_cache.get(&src) {
+                for seg in &tr.segments {
+                    let seg_dur = (seg.end_sec - seg.start_sec).max(0.01);
+                    let ov_start = seg.start_sec.max(clip_in);
+                    let ov_end = seg.end_sec.min(clip_out);
+                    let ov = ov_end - ov_start;
+                    if ov < 0.18 || ov < seg_dur * 0.25 {
+                        continue;
+                    }
+                    let tl_start =
+                        (span.timeline_start_sec + (ov_start - clip_in) / clip_speed).max(0.0);
+                    let tl_end =
+                        (span.timeline_start_sec + (ov_end - clip_in) / clip_speed).min(max_tl_end);
+                    if emit_drama_seg(
+                        &mut project,
+                        &seg.text,
+                        tl_start,
+                        tl_end,
+                        span.timeline_end_sec,
+                    ) {
+                        clip_had_sub = true;
                         added_any = true;
                     }
-                    cursor += piece_dur;
+                }
+            }
+            // Per-clip trimmed Whisper fallback recovers lines dropped by full-video ASR segmentation.
+            let clip_dur = (clip_out - clip_in).max(0.0);
+            if !clip_had_sub && clip_dur >= 1.2 {
+                let clip_wav = opts.work_dir.join(format!("sd_clip_{ci}.wav"));
+                let extracted = crate::ffmpeg::run_command(
+                    "ffmpeg",
+                    &[
+                        "-v".to_string(),
+                        "error".to_string(),
+                        "-ss".to_string(),
+                        format!("{clip_in:.3}"),
+                        "-t".to_string(),
+                        format!("{clip_dur:.3}"),
+                        "-i".to_string(),
+                        src.clone(),
+                        "-vn".to_string(),
+                        "-ar".to_string(),
+                        "16000".to_string(),
+                        "-ac".to_string(),
+                        "1".to_string(),
+                        "-y".to_string(),
+                        clip_wav.to_string_lossy().to_string(),
+                    ],
+                )
+                .is_ok_and(|out| out.status.success() && clip_wav.exists());
+                if extracted
+                    && let Some(clip_tr) =
+                        crate::shorts::try_auto_transcribe_for_shorts(&clip_wav, "auto", "zh")
+                {
+                    for seg in &clip_tr.segments {
+                        let tl_start = (span.timeline_start_sec
+                            + seg.start_sec.max(0.0) / clip_speed)
+                            .max(0.0);
+                        let tl_end = (span.timeline_start_sec + seg.end_sec / clip_speed)
+                            .min(span.timeline_end_sec)
+                            .min(max_tl_end);
+                        if emit_drama_seg(
+                            &mut project,
+                            &seg.text,
+                            tl_start,
+                            tl_end,
+                            span.timeline_end_sec,
+                        ) {
+                            added_any = true;
+                        }
+                    }
                 }
             }
         }

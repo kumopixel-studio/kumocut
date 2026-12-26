@@ -3024,3 +3024,392 @@ pub fn inject_music_breath_dropouts(
         items,
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleEmphasisItem {
+    pub subtitle_id: String,
+    pub keyword: String,
+    pub before_text: String,
+    pub after_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleEmphasisReport {
+    pub genre: String,
+    pub subtitles_scanned: usize,
+    pub emphasized_count: usize,
+    pub skipped_already_emphasized: usize,
+    pub skipped_no_match: usize,
+    pub items: Vec<SubtitleEmphasisItem>,
+}
+
+fn find_numeric_emphasis_token(text: &str) -> Option<String> {
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut i = 0_usize;
+    while i < chars.len() {
+        if chars[i].1.is_ascii_digit() {
+            let start_b = chars[i].0;
+            let mut j = i;
+            while j < chars.len()
+                && (chars[j].1.is_ascii_digit()
+                    || matches!(chars[j].1, '.' | ':' | '%' | 'x' | 'X' | 'K' | 'M' | 'B'))
+            {
+                j += 1;
+            }
+            if j < chars.len()
+                && matches!(
+                    chars[j].1,
+                    's' | '秒' | '倍' | '万' | '亿' | '年' | '分' | '帧'
+                )
+            {
+                j += 1;
+            }
+            let end_b = if j < chars.len() {
+                chars[j].0
+            } else {
+                text.len()
+            };
+            let cand = &text[start_b..end_b];
+            let len = cand.chars().count();
+            if (2..=8).contains(&len) {
+                return Some(cand.to_string());
+            }
+            i = j;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Highlights at most ONE high-impact keyword per subtitle with `**keyword**` markdown
+/// ("爆款重点词异色放大"), keeping edits idempotent and compatible with `KaraokePop` ASS tags.
+pub fn emphasize_subtitle_keywords(
+    project: &mut TimelineProject,
+    genre: DirectorGenre,
+    extra_keywords: &[String],
+) -> SubtitleEmphasisReport {
+    let mut extra_sorted: Vec<String> = extra_keywords
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    extra_sorted.sort_by_key(|b| std::cmp::Reverse(b.chars().count()));
+
+    let mut lexicon: Vec<&str> = match genre {
+        DirectorGenre::ShortDrama => vec![
+            "不可能",
+            "真相",
+            "秘密",
+            "离婚",
+            "首富",
+            "跪下",
+            "背叛",
+            "娘子",
+            "夫君",
+            "今夜",
+            "为何",
+            "记住",
+            "千万",
+            "后悔",
+            "身份",
+        ],
+        DirectorGenre::Explainer
+        | DirectorGenre::PodcastClip
+        | DirectorGenre::KnowledgeTalk
+        | DirectorGenre::Compare => vec![
+            "底层规则",
+            "判断力",
+            "创作者",
+            "环境声",
+            "核心",
+            "关键",
+            "冲突",
+            "呼吸",
+            "留白",
+            "语义",
+            "剪辑",
+            "节奏",
+            "情绪",
+            "逻辑",
+            "效率",
+            "框架",
+            "模型",
+            "算法",
+            "本质",
+            "真正",
+            "唯一",
+            "第一",
+            "最后",
+            "critical",
+            "secret",
+            "truth",
+            "never",
+            "first",
+        ],
+        _ => vec![
+            "真相", "关键", "核心", "呼吸", "留白", "冲突", "情绪", "第一", "最后", "唯一", "真正",
+            "秘密", "记住",
+        ],
+    };
+    lexicon.sort_by_key(|b| std::cmp::Reverse(b.chars().count()));
+
+    let subtitles_scanned = project.subtitle_track.len();
+    let mut skipped_already_emphasized = 0_usize;
+    let mut skipped_no_match = 0_usize;
+    let mut items = Vec::new();
+
+    for sub in &mut project.subtitle_track {
+        if sub.text.contains("**") {
+            skipped_already_emphasized += 1;
+            continue;
+        }
+        if matches!(
+            sub.style,
+            kumocut_timeline::SubtitleStyle::TitleCard
+                | kumocut_timeline::SubtitleStyle::ChapterTitle
+                | kumocut_timeline::SubtitleStyle::CornerMeta
+        ) || sub.text.chars().filter(|c| !c.is_whitespace()).count() < 3
+        {
+            skipped_no_match += 1;
+            continue;
+        }
+
+        let matched_kw = extra_sorted
+            .iter()
+            .find(|kw| sub.text.contains(kw.as_str()))
+            .cloned()
+            .or_else(|| find_numeric_emphasis_token(&sub.text))
+            .or_else(|| {
+                let low = sub.text.to_ascii_lowercase();
+                lexicon
+                    .iter()
+                    .find(|&&kw| {
+                        if kw.is_ascii() {
+                            low.contains(kw)
+                        } else {
+                            sub.text.contains(kw)
+                        }
+                    })
+                    .and_then(|&kw| {
+                        if kw.is_ascii() {
+                            low.find(kw)
+                                .map(|pos| sub.text[pos..pos + kw.len()].to_string())
+                        } else {
+                            Some(kw.to_string())
+                        }
+                    })
+            });
+
+        let Some(kw) = matched_kw else {
+            skipped_no_match += 1;
+            continue;
+        };
+        let Some(pos) = sub.text.find(&kw) else {
+            skipped_no_match += 1;
+            continue;
+        };
+        let before = sub.text.clone();
+        let after = format!("{}**{}**{}", &before[..pos], kw, &before[pos + kw.len()..]);
+        sub.text = after.clone();
+        items.push(SubtitleEmphasisItem {
+            subtitle_id: sub.id.clone(),
+            keyword: kw,
+            before_text: before,
+            after_text: after,
+        });
+    }
+
+    SubtitleEmphasisReport {
+        genre: genre.as_str().to_string(),
+        subtitles_scanned,
+        emphasized_count: items.len(),
+        skipped_already_emphasized,
+        skipped_no_match,
+        items,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RiserImpactComboItem {
+    pub hit_sec: f64,
+    pub riser_sfx_id: String,
+    pub impact_sfx_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RiserImpactReport {
+    pub genre: String,
+    pub combos_added: usize,
+    pub skipped_existing: usize,
+    pub sfx_dir: String,
+    pub items: Vec<RiserImpactComboItem>,
+}
+
+/// Layers a hit-point-locked tension Riser (`sfx_cinema_riser_2s.wav`) and Sub-Drop Impact
+/// (`sfx_cinema_sub_drop_01.wav`) at climax cuts ("影视飓风 / 短剧 Riser + Sub-Drop 组合").
+pub fn inject_riser_impact_combos(
+    project: &mut TimelineProject,
+    sfx_dir: &Path,
+    genre: DirectorGenre,
+    max_combos: usize,
+) -> Result<RiserImpactReport, RenderError> {
+    fs::create_dir_all(sfx_dir)?;
+    let riser_path = sfx_dir.join("sfx_cinema_riser_2s.wav");
+    let drop_path = sfx_dir.join("sfx_cinema_sub_drop_01.wav");
+    if !riser_path.exists() || !drop_path.exists() {
+        synthesize_cinema_sfx(sfx_dir).map_err(|e| RenderError::Probe(e.to_string()))?;
+    }
+    let riser_hit = analyze_wav(&riser_path)
+        .map(|m| m.hit_point_sec)
+        .unwrap_or(2.05);
+    let drop_hit = analyze_wav(&drop_path)
+        .map(|m| m.hit_point_sec)
+        .unwrap_or(0.02);
+
+    let (riser_db, drop_db) = match genre {
+        DirectorGenre::HypeMontage | DirectorGenre::Tvc | DirectorGenre::ShortDrama => {
+            (-15.0_f32, -13.5_f32)
+        }
+        _ => (-18.5_f32, -17.0_f32),
+    };
+
+    let cap = max_combos.clamp(1, 4);
+    let total_dur = project.total_duration_sec();
+    let max_hit = total_dur - 1.2;
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    if total_dur < 4.0 || project.video_track.len() < 2 {
+        return Ok(RiserImpactReport {
+            genre: genre.as_str().to_string(),
+            combos_added: 0,
+            skipped_existing: 0,
+            sfx_dir: sfx_dir.to_string_lossy().to_string(),
+            items: Vec::new(),
+        });
+    }
+
+    let insp = project.inspect();
+    let mut cands: Vec<(f64, u8, String)> = Vec::new();
+    for tr in &project.transitions {
+        if matches!(
+            tr.kind,
+            TransitionKind::FlashCut | TransitionKind::DirectionalBlur
+        ) && let Some(clip_span) = insp.video_clips.get(tr.after_clip_index)
+        {
+            let t = clip_span.timeline_end_sec;
+            if t >= 2.2 && t <= max_hit {
+                cands.push((t, 3, "transition_climax".to_string()));
+            }
+        }
+    }
+    for m in &project.markers {
+        if m.label.contains("Cold-Open Hook") && m.time_sec <= 0.5 {
+            continue;
+        }
+        if m.time_sec >= 2.2 && m.time_sec <= max_hit {
+            cands.push((m.time_sec, 2, format!("marker:{}", m.label)));
+        }
+    }
+    for fx in &project.effects {
+        let fx_name = match fx.kind {
+            kumocut_timeline::EffectKind::CameraImpact { .. } => Some("camera_impact"),
+            kumocut_timeline::EffectKind::ZoomPunch { .. } => Some("zoom_punch"),
+            kumocut_timeline::EffectKind::FlashWhite { .. } => Some("flash_white"),
+            _ => None,
+        };
+        if let Some(name) = fx_name
+            && fx.start_sec >= 2.2
+            && fx.start_sec <= max_hit
+        {
+            cands.push((fx.start_sec, 2, format!("fx:{name}")));
+        }
+    }
+    let mut source_changes = Vec::new();
+    for i in 0..insp.video_clips.len().saturating_sub(1) {
+        if insp.video_clips[i].source != insp.video_clips[i + 1].source {
+            let t = insp.video_clips[i].timeline_end_sec;
+            if t >= 2.2 && t <= max_hit {
+                source_changes.push((t, 1_u8, "act_cut".to_string()));
+            }
+        }
+    }
+    if !source_changes.is_empty() {
+        cands.extend(source_changes);
+    } else {
+        for i in 0..insp.video_clips.len().saturating_sub(1) {
+            let t = insp.video_clips[i].timeline_end_sec;
+            if t >= 2.2 && t <= max_hit {
+                cands.push((t, 1_u8, "scene_cut".to_string()));
+            }
+        }
+    }
+
+    let ideal = total_dur * 0.62;
+    cands.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| (a.0 - ideal).abs().total_cmp(&(b.0 - ideal).abs()))
+    });
+
+    let mut selected: Vec<(f64, String)> = Vec::new();
+    for (t, _, reason) in cands {
+        if selected.len() >= cap {
+            break;
+        }
+        if selected.iter().all(|(prev, _)| (prev - t).abs() >= 5.0) {
+            selected.push((t, reason));
+        }
+    }
+    selected.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut skipped_existing = 0_usize;
+    let mut items = Vec::new();
+    for (hit_sec, reason) in selected {
+        let already = project.sfx_track.iter().any(|s| {
+            (s.at_sec - hit_sec).abs() <= 1.2
+                && (s.source.contains("sfx_cinema_riser")
+                    || s.source.contains("sfx_cinema_sub_drop"))
+        });
+        if already {
+            skipped_existing += 1;
+            continue;
+        }
+        let riser_id = project
+            .add_sfx(
+                riser_path.to_string_lossy().as_ref(),
+                r2(hit_sec),
+                riser_hit,
+                0.0,
+                None,
+                riser_db,
+                None,
+            )
+            .map_err(|e| RenderError::Timeline(e.to_string()))?;
+        let drop_id = project
+            .add_sfx(
+                drop_path.to_string_lossy().as_ref(),
+                r2(hit_sec),
+                drop_hit,
+                0.0,
+                None,
+                drop_db,
+                None,
+            )
+            .map_err(|e| RenderError::Timeline(e.to_string()))?;
+        items.push(RiserImpactComboItem {
+            hit_sec: r2(hit_sec),
+            riser_sfx_id: riser_id,
+            impact_sfx_id: drop_id,
+            reason,
+        });
+    }
+
+    Ok(RiserImpactReport {
+        genre: genre.as_str().to_string(),
+        combos_added: items.len(),
+        skipped_existing,
+        sfx_dir: sfx_dir.to_string_lossy().to_string(),
+        items,
+    })
+}

@@ -1402,15 +1402,44 @@ pub fn audit_subtitle_readability(
         let x_start = ((fw as f64 * rx0).floor() as u32).min(fw.saturating_sub(1));
         let x_end = ((fw as f64 * rx1).ceil() as u32).clamp(x_start + 1, fw);
 
+        let has_bottom_scrim = project.cinema.is_some()
+            && matches!(
+                sub.style,
+                kumocut_timeline::SubtitleStyle::Cinema
+                    | kumocut_timeline::SubtitleStyle::Default
+                    | kumocut_timeline::SubtitleStyle::Punch
+            )
+            && matches!(
+                sub.position,
+                SubtitlePosition::Bottom
+                    | SubtitlePosition::BottomLeft
+                    | SubtitlePosition::BottomRight
+            );
+        let scrim_frac = if is_vertical { 0.30_f64 } else { 0.24_f64 };
+        let scrim_y0 = fh as f64 * (1.0 - scrim_frac);
+        let scrim_span = (fh as f64 * scrim_frac).max(1.0);
+
         let mut sum = 0.0_f64;
         let mut bright_px = 0_usize;
         let mut count = 0_usize;
         for y in y_start..y_end {
+            let scrim_att = if has_bottom_scrim && (y as f64) >= scrim_y0 {
+                let t = ((y as f64 - scrim_y0) / scrim_span).clamp(0.0, 1.0);
+                let alpha = if is_vertical {
+                    (115.0 * t.powf(1.20)) / 255.0
+                } else {
+                    (88.0 * t.powf(1.25)) / 255.0
+                };
+                1.0 - alpha.clamp(0.0, 0.9)
+            } else {
+                1.0
+            };
             for x in x_start..x_end {
                 let off = ((y * fw + x) * 3) as usize;
-                let luma = 0.2126 * rgb[off] as f64
+                let luma = (0.2126 * rgb[off] as f64
                     + 0.7152 * rgb[off + 1] as f64
-                    + 0.0722 * rgb[off + 2] as f64;
+                    + 0.0722 * rgb[off + 2] as f64)
+                    * scrim_att;
                 sum += luma;
                 if luma >= 200.0 {
                     bright_px += 1;

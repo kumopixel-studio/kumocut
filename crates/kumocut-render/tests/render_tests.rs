@@ -8224,3 +8224,222 @@ fn v2081_dialogue_silence_snap_music_breath_foreground_chroma_and_scrim() {
         "expected graded Punch bottom scrim to darken bottom (top={top_luma}, bot={bot_luma})"
     );
 }
+
+#[test]
+fn v2085_keyword_emphasis_riser_impacts_source_diversity_and_scrim_readability() {
+    use kumocut_render::{
+        DirectorAutoEditOptions, DirectorGenre, RenderOptions, audit_audio_mix_balance,
+        audit_subtitle_readability, director_auto_edit, emphasize_subtitle_keywords,
+        inject_riser_impact_combos, render_project,
+    };
+    use kumocut_timeline::{
+        CinemaLook, CinemaStyleConfig, FitMode, ProjectPreset, SubtitleAnimation, SubtitlePosition,
+        SubtitleStyle, TimedWord, TimelineProject, generate_ass,
+    };
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Subtitle keyword emphasis (#121): numeric + genre hook words, idempotent, gold KaraokePop ASS
+    let mut kw_proj = TimelineProject::new_with_preset("v2085_kw", ProjectPreset::ShortDrama9x16);
+    kw_proj
+        .add_subtitle_with_words(
+            0.0,
+            2.2,
+            "把判断力留给创作者",
+            SubtitleStyle::Default,
+            SubtitlePosition::Bottom,
+            SubtitleAnimation::KaraokePop,
+            vec![
+                TimedWord {
+                    text: "把".into(),
+                    start_sec: 0.0,
+                    end_sec: 0.3,
+                    confidence: Some(1.0),
+                    is_filler: false,
+                },
+                TimedWord {
+                    text: "判断力".into(),
+                    start_sec: 0.3,
+                    end_sec: 1.1,
+                    confidence: Some(1.0),
+                    is_filler: false,
+                },
+                TimedWord {
+                    text: "留给创作者".into(),
+                    start_sec: 1.1,
+                    end_sec: 2.2,
+                    confidence: Some(1.0),
+                    is_filler: false,
+                },
+            ],
+        )
+        .unwrap();
+    kw_proj
+        .add_subtitle(
+            2.4,
+            4.2,
+            "画面压缩了3倍",
+            SubtitleStyle::Punch,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    let e1 = emphasize_subtitle_keywords(&mut kw_proj, DirectorGenre::PodcastClip, &[]);
+    assert_eq!(e1.emphasized_count, 2, "{e1:?}");
+    assert!(kw_proj.subtitle_track[0].text.contains("**判断力**"));
+    assert!(kw_proj.subtitle_track[1].text.contains("**3倍**"));
+    let ass = generate_ass(&kw_proj, Some("Microsoft YaHei"));
+    assert!(
+        ass.contains(r"\c&H68D4FF&\fscx108\fscy108"),
+        "expected gold emphasized KaraokePop tag:\n{ass}"
+    );
+    let e2 = emphasize_subtitle_keywords(&mut kw_proj, DirectorGenre::PodcastClip, &[]);
+    assert_eq!(e2.emphasized_count, 0, "must be idempotent: {e2:?}");
+    assert_eq!(e2.skipped_already_emphasized, 2);
+
+    // 2. Riser + Sub-Drop impact combos (#122): idempotent, mix score 100/100, clean render
+    let clip_a = tmp.path().join("ca.mp4");
+    let clip_b = tmp.path().join("cb.mp4");
+    let clip_c = tmp.path().join("cc.mp4");
+    for (p, col, dur) in [
+        (&clip_a, "0x1d2633", "30.0"),
+        (&clip_b, "0x2b3a4a", "12.0"),
+        (&clip_c, "0x3c2e24", "12.0"),
+    ] {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={col}:size=320x180:rate=24:duration={dur}"),
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("sine=frequency=220:sample_rate=48000:duration={dur}"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    }
+    let mut rp = TimelineProject::new_with_preset("v2085_riser", ProjectPreset::Landscape16x9);
+    rp.canvas.width = 320;
+    rp.canvas.height = 180;
+    rp.add_video_clip(
+        clip_a.to_string_lossy().to_string(),
+        0.0,
+        4.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    rp.add_video_clip(
+        clip_b.to_string_lossy().to_string(),
+        0.0,
+        4.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let sfx_dir = tmp.path().join("riser_sfx");
+    let r1 = inject_riser_impact_combos(&mut rp, &sfx_dir, DirectorGenre::HypeMontage, 2).unwrap();
+    assert_eq!(r1.combos_added, 1, "{r1:?}");
+    assert_eq!(rp.sfx_track.len(), 2);
+    let r2 = inject_riser_impact_combos(&mut rp, &sfx_dir, DirectorGenre::HypeMontage, 2).unwrap();
+    assert_eq!(r2.combos_added, 0, "must be idempotent: {r2:?}");
+    assert_eq!(r2.skipped_existing, 1);
+    let mix = audit_audio_mix_balance(&rp, None, Some(DirectorGenre::HypeMontage)).unwrap();
+    assert_eq!(mix.mix_score_0_100, 100, "{mix:?}");
+    let riser_mp4 = tmp.path().join("v2085_riser_out.mp4");
+    render_project(&rp, &RenderOptions::new(&riser_mp4)).unwrap();
+    assert!(riser_mp4.exists());
+
+    // 3. Scrim-aware readability audit: luma ~184 bright without cinema scrim -> crisp with scrim
+    let gray = tmp.path().join("concrete_gray.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0xB8B8B8:size=360x640:rate=24:duration=3.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        gray.to_str().unwrap(),
+    ]);
+    let mut gp = TimelineProject::new_with_preset("v2085_read", ProjectPreset::ShortDrama9x16);
+    gp.add_video_clip(
+        gray.to_string_lossy().to_string(),
+        0.0,
+        3.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    gp.add_subtitle(
+        0.3,
+        2.5,
+        "公路路面字幕对比",
+        SubtitleStyle::Default,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    let rd_raw = audit_subtitle_readability(&gp, 2).unwrap();
+    assert_eq!(
+        rd_raw.bright_count, 1,
+        "expected raw concrete gray ~184 to flag bright: {rd_raw:?}"
+    );
+    gp.cinema = Some(CinemaStyleConfig {
+        look: CinemaLook::None,
+        vignette_strength: 0.0,
+        film_grain: 0.0,
+        letterbox_ratio: None,
+    });
+    let rd_scrim = audit_subtitle_readability(&gp, 2).unwrap();
+    assert_eq!(
+        rd_scrim.bright_count, 0,
+        "expected active vertical scrim to drop concrete gray to crisp: {rd_scrim:?}"
+    );
+
+    // 4. Multi-source diversity: 30s long clip + two 12s clips never stack 3 consecutive clips from clip_a
+    let (div_proj, _) = director_auto_edit(&DirectorAutoEditOptions {
+        project_name: "v2085_div".to_string(),
+        genre: DirectorGenre::HypeMontage,
+        media_paths: vec![clip_a.clone(), clip_b.clone(), clip_c.clone()],
+        media_descriptions: Vec::new(),
+        voice_text: None,
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: None,
+        subtitle_author: None,
+        chapters: Vec::new(),
+        quote_highlight: None,
+        target_duration_sec: Some(16.0),
+        work_dir: tmp.path().join("div_work"),
+        allow_offline_tts: false,
+    })
+    .unwrap();
+    for w in div_proj.video_track.windows(3) {
+        assert!(
+            !(w[0].source == w[1].source && w[1].source == w[2].source),
+            "expected no 3 consecutive identical sources: {:?}",
+            div_proj
+                .video_track
+                .iter()
+                .map(|c| &c.source)
+                .collect::<Vec<_>>()
+        );
+    }
+}

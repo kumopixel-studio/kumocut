@@ -1675,3 +1675,50 @@ fn v2065_vertical_safe_margins_and_cinema_contrast() {
         "expected hardened bilingual secondary override:\n{lass}"
     );
 }
+
+#[test]
+fn v2085_karaoke_pop_preserves_markdown_keyword_emphasis() {
+    use kumocut_timeline::{SubtitleAnimation, TimedWord};
+
+    let mut p = TimelineProject::new_with_preset("v2085_kw", ProjectPreset::ShortDrama9x16);
+    let _ = p.add_subtitle_with_words(
+        0.0,
+        2.0,
+        "把**判断力**留给创作者",
+        SubtitleStyle::Default,
+        SubtitlePosition::Bottom,
+        SubtitleAnimation::KaraokePop,
+        vec![
+            TimedWord {
+                text: "把".into(),
+                start_sec: 0.0,
+                end_sec: 0.3,
+                confidence: Some(1.0),
+                is_filler: false,
+            },
+            TimedWord {
+                text: "判断力".into(),
+                start_sec: 0.3,
+                end_sec: 1.0,
+                confidence: Some(1.0),
+                is_filler: false,
+            },
+            TimedWord {
+                text: "留给创作者".into(),
+                start_sec: 1.0,
+                end_sec: 2.0,
+                confidence: Some(1.0),
+                is_filler: false,
+            },
+        ],
+    );
+    let ass = generate_ass(&p, Some("Microsoft YaHei"));
+    assert!(
+        ass.contains(r"\c&H68D4FF&\fscx108\fscy108"),
+        "expected champagne-gold emphasized word in word-timed KaraokePop:\n{ass}"
+    );
+    assert!(
+        ass.contains(r"\c&H38D8FF&\fscx114\fscy114"),
+        "expected active spoken peak highlight:\n{ass}"
+    );
+}
