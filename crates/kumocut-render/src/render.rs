@@ -484,7 +484,7 @@ fn render_project_ffmpeg(
             let raw_a = if is_vert {
                 115.0 * t.powf(1.20)
             } else {
-                112.0 * t.powf(1.25)
+                120.0 * t.powf(1.22)
             };
             let alpha = raw_a.round().clamp(0.0, 255.0) as u8;
             scrim_img.put_pixel(0, y, image::Rgba([0, 0, 0, alpha]));
@@ -523,7 +523,7 @@ fn render_project_ffmpeg(
                     continue;
                 }
                 let cov = (0.5 - sdf).clamp(0.0, 1.0);
-                let (mut rr, mut gg, mut bb, mut aa) = (10.0_f64, 13.0_f64, 20.0_f64, 82.0 * cov);
+                let (mut rr, mut gg, mut bb, mut aa) = (10.0_f64, 13.0_f64, 20.0_f64, 64.0 * cov);
                 if sdf >= -1.4 {
                     rr = 255.0;
                     gg = 255.0;

@@ -10706,3 +10706,226 @@ fn v2125_focal_ken_burns_audio_continuity_and_docu_chronology() {
     assert_eq!(good.continuity_score_0_100, 100, "{good:?}");
     assert!(good.issues.is_empty(), "{good:?}");
 }
+
+#[test]
+fn v2129_clip_framing_audit_closing_hero_and_edge_filter() {
+    use kumocut_render::{
+        DirectorAutoEditOptions, DirectorGenre, audit_clip_framing, director_auto_edit,
+        reposition_overlays_for_subject, upgrade_closing_hero_shot,
+    };
+    use kumocut_timeline::{
+        FitMode, ProjectPreset, TimelineProject, VectorOverlayKind, WeChatTheme,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let hero = dir.join("hero_grid.mp4");
+    let weak = dir.join("flat_weak.mp4");
+    let edge = dir.join("edge_intrude.mp4");
+
+    // Rich high-detail hero clip (8s) with varied color zones so non-overlapping windows exist
+    let ok = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=640x360:rate=24:duration=8.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&hero)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+
+    // Flat uniform gray weak closing shot (3s)
+    let ok = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x707070:size=640x360:rate=24:duration=3.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&weak)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+
+    // Static center with flashing bright white bar on left 15% edge (passing-car intrusion)
+    let ok = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x223344:size=640x360:rate=24:duration=3.0",
+            "-vf",
+            "drawbox=x=0:y=120:w=96:h=240:color=white:t=fill:enable='gt(mod(t,1.0),0.35)'",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&edge)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+
+    // 1. audit_clip_framing flags edge_intrusion + weak_closing_shot
+    let mut proj = TimelineProject::new_with_preset("v2129_framing", ProjectPreset::Landscape16x9);
+    proj.add_video_clip(
+        hero.to_string_lossy().to_string(),
+        0.0,
+        2.5,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_video_clip(
+        edge.to_string_lossy().to_string(),
+        0.0,
+        2.5,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_video_clip(
+        weak.to_string_lossy().to_string(),
+        0.0,
+        2.5,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let before = audit_clip_framing(&proj).unwrap();
+    assert!(before.edge_intrusion_count >= 1, "{before:?}");
+    assert!(before.weak_closing_shot, "{before:?}");
+    assert!(before.framing_score_0_100 < 100, "{before:?}");
+
+    // 2. upgrade_closing_hero_shot upgrades weak closing clip with zero drift & idempotency
+    let dur_before = proj.total_duration_sec();
+    let up1 = upgrade_closing_hero_shot(&mut proj, 1.8).unwrap();
+    assert!(up1.upgraded, "{up1:?}");
+    assert!(
+        (proj.total_duration_sec() - dur_before).abs() < 0.02,
+        "duration drifted: {} vs {}",
+        proj.total_duration_sec(),
+        dur_before
+    );
+    let up2 = upgrade_closing_hero_shot(&mut proj, 1.8).unwrap();
+    assert!(!up2.upgraded, "{up2:?}");
+    assert_eq!(up2.reason, "already_optimized", "{up2:?}");
+
+    let after = audit_clip_framing(&proj).unwrap();
+    assert!(!after.weak_closing_shot, "{after:?}");
+    assert!(
+        after.framing_score_0_100 > before.framing_score_0_100,
+        "{after:?}"
+    );
+
+    // 3. PodcastClip default audio_visualizer sits unobstructed at y_ratio=0.67
+    let pod_opts = DirectorAutoEditOptions {
+        project_name: "v2129_pod".to_string(),
+        genre: DirectorGenre::PodcastClip,
+        media_paths: vec![hero.clone()],
+        media_descriptions: Vec::new(),
+        voice_text: None,
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: Some("Pod".to_string()),
+        subtitle_author: None,
+        chapters: Vec::new(),
+        quote_highlight: None,
+        target_duration_sec: Some(6.0),
+        work_dir: dir.to_path_buf(),
+        allow_offline_tts: false,
+    };
+    let (pod, _) = director_auto_edit(&pod_opts).unwrap();
+    let viz = pod.audio_visualizer.expect("podcast visualizer");
+    assert!(
+        (viz.y_ratio - 0.67).abs() < 0.005,
+        "expected y_ratio=0.67, got {}",
+        viz.y_ratio
+    );
+
+    // 4. Portrait QuoteCard lifts from y=0.23 to y=0.17 when top band is calm sky vs busy spire
+    let sky_busy = dir.join("portrait_sky_spire.mp4");
+    let ok = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1E5DA8:size=360x640:rate=24:duration=3.0",
+            "-vf",
+            "drawbox=x=100:y=165:w=160:h=190:color=white:t=fill,drawbox=x=100:y=170:w=160:h=10:color=black:t=fill,drawbox=x=100:y=190:w=160:h=10:color=black:t=fill,drawbox=x=100:y=210:w=160:h=10:color=black:t=fill,drawbox=x=120:y=165:w=10:h=190:color=black:t=fill,drawbox=x=155:y=165:w=10:h=190:color=black:t=fill,drawbox=x=190:y=165:w=10:h=190:color=black:t=fill,drawbox=x=225:y=165:w=10:h=190:color=black:t=fill",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+        ])
+        .arg(&sky_busy)
+        .status()
+        .unwrap();
+    assert!(ok.success());
+    let mut pp = TimelineProject::new_with_preset("v2129_pod_dodge", ProjectPreset::ShortDrama9x16);
+    pp.add_video_clip(
+        sky_busy.to_string_lossy().to_string(),
+        0.0,
+        3.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    pp.add_vector_overlay(
+        0.2,
+        2.6,
+        0.50,
+        0.23,
+        VectorOverlayKind::QuoteCard {
+            quote: "Top sky clearance".to_string(),
+            author: "KumoCut".to_string(),
+            badge: None,
+            accent_color: "#F59E0B".to_string(),
+            theme: WeChatTheme::Dark,
+        },
+    )
+    .unwrap();
+    let dodge = reposition_overlays_for_subject(&mut pp).unwrap();
+    assert!(dodge.overlays_moved >= 1, "{dodge:?}");
+    assert!(
+        pp.vector_overlays[0].y <= 0.18,
+        "expected portrait QuoteCard lifted near y=0.17, got {}",
+        pp.vector_overlays[0].y
+    );
+}

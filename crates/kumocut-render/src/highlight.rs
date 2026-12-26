@@ -316,7 +316,7 @@ pub fn select_best_clip_segment_with_face_weight(
             0.0
         };
         let win_start = min_start + (max_start - min_start) * frac;
-        let sample_ss = (win_start + (eff_target * 0.25).min(0.6)).min((dur - 0.55).max(0.0));
+        let sample_ss = (win_start + 0.08).min((dur - 0.95).max(0.0));
         let output = run_command(
             "ffmpeg",
             &[
@@ -327,9 +327,9 @@ pub fn select_best_clip_segment_with_face_weight(
                 "-i".to_string(),
                 media.to_string_lossy().to_string(),
                 "-vf".to_string(),
-                format!("fps=2.22,scale={HL_W}:{HL_H}"),
+                format!("fps=2.0,scale={HL_W}:{HL_H}"),
                 "-frames:v".to_string(),
-                "2".to_string(),
+                "3".to_string(),
                 "-f".to_string(),
                 "rawvideo".to_string(),
                 "-pix_fmt".to_string(),
@@ -342,40 +342,69 @@ pub fn select_best_clip_segment_with_face_weight(
         if raw.len() < frame_bytes {
             continue;
         }
-        let f0 = &raw[..frame_bytes];
-        let (sharpness, contrast, exposure, color_richness, luma0) = frame_metrics(f0);
-        let (motion, edge_penalty) = if raw.len() >= frame_bytes * 2 {
-            let f1 = &raw[frame_bytes..frame_bytes * 2];
-            let (_, _, _, _, luma1) = frame_metrics(f1);
-            let mut sum_all = 0.0_f64;
-            let mut sum_edge = 0.0_f64;
-            let mut cnt_edge = 0_usize;
-            let mut sum_center = 0.0_f64;
-            let mut cnt_center = 0_usize;
-            let edge_w = (HL_W * 15 / 100).max(1);
-            let center_x0 = HL_W * 20 / 100;
-            let center_x1 = HL_W * 80 / 100;
-            for (idx, (&a, &b)) in luma0.iter().zip(luma1.iter()).enumerate() {
-                let d = (a - b).abs();
-                sum_all += d;
-                let px = idx % HL_W;
-                if px < edge_w || px >= HL_W.saturating_sub(edge_w) {
-                    sum_edge += d;
-                    cnt_edge += 1;
-                } else if px >= center_x0 && px < center_x1 {
-                    sum_center += d;
-                    cnt_center += 1;
+        let n_frames = (raw.len() / frame_bytes).clamp(1, 3);
+        let mut metrics = Vec::with_capacity(n_frames);
+        for fi in 0..n_frames {
+            let f_slice = &raw[fi * frame_bytes..(fi + 1) * frame_bytes];
+            metrics.push(frame_metrics(f_slice));
+        }
+        let rep_idx = if n_frames >= 2 { 1 } else { 0 };
+        let f_rep = &raw[rep_idx * frame_bytes..(rep_idx + 1) * frame_bytes];
+        let (sharpness, contrast, exposure, color_richness, _) = &metrics[rep_idx];
+        let (sharpness, contrast, exposure, color_richness) =
+            (*sharpness, *contrast, *exposure, *color_richness);
+        let (motion, edge_penalty) = if n_frames >= 2 {
+            let edge_w = (HL_W * 18 / 100).max(1);
+            let center_x0 = HL_W * 25 / 100;
+            let center_x1 = HL_W * 75 / 100;
+            let low_y0 = HL_H * 45 / 100;
+            let mut sum_motion = 0.0_f64;
+            let mut min_pen = 1.0_f64;
+            let pair_cnt = n_frames - 1;
+            for pi in 0..pair_cnt {
+                let luma_a = &metrics[pi].4;
+                let luma_b = &metrics[pi + 1].4;
+                let mut sum_all = 0.0_f64;
+                let mut sum_edge = 0.0_f64;
+                let mut cnt_edge = 0_usize;
+                let mut sum_low_edge = 0.0_f64;
+                let mut cnt_low_edge = 0_usize;
+                let mut sum_center = 0.0_f64;
+                let mut cnt_center = 0_usize;
+                for (idx, (&a, &b)) in luma_a.iter().zip(luma_b.iter()).enumerate() {
+                    let d = (a - b).abs();
+                    sum_all += d;
+                    let px = idx % HL_W;
+                    let py = idx / HL_W;
+                    if px < edge_w || px >= HL_W.saturating_sub(edge_w) {
+                        sum_edge += d;
+                        cnt_edge += 1;
+                        if py >= low_y0 {
+                            sum_low_edge += d;
+                            cnt_low_edge += 1;
+                        }
+                    } else if px >= center_x0 && px < center_x1 {
+                        sum_center += d;
+                        cnt_center += 1;
+                    }
+                }
+                let mean_all = sum_all / luma_a.len().max(1) as f64;
+                let edge_m = sum_edge / cnt_edge.max(1) as f64;
+                let low_edge_m = sum_low_edge / cnt_low_edge.max(1) as f64;
+                let center_m = sum_center / cnt_center.max(1) as f64;
+                let pen = if (edge_m > 18.0 && edge_m > center_m * 1.9)
+                    || (low_edge_m > 22.0 && low_edge_m > center_m * 2.0)
+                {
+                    0.52
+                } else {
+                    1.0
+                };
+                sum_motion += mean_all;
+                if pen < min_pen {
+                    min_pen = pen;
                 }
             }
-            let mean_all = sum_all / luma0.len().max(1) as f64;
-            let edge_m = sum_edge / cnt_edge.max(1) as f64;
-            let center_m = sum_center / cnt_center.max(1) as f64;
-            let pen = if edge_m > 22.0 && edge_m > center_m * 2.2 {
-                0.78
-            } else {
-                1.0
-            };
-            (mean_all, pen)
+            (sum_motion / pair_cnt as f64, min_pen)
         } else {
             (0.0, 1.0)
         };
@@ -389,7 +418,7 @@ pub fn select_best_clip_segment_with_face_weight(
                 * exposure
                 * edge_penalty;
 
-        let frame_sig = compute_rgb_grid_signature(f0, HL_W, HL_H);
+        let frame_sig = compute_rgb_grid_signature(f_rep, HL_W, HL_H);
         entries.push((
             HighlightWindow {
                 start_sec: round3(win_start),
@@ -401,7 +430,7 @@ pub fn select_best_clip_segment_with_face_weight(
                 total_score: round3(total),
                 frame_sig,
             },
-            f0.to_vec(),
+            f_rep.to_vec(),
         ));
     }
 
@@ -468,4 +497,127 @@ pub fn select_best_clip_segment_with_face_weight(
         windows,
         best,
     })
+}
+
+/// Decodes up to 3 frames across `[in_sec, out_sec]` at `160x90` and returns
+/// `(has_edge_intrusion, center_edge_energy, center_chroma)` so framing audit
+/// and closing-hero upgrade share identical detection metrics.
+pub(crate) fn probe_clip_edge_intrusion(
+    media: &Path,
+    in_sec: f64,
+    out_sec: f64,
+) -> Option<(bool, f64, f64)> {
+    if !media.exists() {
+        return None;
+    }
+    let dur = (out_sec - in_sec).max(0.1);
+    let sample_ss = if dur >= 1.2 {
+        (in_sec + 0.08).max(0.0)
+    } else {
+        in_sec.max(0.0)
+    };
+    let output = run_command(
+        "ffmpeg",
+        &[
+            "-v".to_string(),
+            "error".to_string(),
+            "-ss".to_string(),
+            format!("{sample_ss:.3}"),
+            "-i".to_string(),
+            media.to_string_lossy().to_string(),
+            "-vf".to_string(),
+            format!("fps=2.0,scale={HL_W}:{HL_H}"),
+            "-frames:v".to_string(),
+            "3".to_string(),
+            "-f".to_string(),
+            "rawvideo".to_string(),
+            "-pix_fmt".to_string(),
+            "rgb24".to_string(),
+            "-".to_string(),
+        ],
+    )
+    .ok()?;
+    let raw = output.stdout;
+    let frame_bytes = HL_W * HL_H * 3;
+    if raw.len() < frame_bytes {
+        return None;
+    }
+    let n_frames = (raw.len() / frame_bytes).clamp(1, 3);
+    let mut metrics = Vec::with_capacity(n_frames);
+    for fi in 0..n_frames {
+        let f_slice = &raw[fi * frame_bytes..(fi + 1) * frame_bytes];
+        metrics.push(frame_metrics(f_slice));
+    }
+
+    let edge_w = (HL_W * 18 / 100).max(1);
+    let center_x0 = HL_W * 25 / 100;
+    let center_x1 = HL_W * 75 / 100;
+    let low_y0 = HL_H * 45 / 100;
+
+    let mut has_edge_intrusion = false;
+    if n_frames >= 2 {
+        for pi in 0..(n_frames - 1) {
+            let luma_a = &metrics[pi].4;
+            let luma_b = &metrics[pi + 1].4;
+            let mut sum_edge = 0.0_f64;
+            let mut cnt_edge = 0_usize;
+            let mut sum_low_edge = 0.0_f64;
+            let mut cnt_low_edge = 0_usize;
+            let mut sum_center = 0.0_f64;
+            let mut cnt_center = 0_usize;
+            for (idx, (&a, &b)) in luma_a.iter().zip(luma_b.iter()).enumerate() {
+                let d = (a - b).abs();
+                let px = idx % HL_W;
+                let py = idx / HL_W;
+                if px < edge_w || px >= HL_W.saturating_sub(edge_w) {
+                    sum_edge += d;
+                    cnt_edge += 1;
+                    if py >= low_y0 {
+                        sum_low_edge += d;
+                        cnt_low_edge += 1;
+                    }
+                } else if px >= center_x0 && px < center_x1 {
+                    sum_center += d;
+                    cnt_center += 1;
+                }
+            }
+            let edge_m = sum_edge / cnt_edge.max(1) as f64;
+            let low_edge_m = sum_low_edge / cnt_low_edge.max(1) as f64;
+            let center_m = sum_center / cnt_center.max(1) as f64;
+            if (edge_m > 18.0 && edge_m > center_m * 1.9)
+                || (low_edge_m > 22.0 && low_edge_m > center_m * 2.0)
+            {
+                has_edge_intrusion = true;
+                break;
+            }
+        }
+    }
+
+    // Center ROI spatial edge energy & RGB chroma from representative middle frame
+    let rep_idx = if n_frames >= 2 { 1 } else { 0 };
+    let f_rep = &raw[rep_idx * frame_bytes..(rep_idx + 1) * frame_bytes];
+    let rep_luma = &metrics[rep_idx].4;
+    let cy0 = HL_H * 15 / 100;
+    let cy1 = (HL_H * 85 / 100).min(HL_H.saturating_sub(1));
+    let cx0 = HL_W * 15 / 100;
+    let cx1 = (HL_W * 85 / 100).min(HL_W.saturating_sub(1));
+    let mut grad_sum = 0.0_f64;
+    let mut chroma_sum = 0.0_f64;
+    let mut cnt = 0_usize;
+    for y in cy0..cy1 {
+        let row = y * HL_W;
+        for x in cx0..cx1 {
+            let idx = row + x;
+            let l = rep_luma[idx];
+            grad_sum += (rep_luma[idx + 1] - l).abs() + (rep_luma[idx + HL_W] - l).abs();
+            let o = idx * 3;
+            let r = f_rep[o] as f64;
+            let g = f_rep[o + 1] as f64;
+            let b = f_rep[o + 2] as f64;
+            chroma_sum += (r.max(g).max(b) - r.min(g).min(b)) / 255.0;
+            cnt += 1;
+        }
+    }
+    let denom = cnt.max(1) as f64;
+    Some((has_edge_intrusion, grad_sum / denom, chroma_sum / denom))
 }

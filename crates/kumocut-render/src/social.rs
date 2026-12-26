@@ -1423,6 +1423,7 @@ pub struct SmartTransitionReport {
 fn transition_kind_label(kind: TransitionKind) -> &'static str {
     match kind {
         TransitionKind::Crossfade => "crossfade",
+        TransitionKind::BurnBlack => "burn_black",
         TransitionKind::DirectionalBlur => "directional_blur",
         TransitionKind::FlashCut => "flash_cut",
         _ => "transition",
@@ -1548,18 +1549,68 @@ pub fn apply_smart_transitions_with_l_cut(
             continue;
         }
 
+        let mut tr_dur = base_dur;
         let kind = if is_hype {
             if placements.len().is_multiple_of(2) {
                 TransitionKind::DirectionalBlur
             } else {
                 TransitionKind::FlashCut
             }
+        } else if matches!(genre, DirectorGenre::Documentary | DirectorGenre::Vlog)
+            && after_idx + 1 < project.video_track.len()
+        {
+            let ta = (project.video_track[after_idx].out_sec - 0.15)
+                .max(project.video_track[after_idx].in_sec);
+            let tb = (project.video_track[after_idx + 1].in_sec + 0.15)
+                .min(project.video_track[after_idx + 1].out_sec);
+            let mean_luma_br = |rgba: &[u8]| -> (f64, f64) {
+                let mut l_sum = 0.0_f64;
+                let mut br_sum = 0.0_f64;
+                let mut cnt = 0_usize;
+                for px in rgba.as_chunks::<4>().0 {
+                    let r = px[0] as f64;
+                    let g = px[1] as f64;
+                    let b = px[2] as f64;
+                    l_sum += 0.299 * r + 0.587 * g + 0.114 * b;
+                    br_sum += b - r;
+                    cnt += 1;
+                }
+                let d = cnt.max(1) as f64;
+                (l_sum / d, br_sum / d)
+            };
+            let dip_black = match (
+                crate::storyboard::extract_scaled_rgba_frame(
+                    Path::new(&project.video_track[after_idx].source),
+                    ta,
+                    80,
+                    45,
+                ),
+                crate::storyboard::extract_scaled_rgba_frame(
+                    Path::new(&project.video_track[after_idx + 1].source),
+                    tb,
+                    80,
+                    45,
+                ),
+            ) {
+                (Ok(fa), Ok(fb)) => {
+                    let (la, bra) = mean_luma_br(&fa);
+                    let (lb, brb) = mean_luma_br(&fb);
+                    (la - lb).abs() >= 48.0 && (bra - brb).abs() >= 25.0
+                }
+                _ => false,
+            };
+            if dip_black {
+                tr_dur = base_dur.min(0.40);
+                TransitionKind::BurnBlack
+            } else {
+                TransitionKind::Crossfade
+            }
         } else {
             TransitionKind::Crossfade
         };
 
         let tr_id = project
-            .add_transition(after_idx, kind, base_dur)
+            .add_transition(after_idx, kind, tr_dur)
             .map_err(|e| RenderError::Timeline(e.to_string()))?;
 
         // NLE handle-based dissolve: extend clip A's tail and pull clip B's head symmetrically
@@ -5398,6 +5449,11 @@ pub fn reposition_overlays_for_subject(
     }
 
     let is_portrait = project.canvas.height > project.canvas.width;
+    let (sample_w, sample_h) = if is_portrait {
+        (180_u32, 320_u32)
+    } else {
+        (320_u32, 180_u32)
+    };
     let clips = project.inspect().video_clips;
     let mut frame_cache: HashMap<(String, i64), Option<Vec<u8>>> = HashMap::new();
     let mut frames_analyzed = 0_usize;
@@ -5409,7 +5465,12 @@ pub fn reposition_overlays_for_subject(
     for i in 0..project.vector_overlays.len() {
         let ov_kind = project.vector_overlays[i].kind.clone();
         let (kind_name, is_loc, box_w, box_h) = match &ov_kind {
-            VectorOverlayKind::QuoteCard { .. } => ("quote_card", false, 0.50, 0.16),
+            VectorOverlayKind::QuoteCard { .. } => (
+                "quote_card",
+                false,
+                if is_portrait { 0.78 } else { 0.50 },
+                if is_portrait { 0.14 } else { 0.16 },
+            ),
             VectorOverlayKind::InfoCard { .. } => ("info_card", false, 0.34, 0.16),
             VectorOverlayKind::StatCallout { .. } => ("stat_callout", false, 0.28, 0.14),
             VectorOverlayKind::LocationStamp { .. } => ("location_stamp", true, 0.24, 0.10),
@@ -5445,13 +5506,13 @@ pub fn reposition_overlays_for_subject(
                 return None;
             }
             frames_analyzed += 1;
-            crate::storyboard::extract_scaled_rgba_frame(p, src_t, 320, 180).ok()
+            crate::storyboard::extract_scaled_rgba_frame(p, src_t, sample_w, sample_h).ok()
         });
         let Some(rgba) = rgba_opt.as_ref() else {
             continue;
         };
 
-        let cur_busy = region_visual_busyness(rgba, 320, 180, old_x, old_y, box_w, box_h);
+        let cur_busy = region_visual_busyness(rgba, sample_w, sample_h, old_x, old_y, box_w, box_h);
         if cur_busy < 6.0 {
             continue;
         }
@@ -5477,7 +5538,7 @@ pub fn reposition_overlays_for_subject(
             if is_loc {
                 vec![(0.28, 0.18), (0.72, 0.18), (0.28, 0.24), (0.72, 0.24)]
             } else {
-                vec![(0.50, 0.22), (0.50, 0.30), (0.50, 0.40)]
+                vec![(0.50, 0.17), (0.50, 0.22), (0.50, 0.30), (0.50, 0.40)]
             }
         } else if is_loc {
             let mut c = vec![(0.18, 0.22), (0.82, 0.22)];
@@ -5529,15 +5590,17 @@ pub fn reposition_overlays_for_subject(
             if collides {
                 continue;
             }
-            let busy = region_visual_busyness(rgba, 320, 180, cx, cy, box_w, box_h);
+            let busy = region_visual_busyness(rgba, sample_w, sample_h, cx, cy, box_w, box_h);
             if best.is_none_or(|(_, _, bb)| busy < bb) {
                 best = Some((cx, cy, busy));
             }
         }
 
+        let busy_ratio = if is_portrait { 1.15 } else { 1.25 };
+        let min_delta = if is_portrait { 0.045 } else { 0.08 };
         if let Some((bx, by, best_busy)) = best
-            && best_busy * 1.25 < cur_busy
-            && ((bx - old_x).abs() + (by - old_y).abs()) >= 0.08
+            && best_busy * busy_ratio < cur_busy
+            && ((bx - old_x).abs() + (by - old_y).abs()) >= min_delta
         {
             project.vector_overlays[i].x = bx;
             project.vector_overlays[i].y = by;
@@ -5832,7 +5895,7 @@ pub struct FocalKenBurnsReport {
     pub items: Vec<FocalKenBurnsItem>,
 }
 
-fn estimate_focal_center(rgba: &[u8], w: u32, h: u32) -> (f64, f64) {
+pub(crate) fn estimate_focal_center(rgba: &[u8], w: u32, h: u32) -> (f64, f64) {
     if w < 4 || h < 4 || rgba.len() < (w as usize * h as usize * 4) {
         return (0.5, 0.5);
     }
@@ -5987,5 +6050,313 @@ pub fn apply_focal_ken_burns(
         clips_animated,
         skipped_existing_keyframes,
         items,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClosingHeroShotReport {
+    pub upgraded: bool,
+    pub clip_id: String,
+    pub old_source: String,
+    pub new_source: String,
+    pub old_in_sec: f64,
+    pub old_out_sec: f64,
+    pub new_in_sec: f64,
+    pub new_out_sec: f64,
+    pub old_score: f64,
+    pub new_score: f64,
+    pub fade_out_added: bool,
+    pub reason: String,
+}
+
+fn ensure_closing_fade_out(project: &mut TimelineProject) -> bool {
+    let total_dur = project.total_duration_sec();
+    if total_dur < 3.0 {
+        return false;
+    }
+    let has_fade = project
+        .effects
+        .iter()
+        .any(|fx| matches!(fx.kind, EffectKind::FadeOut { .. }) && fx.start_sec >= total_dur - 1.5);
+    if has_fade {
+        return false;
+    }
+    let fo_dur = (1.0_f64).min(total_dur * 0.25);
+    project
+        .add_effect(
+            EffectKind::FadeOut {
+                duration_sec: fo_dur,
+            },
+            (total_dur - fo_dur).max(0.0),
+        )
+        .is_ok()
+}
+
+/// Zero-drift, story-locked closing-shot hero upgrade: replaces a weak or edge-intruded
+/// closing clip window with a non-overlapping, higher-energy clean window (keeping exact
+/// clip duration and marking `"closing-hero"` for full idempotency).
+pub fn upgrade_closing_hero_shot(
+    project: &mut TimelineProject,
+    min_hold_sec: f64,
+) -> Result<ClosingHeroShotReport, RenderError> {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    if project.video_track.is_empty() {
+        return Err(RenderError::Timeline(
+            "project has no video clips to inspect".to_string(),
+        ));
+    }
+
+    let last_idx = project.video_track.len() - 1;
+    let insp = project.inspect().video_clips;
+    let (ts, te) = insp
+        .get(last_idx)
+        .map(|c| (c.timeline_start_sec, c.timeline_end_sec))
+        .unwrap_or((0.0, 0.0));
+    let clip_id = project.video_track[last_idx].id.clone();
+    let old_source = project.video_track[last_idx].source.clone();
+    let old_in = project.video_track[last_idx].in_sec;
+    let old_out = project.video_track[last_idx].out_sec;
+    let clip_dur = (old_out - old_in).max(0.1);
+
+    let score_probe = |p: &Path, i_s: f64, o_s: f64| -> (bool, f64) {
+        match crate::highlight::probe_clip_edge_intrusion(p, i_s, o_s) {
+            Some((intr, ce, cc)) => (intr, ce + cc * 60.0 - if intr { 25.0 } else { 0.0 }),
+            None => (false, 0.0),
+        }
+    };
+
+    let (old_intr, old_score) = score_probe(Path::new(&old_source), old_in, old_out);
+    let marked = project.markers.iter().any(|m| m.author == "closing-hero");
+    if marked && !old_intr {
+        let fade_out_added = ensure_closing_fade_out(project);
+        return Ok(ClosingHeroShotReport {
+            upgraded: false,
+            clip_id,
+            old_source: old_source.clone(),
+            new_source: old_source,
+            old_in_sec: r2(old_in),
+            old_out_sec: r2(old_out),
+            new_in_sec: r2(old_in),
+            new_out_sec: r2(old_out),
+            old_score: r2(old_score),
+            new_score: r2(old_score),
+            fade_out_added,
+            reason: "already_optimized".to_string(),
+        });
+    }
+
+    let mut prev_scores = Vec::new();
+    for c in &project.video_track[..last_idx] {
+        let (_, sc) = score_probe(Path::new(&c.source), c.in_sec, c.out_sec);
+        if sc > 0.0 {
+            prev_scores.push(sc);
+        }
+    }
+    let avg_prev = if prev_scores.is_empty() {
+        0.0
+    } else {
+        prev_scores.iter().sum::<f64>() / prev_scores.len() as f64
+    };
+    let needs_upgrade = old_intr
+        || old_score < 16.0
+        || (project.video_track.len() >= 2
+            && old_score < 26.0
+            && avg_prev > 1.0
+            && old_score < avg_prev * 0.68);
+    if !needs_upgrade {
+        let fade_out_added = ensure_closing_fade_out(project);
+        return Ok(ClosingHeroShotReport {
+            upgraded: false,
+            clip_id,
+            old_source: old_source.clone(),
+            new_source: old_source,
+            old_in_sec: r2(old_in),
+            old_out_sec: r2(old_out),
+            new_in_sec: r2(old_in),
+            new_out_sec: r2(old_out),
+            old_score: r2(old_score),
+            new_score: r2(old_score),
+            fade_out_added,
+            reason: "closing_shot_already_strong".to_string(),
+        });
+    }
+
+    // Story-coherence lock: if overlapping subtitle matches the current closing clip's source
+    // terms via bilingual extraction, stay on the same source so story_score stays 100/100.
+    let stem = Path::new(&old_source)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let src_terms = crate::broll::extract_bilingual_terms(stem);
+    let story_locked = project.subtitle_track.iter().any(|s| {
+        if s.end_sec <= ts + 0.1 || s.start_sec >= te - 0.1 {
+            return false;
+        }
+        let sub_terms = crate::broll::extract_bilingual_terms(&s.text);
+        !sub_terms.is_empty() && !src_terms.is_disjoint(&sub_terms)
+    });
+
+    let mut eligible_sources: Vec<String> = Vec::new();
+    let mut seen_src = std::collections::HashSet::new();
+    if story_locked {
+        eligible_sources.push(old_source.clone());
+    } else {
+        for c in &project.video_track {
+            if seen_src.insert(c.source.clone()) {
+                eligible_sources.push(c.source.clone());
+            }
+        }
+    }
+
+    let mut best: Option<(String, f64, f64, bool)> = None; // (src, in_sec, rank_score, intr)
+    for src in eligible_sources {
+        let sp = Path::new(&src);
+        if !sp.exists() {
+            continue;
+        }
+        let Ok(info) = probe_media(sp) else {
+            continue;
+        };
+        if info.duration_sec < clip_dur + 0.3 {
+            continue;
+        }
+        let prev_windows: Vec<(f64, f64)> = project.video_track[..last_idx]
+            .iter()
+            .filter(|c| c.source == src)
+            .map(|c| (c.in_sec, c.out_sec))
+            .collect();
+        let max_prev_out = prev_windows.iter().map(|&(_, e)| e).fold(0.0_f64, f64::max);
+
+        let Ok(hl) = crate::highlight::select_best_clip_segment(sp, clip_dur, 8, false) else {
+            continue;
+        };
+        for w in hl.windows {
+            let cs = w.start_sec;
+            let ce = (cs + clip_dur).min(info.duration_sec);
+            if ce - cs < clip_dur - 0.05 {
+                continue;
+            }
+            let overlaps = prev_windows
+                .iter()
+                .any(|&(us, ue)| !(ce + 0.35 <= us || cs >= ue + 0.35));
+            if overlaps {
+                continue;
+            }
+            let (cand_intr, raw_sc) = score_probe(sp, cs, ce);
+            if raw_sc <= 0.0 {
+                continue;
+            }
+            let asc_bonus = if !prev_windows.is_empty() && cs >= max_prev_out {
+                3.0
+            } else {
+                0.0
+            };
+            let rank = raw_sc + asc_bonus;
+            let replace = match &best {
+                None => true,
+                Some((_, _, best_rank, best_intr)) => {
+                    (!cand_intr && *best_intr) || (cand_intr == *best_intr && rank > *best_rank)
+                }
+            };
+            if replace {
+                best = Some((src.clone(), cs, rank, cand_intr));
+            }
+        }
+    }
+
+    let Some((best_src, best_in, best_rank, best_intr)) = best else {
+        let fade_out_added = ensure_closing_fade_out(project);
+        return Ok(ClosingHeroShotReport {
+            upgraded: false,
+            clip_id,
+            old_source: old_source.clone(),
+            new_source: old_source,
+            old_in_sec: r2(old_in),
+            old_out_sec: r2(old_out),
+            new_in_sec: r2(old_in),
+            new_out_sec: r2(old_out),
+            old_score: r2(old_score),
+            new_score: r2(old_score),
+            fade_out_added,
+            reason: "no_better_window_found".to_string(),
+        });
+    };
+
+    let clears_intr = old_intr && !best_intr;
+    let beats_score = best_rank > old_score + 4.0;
+    if !clears_intr && !beats_score {
+        let fade_out_added = ensure_closing_fade_out(project);
+        return Ok(ClosingHeroShotReport {
+            upgraded: false,
+            clip_id,
+            old_source: old_source.clone(),
+            new_source: old_source,
+            old_in_sec: r2(old_in),
+            old_out_sec: r2(old_out),
+            new_in_sec: r2(old_in),
+            new_out_sec: r2(old_out),
+            old_score: r2(old_score),
+            new_score: r2(old_score),
+            fade_out_added,
+            reason: "no_significantly_stronger_window".to_string(),
+        });
+    }
+
+    let new_in = r2(best_in);
+    let new_out = r2(best_in + clip_dur);
+    let is_portrait = project.canvas.height > project.canvas.width;
+    let src_changed = best_src != old_source;
+    let hold_thr = min_hold_sec.clamp(1.0, 6.0);
+    {
+        let last = &mut project.video_track[last_idx];
+        last.source = best_src.clone();
+        last.in_sec = new_in;
+        last.out_sec = new_out;
+        let has_spatial = last.keyframes.iter().any(|k| {
+            matches!(
+                k.property,
+                KeyframeProperty::Scale | KeyframeProperty::X | KeyframeProperty::Y
+            )
+        });
+        if clip_dur >= hold_thr && !has_spatial {
+            last.motion = ClipMotion::SlowZoomIn;
+        }
+        if is_portrait
+            && last.fit_mode == FitMode::Cover
+            && src_changed
+            && let Ok(rgba) = crate::storyboard::extract_scaled_rgba_frame(
+                Path::new(&best_src),
+                (new_in + new_out) * 0.5,
+                160,
+                90,
+            )
+        {
+            let (fx, _) = estimate_focal_center(&rgba, 160, 90);
+            last.crop_x = ((fx - 0.5) * 1.1).clamp(-0.45, 0.45) as f32;
+        }
+    }
+
+    let fade_out_added = ensure_closing_fade_out(project);
+    let _ = project.add_marker(
+        r2(ts),
+        "Closing Hero Shot".to_string(),
+        Some("#F59E0B".to_string()),
+        "closing-hero",
+        Some(format!("upgraded from {old_score:.1} to {best_rank:.1}")),
+    );
+
+    Ok(ClosingHeroShotReport {
+        upgraded: true,
+        clip_id,
+        old_source,
+        new_source: best_src,
+        old_in_sec: r2(old_in),
+        old_out_sec: r2(old_out),
+        new_in_sec: new_in,
+        new_out_sec: new_out,
+        old_score: r2(old_score),
+        new_score: r2(best_rank),
+        fade_out_added,
+        reason: "upgraded_to_hero_window".to_string(),
     })
 }

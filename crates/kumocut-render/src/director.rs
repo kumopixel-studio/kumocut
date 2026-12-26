@@ -1574,9 +1574,9 @@ pub fn director_auto_edit(
         project.audio_visualizer = Some(AudioVisualizerConfig {
             style: AudioVisualizerStyle::SpectrumBars,
             x_ratio: 0.16,
-            y_ratio: 0.56,
+            y_ratio: 0.67,
             width_ratio: 0.68,
-            height_ratio: 0.07,
+            height_ratio: 0.055,
             color: accent.to_string(),
             opacity: 0.78,
         });
@@ -2841,6 +2841,17 @@ pub fn director_master_finish(
                 }
             }
         }
+    }
+
+    // 3.25. Upgrade weak/intruded closing shot gently (zero drift, story-locked, idempotent)
+    if matches!(
+        genre,
+        DirectorGenre::PodcastClip | DirectorGenre::ExploreVlog | DirectorGenre::Documentary
+    ) && project.video_track.len() >= 2
+        && let Ok(hero) = crate::social::upgrade_closing_hero_shot(project, 1.8)
+        && hero.upgraded
+    {
+        steps_applied.push("upgraded closing hero shot".to_string());
     }
 
     // 3.5. Re-lock ChapterBars & editorial overlays to post-transition/post-curve shot cuts

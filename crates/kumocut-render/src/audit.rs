@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use kumocut_timeline::{
-    AudioBedKind, ClipMotion, KeyframeProperty, SubtitlePosition, TimelineProject, TransitionKind,
-    VectorOverlayItem, VectorOverlayKind,
+    AudioBedKind, ClipMotion, FitMode, KeyframeProperty, SubtitlePosition, TimelineProject,
+    TransitionKind, VectorOverlayItem, VectorOverlayKind,
 };
 
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
@@ -1425,7 +1425,7 @@ pub fn audit_subtitle_readability(
                 let alpha = if is_vertical {
                     (115.0 * t.powf(1.20)) / 255.0
                 } else {
-                    (112.0 * t.powf(1.25)) / 255.0
+                    (120.0 * t.powf(1.22)) / 255.0
                 };
                 1.0 - alpha.clamp(0.0, 0.9)
             } else {
@@ -2434,4 +2434,168 @@ pub fn audit_audio_continuity(project: &TimelineProject) -> AudioContinuityRepor
         issues,
         suggestions,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipFramingIssue {
+    pub clip_id: String,
+    pub code: String,
+    pub time_sec: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipFramingAuditReport {
+    pub clips_checked: usize,
+    pub edge_intrusion_count: usize,
+    pub weak_closing_shot: bool,
+    pub off_center_portrait_count: usize,
+    pub framing_score_0_100: u32,
+    pub issues: Vec<ClipFramingIssue>,
+    pub suggestions: Vec<String>,
+}
+
+/// Pure read-only framing & closing-shot audit: flags passing-edge motion intrusions,
+/// weak/empty closing shots relative to earlier shots, and off-center un-reframed `9:16`
+/// landscape `Cover` crops.
+pub fn audit_clip_framing(
+    project: &TimelineProject,
+) -> Result<ClipFramingAuditReport, RenderError> {
+    let insp_clips = project.inspect().video_clips;
+    let is_portrait = project.canvas.height > project.canvas.width;
+    let mut clips_checked = 0_usize;
+    let mut edge_intrusion_count = 0_usize;
+    let mut off_center_portrait_count = 0_usize;
+    let mut issues = Vec::new();
+    let mut suggestions = Vec::new();
+    let mut clip_energies: Vec<(usize, f64)> = Vec::new();
+
+    for (idx, clip) in project.video_track.iter().enumerate() {
+        let p = Path::new(&clip.source);
+        if !p.exists() {
+            continue;
+        }
+        let Ok(info) = probe_media(p) else {
+            continue;
+        };
+        if info.duration_sec <= 0.25 {
+            continue;
+        }
+        clips_checked += 1;
+        let ts = insp_clips
+            .get(idx)
+            .map(|c| c.timeline_start_sec)
+            .unwrap_or(0.0);
+
+        if let Some((has_intr, center_edge, center_chroma)) =
+            crate::highlight::probe_clip_edge_intrusion(p, clip.in_sec, clip.out_sec)
+        {
+            if has_intr {
+                edge_intrusion_count += 1;
+                issues.push(ClipFramingIssue {
+                    clip_id: clip.id.clone(),
+                    code: "edge_intrusion".to_string(),
+                    time_sec: round2(ts),
+                    message: format!(
+                        "Clip '{}' shows transient edge-only motion (passing vehicle/object intrusion)",
+                        clip.id
+                    ),
+                });
+            }
+            clip_energies.push((idx, center_edge + center_chroma * 60.0));
+        }
+
+        if is_portrait
+            && clip.fit_mode == FitMode::Cover
+            && clip.crop_x.abs() < 0.01
+            && !clip
+                .keyframes
+                .iter()
+                .any(|k| k.property == KeyframeProperty::CropX)
+            && info.width > info.height
+        {
+            let mid_t = (clip.in_sec + clip.out_sec) * 0.5;
+            if let Ok(rgba) = crate::storyboard::extract_scaled_rgba_frame(p, mid_t, 160, 90) {
+                let (focal_x, _) = crate::social::estimate_focal_center(&rgba, 160, 90);
+                if (focal_x - 0.5).abs() >= 0.20 {
+                    off_center_portrait_count += 1;
+                    issues.push(ClipFramingIssue {
+                        clip_id: clip.id.clone(),
+                        code: "off_center_portrait".to_string(),
+                        time_sec: round2(ts),
+                        message: format!(
+                            "Landscape clip '{}' on 9:16 canvas has un-reframed focal_x={focal_x:.2}",
+                            clip.id
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut weak_closing_shot = false;
+    let last_idx = project.video_track.len().saturating_sub(1);
+    if project.video_track.len() >= 2
+        && clip_energies.len() >= 2
+        && let Some(&(_, last_energy)) = clip_energies.iter().find(|&&(i, _)| i == last_idx)
+    {
+        let prev_vals: Vec<f64> = clip_energies
+            .iter()
+            .filter(|&&(i, _)| i != last_idx)
+            .map(|&(_, e)| e)
+            .collect();
+        let avg_prev = prev_vals.iter().sum::<f64>() / prev_vals.len().max(1) as f64;
+        if last_energy < 14.0
+            || (last_energy < 24.0 && avg_prev > 1.0 && last_energy < avg_prev * 0.62)
+        {
+            weak_closing_shot = true;
+            let last_clip = &project.video_track[last_idx];
+            let ts = insp_clips
+                .get(last_idx)
+                .map(|c| c.timeline_start_sec)
+                .unwrap_or(0.0);
+            issues.push(ClipFramingIssue {
+                clip_id: last_clip.id.clone(),
+                code: "weak_closing_shot".to_string(),
+                time_sec: round2(ts),
+                message: format!(
+                    "Closing clip '{}' has weak visual energy ({last_energy:.1} vs avg {avg_prev:.1})",
+                    last_clip.id
+                ),
+            });
+        }
+    }
+
+    let penalty = (edge_intrusion_count as i32) * 20
+        + if weak_closing_shot { 15 } else { 0 }
+        + (off_center_portrait_count as i32) * 10;
+
+    if edge_intrusion_count > 0 {
+        suggestions.push(
+            "Re-pick cleaner windows via `media select-highlight` or `timeline closing-hero` to avoid passing-edge intrusions."
+                .to_string(),
+        );
+    }
+    if weak_closing_shot {
+        suggestions.push(
+            "Run `timeline closing-hero` to upgrade the closing clip to a richer hero window."
+                .to_string(),
+        );
+    }
+    if off_center_portrait_count > 0 {
+        suggestions.push(
+            "Run `timeline auto-reframe` to center horizontal focal subjects in 9:16 Cover clips."
+                .to_string(),
+        );
+    }
+
+    Ok(ClipFramingAuditReport {
+        clips_checked,
+        edge_intrusion_count,
+        weak_closing_shot,
+        off_center_portrait_count,
+        framing_score_0_100: (100 - penalty).clamp(0, 100) as u32,
+        issues,
+        suggestions,
+    })
 }
