@@ -75,6 +75,8 @@
     btnFixPhrasing: document.getElementById("btn-fix-phrasing"),
     btnFocalKenBurns: document.getElementById("btn-focal-ken-burns"),
     btnAuditAudioContinuity: document.getElementById("btn-audit-audio-continuity"),
+    btnAuditFraming: document.getElementById("btn-audit-framing"),
+    btnClosingHero: document.getElementById("btn-closing-hero"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2550,6 +2552,44 @@
         showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
       } catch (err) { showToast(`音轨衔接呼吸体检失败：${err}`, "error"); }
       finally { els.btnAuditAudioContinuity.disabled = false; }
+    });
+
+    els.btnAuditFraming?.addEventListener("click", async () => {
+      els.btnAuditFraming.disabled = true;
+      showToast("正在体检边缘闯入干扰、收尾镜头张力与竖屏构图…");
+      try {
+        const res = await rpc("audit_framing", "POST", "/audit/framing", {});
+        const r = res?.report || {};
+        const msg = `构图收尾体检：${r.framing_score_0_100 ?? 0}/100 · 边缘闯入 ${r.edge_intrusion_count ?? 0} · 弱收尾 ${r.weak_closing_shot ? "是" : "否"}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
+      } catch (err) { showToast(`镜头构图与收尾体检失败：${err}`, "error"); }
+      finally { els.btnAuditFraming.disabled = false; }
+    });
+
+    els.btnClosingHero?.addEventListener("click", async () => {
+      els.btnClosingHero.disabled = true;
+      showToast("正在检索更高能、无干扰的收尾主景窗口…");
+      try {
+        const res = await rpc("closing_hero", "POST", "/director/closing-hero", {
+          min_hold_sec: 1.8,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = r.upgraded
+          ? `收尾主景升格：已升格 (${r.old_score ?? 0}→${r.new_score ?? 0})`
+          : `收尾主景升格：已达标 (${r.reason ?? "ok"})`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`收尾主景镜头升格失败：${err}`, "error"); }
+      finally { els.btnClosingHero.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

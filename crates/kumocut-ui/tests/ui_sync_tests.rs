@@ -3927,3 +3927,115 @@ fn v2127_ui_focal_ken_burns_and_audio_continuity_endpoints() {
         "{arep}"
     );
 }
+
+#[test]
+fn ui_v2131_framing_audit_and_closing_hero_routes() {
+    let dir = TempDir::new().unwrap();
+    let hero_mp4 = dir.path().join("hero.mp4");
+    let weak_mp4 = dir.path().join("weak.mp4");
+
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=24:duration=7.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&hero_mp4)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x707070:size=640x360:rate=24:duration=3.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&weak_mp4)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let project_path = dir.path().join("v2131_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2131_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            hero_mp4.to_string_lossy().to_string(),
+            0.0,
+            2.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            weak_mp4.to_string_lossy().to_string(),
+            0.0,
+            2.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let html = std::process::Command::new("curl")
+        .args(["-s", &format!("{base}/")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    assert!(html.contains("btn-audit-framing"));
+    assert!(html.contains("btn-closing-hero"));
+
+    let (fc1, frep1) = http_request(&base, "POST", "/audit/framing", Some("{}"));
+    assert_eq!(fc1, 200, "{frep1}");
+    assert_eq!(frep1["report"]["weak_closing_shot"], true, "{frep1}");
+
+    let (cc1, crep1) = http_request(
+        &base,
+        "POST",
+        "/director/closing-hero",
+        Some(&json!({ "min_hold_sec": 1.8 }).to_string()),
+    );
+    assert_eq!(cc1, 200, "{crep1}");
+    assert_eq!(crep1["report"]["upgraded"], true, "{crep1}");
+
+    let (cc2, crep2) = http_request(&base, "POST", "/director/closing-hero", Some("{}"));
+    assert_eq!(cc2, 200, "{crep2}");
+    assert_eq!(crep2["report"]["upgraded"], false, "{crep2}");
+
+    let (fc2, frep2) = http_request(&base, "POST", "/audit/framing", Some("{}"));
+    assert_eq!(fc2, 200, "{frep2}");
+    assert_eq!(frep2["report"]["weak_closing_shot"], false, "{frep2}");
+    assert_eq!(frep2["report"]["framing_score_0_100"], 100, "{frep2}");
+}
