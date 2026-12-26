@@ -42,12 +42,13 @@ use kumocut_render::{
     inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
     parse_chapter_list, plan_documentary_gaps, polish_subtitles, probe_clip_color_stats,
     probe_media, probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
-    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
-    render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
-    select_best_clip_segment, shape_pacing_curve, smooth_cut_luminance_seams,
-    snap_dialogue_cuts_to_silence, snap_overlays_to_cuts, snap_range_to_cuts,
-    snap_timeline_to_beats, spot_vector_sfx, sync_broll_to_vo, synth_narration_segment,
-    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
+    rebalance_subtitle_phrasing, remix_bgm_to_duration, render_project,
+    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
+    reposition_overlays_for_subject, resolve_vector_overlay_collisions, select_best_clip_segment,
+    shape_pacing_curve, smooth_cut_luminance_seams, snap_dialogue_cuts_to_silence,
+    snap_overlays_to_cuts, snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx,
+    sync_broll_to_vo, synth_narration_segment, synthesize_voiceover, transcribe_media,
+    try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -2251,6 +2252,17 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let proj_path = Path::new(req_str(args, "project")?);
             let proj = load_project(proj_path)?;
             Ok(serde_json::to_value(audit_visual_overlays(&proj))?)
+        }
+        "timeline_reposition_overlays_for_subject" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let (report, _) =
+                mutate_project(proj_path, |p| Ok(reposition_overlays_for_subject(p)?))?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_rebalance_subtitle_phrasing" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let (report, _) = mutate_project(proj_path, |p| Ok(rebalance_subtitle_phrasing(p)))?;
+            Ok(serde_json::to_value(report)?)
         }
         "timeline_apply_look" => {
             let proj_path = Path::new(req_str(args, "project")?);
@@ -4530,6 +4542,28 @@ fn tool_definitions() -> Value {
         json!({
             "name": "audit_visual_overlays",
             "description": "Audit visual overlay timing hygiene: out-of-bounds spans, cross-cut editorial cards, ChapterBar cut drift, and simultaneous card density.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_reposition_overlays_for_subject",
+            "description": "Sample active video frames under editorial overlay cards and idempotently move cards off visually busy focal subjects into calm regions while avoiding collisions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_rebalance_subtitle_phrasing",
+            "description": "Idempotently repair dangling CJK verb/particle subtitle splits across adjacent cues and merge tiny orphan cues (<= 3.0 units), preserving word-timed boundaries.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

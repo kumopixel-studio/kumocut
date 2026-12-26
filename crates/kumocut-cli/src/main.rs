@@ -45,12 +45,12 @@ use kumocut_render::{
     inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
     match_broll_to_script, parse_chapter_list, plan_documentary_gaps, polish_subtitles,
     probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
-    probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    probe_subject_trajectory, rebalance_subtitle_phrasing, remix_bgm_to_duration, render_project,
     render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
-    resolve_vector_overlay_collisions, select_best_clip_segment, shape_pacing_curve,
-    smooth_cut_luminance_seams, snap_dialogue_cuts_to_silence, snap_overlays_to_cuts,
-    snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx, sync_broll_to_vo,
-    synth_narration_segment, synthesize_voiceover, transcribe_media,
+    reposition_overlays_for_subject, resolve_vector_overlay_collisions, select_best_clip_segment,
+    shape_pacing_curve, smooth_cut_luminance_seams, snap_dialogue_cuts_to_silence,
+    snap_overlays_to_cuts, snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx,
+    sync_broll_to_vo, synth_narration_segment, synthesize_voiceover, transcribe_media,
     try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
@@ -1117,6 +1117,14 @@ enum TimelineCommands {
         project: PathBuf,
         #[arg(long, default_value_t = -24.0, allow_hyphen_values = true)]
         target_db: f64,
+    },
+    /// Idempotently reposition editorial overlay cards off busy focal subjects into calm regions.
+    DodgeSubjects {
+        project: PathBuf,
+    },
+    /// Idempotently repair dangling CJK subtitle splits and merge tiny orphan cues.
+    FixPhrasing {
+        project: PathBuf,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -4021,6 +4029,33 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                     report.clips_leveled,
                     report.loudest_source_mean_db,
                     report.recommended_original_duck_db
+                ),
+            )
+        }
+        TimelineCommands::DodgeSubjects { project } => {
+            let (report, _) =
+                mutate_and_save(&project, |p| Ok(reposition_overlays_for_subject(p)?))?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Subject dodge: scanned={} moved={} frames={}",
+                    report.overlays_scanned, report.overlays_moved, report.frames_analyzed
+                ),
+            )
+        }
+        TimelineCommands::FixPhrasing { project } => {
+            let (report, _) = mutate_and_save(&project, |p| Ok(rebalance_subtitle_phrasing(p)))?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Subtitle phrasing: scanned={} rebalanced={} dangling={} orphans={} score={}/100",
+                    report.subtitles_scanned,
+                    report.cues_rebalanced,
+                    report.dangling_splits_fixed,
+                    report.orphan_cues_merged,
+                    report.phrasing_score_0_100
                 ),
             )
         }

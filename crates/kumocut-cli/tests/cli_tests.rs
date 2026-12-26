@@ -2108,3 +2108,117 @@ fn v2118_cli_balance_ambience_and_audit_overlays() {
     assert_eq!(ov_ok["cross_cut_cards"], 0, "{ov_ok}");
     assert_eq!(ov_ok["overlay_score_0_100"], 100, "{ov_ok}");
 }
+
+#[test]
+fn v2122_cli_dodge_subjects_and_fix_phrasing() {
+    let dir = TempDir::new().unwrap();
+    let busy_mp4 = dir.path().join("center_busy.mp4");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x0d1520:size=640x360:r=24:d=3.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=220x160:r=24:d=3.0",
+            "-filter_complex",
+            "[0:v][1:v]overlay=(W-w)/2:(H-h)/2[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            &busy_mp4.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffmpeg synth");
+    assert!(st.status.success());
+
+    let proj_path = dir.path().join("v2122_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2122_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &busy_mp4.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "2.8",
+        "--mute",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-location-stamp",
+        &proj,
+        "--start",
+        "0.2",
+        "--end",
+        "2.2",
+        "--x",
+        "0.5",
+        "--y",
+        "0.5",
+        "--location",
+        "Tokyo",
+    ]);
+    let dg1 = run_cli_json(&["timeline", "dodge-subjects", &proj]);
+    assert_eq!(dg1["overlays_moved"], 1, "{dg1}");
+    let dg2 = run_cli_json(&["timeline", "dodge-subjects", &proj]);
+    assert_eq!(dg2["overlays_moved"], 0, "{dg2}");
+
+    run_cli_json(&[
+        "timeline",
+        "add-subtitle",
+        &proj,
+        "--start",
+        "0.0",
+        "--end",
+        "1.2",
+        "--text",
+        "把巨大的火箭推向",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-subtitle",
+        &proj,
+        "--start",
+        "1.25",
+        "--end",
+        "2.4",
+        "--text",
+        "发射台 用克制与耐心",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-subtitle",
+        &proj,
+        "--start",
+        "2.45",
+        "--end",
+        "2.8",
+        "--text",
+        "出发",
+    ]);
+    let ph1 = run_cli_json(&["timeline", "fix-phrasing", &proj]);
+    assert!(ph1["dangling_splits_fixed"].as_u64().unwrap() >= 1, "{ph1}");
+    assert!(ph1["orphan_cues_merged"].as_u64().unwrap() >= 1, "{ph1}");
+    assert_eq!(ph1["phrasing_score_0_100"], 100, "{ph1}");
+    let ph2 = run_cli_json(&["timeline", "fix-phrasing", &proj]);
+    assert_eq!(ph2["cues_rebalanced"], 0, "{ph2}");
+}

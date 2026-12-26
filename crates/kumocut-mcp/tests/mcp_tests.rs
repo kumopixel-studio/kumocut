@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 138);
+    assert_eq!(tools.len(), 140);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"timeline_reposition_overlays_for_subject"));
+    assert!(tool_names.contains(&"timeline_rebalance_subtitle_phrasing"));
     assert!(tool_names.contains(&"timeline_balance_live_ambience"));
     assert!(tool_names.contains(&"audit_visual_overlays"));
     assert!(tool_names.contains(&"timeline_smooth_cut_seams"));
@@ -1476,4 +1478,66 @@ fn v2118_mcp_balance_ambience_and_visual_overlay_audit() {
     let ov_ok = parse_tool_payload(&resps[9]);
     assert_eq!(ov_ok["cross_cut_cards"], 0, "{ov_ok}");
     assert_eq!(ov_ok["overlay_score_0_100"], 100, "{ov_ok}");
+}
+
+#[test]
+fn v2122_mcp_subject_dodge_and_subtitle_phrasing() {
+    let dir = TempDir::new().unwrap();
+    let busy_mp4 = dir.path().join("center_busy.mp4");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x0d1520:size=640x360:r=24:d=3.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=220x160:r=24:d=3.0",
+            "-filter_complex",
+            "[0:v][1:v]overlay=(W-w)/2:(H-h)/2[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            &busy_mp4.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffmpeg synth");
+    assert!(st.status.success());
+
+    let project_path = dir.path().join("v2122.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2122","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":busy_mp4.to_string_lossy(),"in_sec":0.0,"out_sec":2.8,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_vector","arguments":{"project":proj,"kind":"quote_card","start_sec":0.2,"end_sec":2.2,"x":0.5,"y":0.5,"quote":"克制留白","author":"KumoCut"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_reposition_overlays_for_subject","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_reposition_overlays_for_subject","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_add_subtitle","arguments":{"project":proj,"start_sec":0.0,"end_sec":1.2,"text":"把巨大的火箭推向"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"timeline_add_subtitle","arguments":{"project":proj,"start_sec":1.25,"end_sec":2.4,"text":"发射台 用克制与耐心"}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"timeline_add_subtitle","arguments":{"project":proj,"start_sec":2.45,"end_sec":2.8,"text":"出发"}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"timeline_rebalance_subtitle_phrasing","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"timeline_rebalance_subtitle_phrasing","arguments":{"project":proj}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for idx in [0, 1, 2, 5, 6, 7] {
+        parse_tool_payload(&resps[idx]);
+    }
+    let dg1 = parse_tool_payload(&resps[3]);
+    assert_eq!(dg1["overlays_moved"], 1, "{dg1}");
+    let dg2 = parse_tool_payload(&resps[4]);
+    assert_eq!(dg2["overlays_moved"], 0, "{dg2}");
+    let ph1 = parse_tool_payload(&resps[8]);
+    assert!(ph1["dangling_splits_fixed"].as_u64().unwrap() >= 1, "{ph1}");
+    assert!(ph1["orphan_cues_merged"].as_u64().unwrap() >= 1, "{ph1}");
+    assert_eq!(ph1["phrasing_score_0_100"], 100, "{ph1}");
+    let ph2 = parse_tool_payload(&resps[9]);
+    assert_eq!(ph2["cues_rebalanced"], 0, "{ph2}");
 }
