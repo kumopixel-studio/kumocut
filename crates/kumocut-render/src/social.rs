@@ -5360,6 +5360,14 @@ fn region_visual_busyness(
         let off = ((py * w + px) * 4) as usize;
         0.2126 * rgba[off] as f64 + 0.7152 * rgba[off + 1] as f64 + 0.0722 * rgba[off + 2] as f64
     };
+    let rgb_diff = |ax: u32, ay: u32, bx: u32, by: u32| -> f64 {
+        let a = ((ay * w + ax) * 4) as usize;
+        let b = ((by * w + bx) * 4) as usize;
+        ((rgba[a] as f64 - rgba[b] as f64).abs()
+            + (rgba[a + 1] as f64 - rgba[b + 1] as f64).abs()
+            + (rgba[a + 2] as f64 - rgba[b + 2] as f64).abs())
+            / 3.0
+    };
     let mut sum = 0.0_f64;
     let mut count = 0_usize;
     for py in y0..y1 {
@@ -5367,12 +5375,7 @@ fn region_visual_busyness(
             let l = luma_at(px, py);
             let gx = (luma_at(px + 1, py) - l).abs();
             let gy = (luma_at(px, py + 1) - l).abs();
-            let off = ((py * w + px) * 4) as usize;
-            let r = rgba[off] as f64;
-            let g = rgba[off + 1] as f64;
-            let b = rgba[off + 2] as f64;
-            let sat = r.max(g).max(b) - r.min(g).min(b);
-            sum += gx + gy + 0.35 * sat;
+            sum += gx + gy + 0.5 * (rgb_diff(px, py, px + 1, py) + rgb_diff(px, py, px, py + 1));
             count += 1;
         }
     }

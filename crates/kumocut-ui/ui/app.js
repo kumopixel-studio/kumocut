@@ -71,6 +71,8 @@
     btnEndCard: document.getElementById("btn-end-card"),
     btnBalanceAmbience: document.getElementById("btn-balance-ambience"),
     btnAuditOverlays: document.getElementById("btn-audit-overlays"),
+    btnDodgeSubjects: document.getElementById("btn-dodge-subjects"),
+    btnFixPhrasing: document.getElementById("btn-fix-phrasing"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2474,6 +2476,42 @@
         showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
       } catch (err) { showToast(`视觉图层切点体检失败：${err}`, "error"); }
       finally { els.btnAuditOverlays.disabled = false; }
+    });
+
+    els.btnDodgeSubjects?.addEventListener("click", async () => {
+      els.btnDodgeSubjects.disabled = true;
+      showToast("正在分析画面视觉焦点并避让主体…");
+      try {
+        const res = await rpc("dodge_subjects", "POST", "/director/dodge-subjects", {});
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `卡片避让主体：扫描 ${r.overlays_scanned ?? 0} 张 · 移动 ${r.overlays_moved ?? 0} 张`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`卡片智能避让失败：${err}`, "error"); }
+      finally { els.btnDodgeSubjects.disabled = false; }
+    });
+
+    els.btnFixPhrasing?.addEventListener("click", async () => {
+      els.btnFixPhrasing.disabled = true;
+      showToast("正在修复悬空动宾断句与过短孤立字幕…");
+      try {
+        const res = await rpc("fix_phrasing", "POST", "/director/fix-phrasing", {});
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `字幕断句精修：重排 ${r.cues_rebalanced ?? 0} 处 · 评分 ${r.phrasing_score_0_100 ?? 100}/100`;
+        if (els.mixStatus) {
+          els.mixStatus.textContent = msg;
+          els.mixStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`字幕智能断句精修失败：${err}`, "error"); }
+      finally { els.btnFixPhrasing.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

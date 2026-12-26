@@ -3689,3 +3689,121 @@ fn v2119_ui_balance_ambience_and_audit_overlays_endpoints() {
     assert_eq!(bc2, 200, "{brep2}");
     assert_eq!(brep2["report"]["clips_leveled"], 0, "{brep2}");
 }
+
+#[test]
+fn v2123_ui_dodge_subjects_and_fix_phrasing_endpoints() {
+    let dir = TempDir::new().unwrap();
+    let busy_mp4 = dir.path().join("center_busy.mp4");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x0d1520:size=640x360:r=24:d=3.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=220x160:r=24:d=3.0",
+            "-filter_complex",
+            "[0:v][1:v]overlay=(W-w)/2:(H-h)/2[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            busy_mp4.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let project_path = dir.path().join("v2123_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2123_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            busy_mp4.to_string_lossy().to_string(),
+            0.0,
+            2.8,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_vector_overlay(
+            0.2,
+            2.2,
+            0.5,
+            0.5,
+            kumocut_timeline::VectorOverlayKind::QuoteCard {
+                quote: "克制留白".to_string(),
+                author: "KumoCut".to_string(),
+                badge: None,
+                accent_color: "#D6A35D".to_string(),
+                theme: kumocut_timeline::WeChatTheme::Dark,
+            },
+        )
+        .unwrap();
+    project
+        .add_subtitle(
+            0.0,
+            1.2,
+            "把巨大的火箭推向",
+            kumocut_timeline::SubtitleStyle::Cinema,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    project
+        .add_subtitle(
+            1.25,
+            2.4,
+            "发射台 用克制与耐心",
+            kumocut_timeline::SubtitleStyle::Cinema,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    project
+        .add_subtitle(
+            2.45,
+            2.8,
+            "出发",
+            kumocut_timeline::SubtitleStyle::Cinema,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (dc1, drep1) = http_request(&base, "POST", "/director/dodge-subjects", Some("{}"));
+    assert_eq!(dc1, 200, "{drep1}");
+    assert_eq!(drep1["report"]["overlays_moved"], 1, "{drep1}");
+    let (dc2, drep2) = http_request(&base, "POST", "/director/dodge-subjects", Some("{}"));
+    assert_eq!(dc2, 200, "{drep2}");
+    assert_eq!(drep2["report"]["overlays_moved"], 0, "{drep2}");
+
+    let (pc1, prep1) = http_request(&base, "POST", "/director/fix-phrasing", Some("{}"));
+    assert_eq!(pc1, 200, "{prep1}");
+    assert!(
+        prep1["report"]["dangling_splits_fixed"].as_u64().unwrap() >= 1,
+        "{prep1}"
+    );
+    assert!(
+        prep1["report"]["orphan_cues_merged"].as_u64().unwrap() >= 1,
+        "{prep1}"
+    );
+    assert_eq!(prep1["report"]["phrasing_score_0_100"], 100, "{prep1}");
+    let (pc2, prep2) = http_request(&base, "POST", "/director/fix-phrasing", Some("{}"));
+    assert_eq!(pc2, 200, "{prep2}");
+    assert_eq!(prep2["report"]["cues_rebalanced"], 0, "{prep2}");
+}

@@ -33,11 +33,11 @@ use kumocut_render::{
     generate_project_proxies, inject_climax_stings, inject_music_breath_dropouts,
     inject_pattern_interrupts, inject_riser_impact_combos, parse_chapter_list,
     plan_documentary_gaps, polish_subtitles, probe_media, probe_provider_account,
-    remix_bgm_to_duration, render_frame_rgba, render_project,
-    render_project_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
-    shape_pacing_curve, smooth_cut_luminance_seams, snap_dialogue_cuts_to_silence,
-    snap_overlays_to_cuts, snap_timeline_to_beats, spot_vector_sfx, sync_broll_to_vo,
-    synth_narration_segment, transcribe_media, try_auto_transcribe_for_shorts,
+    rebalance_subtitle_phrasing, remix_bgm_to_duration, render_frame_rgba, render_project,
+    render_project_thumbnail_poster_with_layout, reposition_overlays_for_subject,
+    resolve_vector_overlay_collisions, shape_pacing_curve, smooth_cut_luminance_seams,
+    snap_dialogue_cuts_to_silence, snap_overlays_to_cuts, snap_timeline_to_beats, spot_vector_sfx,
+    sync_broll_to_vo, synth_narration_segment, transcribe_media, try_auto_transcribe_for_shorts,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
@@ -4508,6 +4508,85 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                 None => json_response(
                                     500,
                                     &serde_json::json!({ "ok": false, "error": "missing balance report" }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                500,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/dodge-subjects") => {
+                        let mut rep_res: Option<Result<_, String>> = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                rep_res = Some(
+                                    reposition_overlays_for_subject(project)
+                                        .map_err(|e| e.to_string()),
+                                );
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match rep_res {
+                                Some(Ok(rep)) => match core.reload_metadata_only(true) {
+                                    Ok(snapshot) => json_response(
+                                        200,
+                                        &serde_json::json!({
+                                            "ok": true,
+                                            "report": rep,
+                                            "snapshot": snapshot
+                                        }),
+                                    ),
+                                    Err(err) => json_response(
+                                        500,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                },
+                                Some(Err(msg)) => json_response(
+                                    400,
+                                    &serde_json::json!({ "ok": false, "error": msg }),
+                                ),
+                                None => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": "missing subject-dodge report" }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                500,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/fix-phrasing") => {
+                        let mut rep_res = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                rep_res = Some(rebalance_subtitle_phrasing(project));
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match rep_res {
+                                Some(rep) => match core.reload_metadata_only(true) {
+                                    Ok(snapshot) => json_response(
+                                        200,
+                                        &serde_json::json!({
+                                            "ok": true,
+                                            "report": rep,
+                                            "snapshot": snapshot
+                                        }),
+                                    ),
+                                    Err(err) => json_response(
+                                        500,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                },
+                                None => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": "missing phrasing report" }),
                                 ),
                             },
                             Err(err) => json_response(
