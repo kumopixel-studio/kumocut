@@ -89,6 +89,8 @@
     btnCleanBakedText: document.getElementById("btn-clean-baked-text"),
     btnAuditEyetrace: document.getElementById("btn-audit-eyetrace"),
     btnOptimizeEyetrace: document.getElementById("btn-optimize-eyetrace"),
+    btnAuditSubtitleHygiene: document.getElementById("btn-audit-subtitle-hygiene"),
+    btnHealSubtitles: document.getElementById("btn-heal-subtitles"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2851,6 +2853,41 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`双人构图自动精修失败：${err}`, "error"); }
       finally { els.btnOptimizeEyetrace.disabled = false; }
+    });
+
+    els.btnAuditSubtitleHygiene?.addEventListener("click", async () => {
+      els.btnAuditSubtitleHygiene.disabled = true;
+      showToast("正在体检字幕噪词、双字幕撞车与背景眩光…");
+      try {
+        const res = await rpc("audit_subtitle_hygiene", "POST", "/audit/subtitle-hygiene", {});
+        const r = res?.report || {};
+        const msg = `字幕卫生 ${r.hygiene_score_0_100 ?? 0}/100 · 噪词 ${r.asr_noise_count ?? 0} · 双字幕 ${r.double_subtitle_count ?? 0} · 眩光 ${r.unscrimmed_glare_count ?? 0}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
+      } catch (err) { showToast(`字幕卫生眩光体检失败：${err}`, "error"); }
+      finally { els.btnAuditSubtitleHygiene.disabled = false; }
+    });
+
+    els.btnHealSubtitles?.addEventListener("click", async () => {
+      els.btnHealSubtitles.disabled = true;
+      showToast("正在净化字幕噪词、消解双字幕并开启眩光护幕…");
+      try {
+        const res = await rpc("heal_subtitles", "POST", "/director/heal-subtitles", {});
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const scrimText = r.scrim_enabled ? "开" : "关";
+        const msg = `字幕精修：清理 ${r.texts_cleaned ?? 0} · 去重 ${r.duplicate_subs_suppressed ?? 0} · 护幕 ${scrimText} (${r.before_score_0_100 ?? 0}→${r.after_score_0_100 ?? 0})`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`字幕净化底幕精修失败：${err}`, "error"); }
+      finally { els.btnHealSubtitles.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

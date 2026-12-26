@@ -4684,3 +4684,89 @@ fn ui_v2155_eyetrace_audit_and_optimize() {
     assert_eq!(ac2, 200, "{arep2}");
     assert_eq!(arep2["report"]["eyetrace_score_0_100"], 100, "{arep2}");
 }
+
+#[test]
+fn ui_v2159_subtitle_hygiene_routes_and_buttons() {
+    let dir = TempDir::new().unwrap();
+    let bright = dir.path().join("bright_v2159.mp4");
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=white:size=320x180:rate=24:duration=2.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&bright)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let project_path = dir.path().join("v2159_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2159_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            bright.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_subtitle(
+            0.1,
+            1.9,
+            "(拍摄)明亮测试".to_string(),
+            kumocut_timeline::SubtitleStyle::Default,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let html = std::process::Command::new("curl")
+        .args(["-s", &format!("{base}/")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    assert!(html.contains("btn-audit-subtitle-hygiene"));
+    assert!(html.contains("btn-heal-subtitles"));
+
+    let (ac1, arep1) = http_request(&base, "POST", "/audit/subtitle-hygiene", Some("{}"));
+    assert_eq!(ac1, 200, "{arep1}");
+    assert_eq!(arep1["report"]["asr_noise_count"], 1, "{arep1}");
+    assert_eq!(arep1["report"]["unscrimmed_glare_count"], 1, "{arep1}");
+    assert_eq!(arep1["report"]["hygiene_score_0_100"], 70, "{arep1}");
+
+    let (hc1, hrep1) = http_request(&base, "POST", "/director/heal-subtitles", Some("{}"));
+    assert_eq!(hc1, 200, "{hrep1}");
+    assert_eq!(hrep1["report"]["texts_cleaned"], 1, "{hrep1}");
+    assert_eq!(hrep1["report"]["scrim_enabled"], true, "{hrep1}");
+    assert_eq!(hrep1["report"]["after_score_0_100"], 100, "{hrep1}");
+
+    let (hc2, hrep2) = http_request(&base, "POST", "/director/heal-subtitles", Some("{}"));
+    assert_eq!(hc2, 200, "{hrep2}");
+    assert_eq!(hrep2["report"]["texts_cleaned"], 0, "{hrep2}");
+    assert_eq!(hrep2["report"]["scrim_enabled"], false, "{hrep2}");
+
+    let (ac2, arep2) = http_request(&base, "POST", "/audit/subtitle-hygiene", Some("{}"));
+    assert_eq!(ac2, 200, "{arep2}");
+    assert_eq!(arep2["report"]["hygiene_score_0_100"], 100, "{arep2}");
+}
