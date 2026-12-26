@@ -1722,3 +1722,74 @@ fn v2102_cli_snap_overlays_and_polish_subtitles() {
     assert_eq!(ps["glossary_replacements"], 1, "{ps}");
     assert_eq!(ps["items"][0]["new_text"], "这口棺", "{ps}");
 }
+
+#[test]
+fn v2106_cli_smooth_seams_and_delivery_pack() {
+    let dir = TempDir::new().unwrap();
+    let bright = dir.path().join("bright.mp4");
+    let dark = dir.path().join("dark.mp4");
+    synth_mp4_with_tone(&bright, "0xE8EEF5", "320x180", 5.0, 330);
+    synth_mp4_with_tone(&dark, "0x0A1018", "320x180", 5.0, 440);
+    let proj_path = dir.path().join("v2106_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    let pack_dir = dir.path().join("pack");
+
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2106_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &bright.to_string_lossy(),
+        "--in",
+        "0.5",
+        "--out",
+        "3.5",
+        "--mute",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &dark.to_string_lossy(),
+        "--in",
+        "0.5",
+        "--out",
+        "3.5",
+        "--mute",
+    ]);
+
+    let sm1 = run_cli_json(&[
+        "timeline",
+        "smooth-seams",
+        &proj,
+        "--genre",
+        "documentary",
+        "--min-delta-y",
+        "45",
+    ]);
+    assert_eq!(sm1["transitions_added"], 1, "{sm1}");
+    let sm2 = run_cli_json(&["timeline", "smooth-seams", &proj, "--genre", "documentary"]);
+    assert_eq!(sm2["transitions_added"], 0, "{sm2}");
+
+    let dp = run_cli_json(&[
+        "director",
+        "delivery-pack",
+        &proj,
+        "--out-dir",
+        &pack_dir.to_string_lossy(),
+        "--genre",
+        "documentary",
+    ]);
+    assert!(pack_dir.join("delivery_manifest.json").exists(), "{dp}");
+    assert!(pack_dir.join("metadata_cn_en.md").exists(), "{dp}");
+    assert!(pack_dir.join("thumbnail_poster.png").exists(), "{dp}");
+}

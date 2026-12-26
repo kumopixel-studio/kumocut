@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 130);
+    assert_eq!(tools.len(), 132);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"timeline_smooth_cut_seams"));
+    assert!(tool_names.contains(&"director_build_delivery_pack"));
     assert!(tool_names.contains(&"timeline_snap_overlays_to_cuts"));
     assert!(tool_names.contains(&"timeline_polish_subtitles"));
     assert!(tool_names.contains(&"director_master_finish"));
@@ -1211,4 +1213,54 @@ fn v2102_mcp_snap_overlays_and_polish_subtitles() {
     assert_eq!(ps["text_cleaned"], 1, "{ps}");
     assert_eq!(ps["glossary_replacements"], 1, "{ps}");
     assert_eq!(ps["items"][0]["new_text"], "这口棺", "{ps}");
+}
+
+#[test]
+fn v2106_mcp_smooth_seams_and_delivery_pack() {
+    let dir = TempDir::new().unwrap();
+    let bright = dir.path().join("bright.mp4");
+    let dark = dir.path().join("dark.mp4");
+    for (p, col) in [(&bright, "0xE8EEF5"), (&dark, "0x0A1018")] {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=320x180:r=24:d=5.0"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                &p.to_string_lossy(),
+            ])
+            .output()
+            .expect("ffmpeg synth");
+        assert!(status.status.success());
+    }
+    let project_path = dir.path().join("v2106.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+    let pack_dir = dir.path().join("pack");
+
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2106","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":bright.to_string_lossy(),"in_sec":0.5,"out_sec":3.5,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":dark.to_string_lossy(),"in_sec":0.5,"out_sec":3.5,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_smooth_cut_seams","arguments":{"project":proj,"genre":"documentary","min_delta_y":45.0}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_smooth_cut_seams","arguments":{"project":proj,"genre":"documentary"}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"director_build_delivery_pack","arguments":{"project":proj,"out_dir":pack_dir.to_string_lossy(),"genre":"documentary"}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(3) {
+        parse_tool_payload(r);
+    }
+    let sm1 = parse_tool_payload(&resps[3]);
+    assert_eq!(sm1["transitions_added"], 1, "{sm1}");
+    let sm2 = parse_tool_payload(&resps[4]);
+    assert_eq!(sm2["transitions_added"], 0, "{sm2}");
+    let dp = parse_tool_payload(&resps[5]);
+    assert!(pack_dir.join("delivery_manifest.json").exists(), "{dp}");
+    assert!(pack_dir.join("thumbnail_poster.png").exists(), "{dp}");
 }

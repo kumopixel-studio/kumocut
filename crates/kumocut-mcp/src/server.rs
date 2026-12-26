@@ -29,23 +29,23 @@ use kumocut_render::{
     auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
     auto_reframe_project, auto_sfx_project, build_cold_open_hook, build_editable_transcript,
     build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    compare_media_shots, detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
-    detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
-    director_master_finish, director_polish, director_review_pack, download_face_model,
-    download_whisper_model, duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords,
-    enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate, export_animated_preview,
-    export_documentary_bundle, export_multi_aspect, export_project_storyboard,
-    extract_viral_shorts, fix_vertical_safe_zones, generate_contact_sheet,
-    generate_project_proxies, ingest_media, inject_climax_stings, inject_music_breath_dropouts,
-    inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
-    plan_documentary_gaps, polish_subtitles, probe_clip_color_stats, probe_media,
-    probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
+    build_social_delivery_pack, compare_media_shots, detect_available_hw_encoders,
+    detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
+    detect_silence_gaps, director_auto_edit, director_master_finish, director_polish,
+    director_review_pack, download_face_model, download_whisper_model,
+    duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords, enhance_speech_file,
+    ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
+    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
+    generate_contact_sheet, generate_project_proxies, ingest_media, inject_climax_stings,
+    inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
+    match_broll_to_script, plan_documentary_gaps, polish_subtitles, probe_clip_color_stats,
+    probe_media, probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
     remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
     render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
-    select_best_clip_segment, shape_pacing_curve, snap_dialogue_cuts_to_silence,
-    snap_overlays_to_cuts, snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx,
-    synth_narration_segment, synthesize_voiceover, transcribe_media,
-    try_auto_transcribe_for_shorts, whisper_model_path,
+    select_best_clip_segment, shape_pacing_curve, smooth_cut_luminance_seams,
+    snap_dialogue_cuts_to_silence, snap_overlays_to_cuts, snap_range_to_cuts,
+    snap_timeline_to_beats, spot_vector_sfx, synth_narration_segment, synthesize_voiceover,
+    transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -2154,6 +2154,18 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             })?;
             Ok(serde_json::to_value(report)?)
         }
+        "timeline_smooth_cut_seams" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let genre: DirectorGenre = opt_str(args, "genre")
+                .unwrap_or("documentary")
+                .parse()
+                .map_err(|e: String| anyhow!(e))?;
+            let min_delta_y = opt_f64(args, "min_delta_y").unwrap_or(45.0);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(smooth_cut_luminance_seams(p, genre, min_delta_y)?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
         "timeline_apply_look" => {
             let proj_path = Path::new(req_str(args, "project")?);
             let genre: DirectorGenre = opt_str(args, "genre")
@@ -2555,6 +2567,19 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 Ok(director_master_finish(p, genre, sfx_dir)?)
             })?;
             Ok(serde_json::to_value(report)?)
+        }
+        "director_build_delivery_pack" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let out_dir = Path::new(req_str(args, "out_dir")?);
+            let video = opt_str(args, "video").map(Path::new);
+            let genre: DirectorGenre = opt_str(args, "genre")
+                .unwrap_or("explainer")
+                .parse()
+                .map_err(|e: String| anyhow!(e))?;
+            let proj = load_project(proj_path)?;
+            Ok(serde_json::to_value(build_social_delivery_pack(
+                &proj, out_dir, video, genre,
+            )?)?)
         }
         "director_review_pack" => {
             let proj_path = Path::new(req_str(args, "project")?);
@@ -4337,6 +4362,19 @@ fn tool_definitions() -> Value {
             }
         }),
         json!({
+            "name": "timeline_smooth_cut_seams",
+            "description": "Genre-aware idempotent luminance-seam smoother: inserts handle-safe Crossfade/BurnBlack transitions for narrative genres or gentle low-key-safe brightness nudges (+ optional FlashCut) for high-energy genres.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "genre": { "type": "string", "enum": ["explainer", "tvc", "short_drama", "vlog", "compare", "hype_montage", "podcast_clip", "documentary", "knowledge_talk", "explore_vlog"] },
+                    "min_delta_y": { "type": "number" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
             "name": "timeline_apply_look",
             "description": "Apply a restrained genre-appropriate CinemaStyleConfig (and optional matching CC0 .cube LUT from lut_dir).",
             "inputSchema": {
@@ -5100,6 +5138,20 @@ fn tool_definitions() -> Value {
                     "genre": { "type": "string", "enum": ["explainer", "tvc", "short_drama", "vlog", "compare", "hype_montage", "podcast_clip", "documentary", "knowledge_talk", "explore_vlog"] }
                 },
                 "required": ["project", "sfx_dir"]
+            }
+        }),
+        json!({
+            "name": "director_build_delivery_pack",
+            "description": "Build a local zero-network social delivery pack: 4-pillar publish-readiness scorecard, SRT/VTT/chapters, genre-matched poster thumbnail, bilingual CN/EN title options, hashtags, metadata_cn_en.md, and delivery_manifest.json.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "out_dir": { "type": "string" },
+                    "video": { "type": "string" },
+                    "genre": { "type": "string", "enum": ["explainer", "tvc", "short_drama", "vlog", "compare", "hype_montage", "podcast_clip", "documentary", "knowledge_talk", "explore_vlog"] }
+                },
+                "required": ["project", "out_dir"]
             }
         }),
     ])

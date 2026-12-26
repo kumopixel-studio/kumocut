@@ -32,23 +32,24 @@ use kumocut_render::{
     auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters, auto_grade_project,
     auto_punch_in_project, auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project,
     build_cold_open_hook, build_editable_transcript, build_editable_transcript_from_subtitles,
-    build_short_project_from_candidate, compare_media_shots, detect_available_hw_encoders,
-    detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
-    detect_silence_gaps, director_auto_edit, director_master_finish, director_polish,
-    director_review_pack, download_face_model, download_whisper_model,
-    duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords, enhance_speech_file,
-    ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
-    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
-    generate_contact_sheet, generate_project_proxies, ingest_media, inject_climax_stings,
-    inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
-    match_broll_to_script, plan_documentary_gaps, polish_subtitles, probe_clip_color_stats,
-    probe_media, probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
+    build_short_project_from_candidate, build_social_delivery_pack, compare_media_shots,
+    detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
+    detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
+    director_master_finish, director_polish, director_review_pack, download_face_model,
+    download_whisper_model, duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords,
+    enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate, export_animated_preview,
+    export_documentary_bundle, export_multi_aspect, export_project_storyboard,
+    extract_viral_shorts, fix_vertical_safe_zones, generate_contact_sheet,
+    generate_project_proxies, ingest_media, inject_climax_stings, inject_music_breath_dropouts,
+    inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
+    plan_documentary_gaps, polish_subtitles, probe_clip_color_stats, probe_media,
+    probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
     remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
     render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
-    select_best_clip_segment, shape_pacing_curve, snap_dialogue_cuts_to_silence,
-    snap_overlays_to_cuts, snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx,
-    synth_narration_segment, synthesize_voiceover, transcribe_media,
-    try_auto_transcribe_for_shorts, whisper_model_path,
+    select_best_clip_segment, shape_pacing_curve, smooth_cut_luminance_seams,
+    snap_dialogue_cuts_to_silence, snap_overlays_to_cuts, snap_range_to_cuts,
+    snap_timeline_to_beats, spot_vector_sfx, synth_narration_segment, synthesize_voiceover,
+    transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1068,6 +1069,14 @@ enum TimelineCommands {
         glossary_file: Option<PathBuf>,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         align_speech: bool,
+    },
+    /// Genre-aware luminance-seam smoother (narrative handle-safe dissolves vs high-energy brightness nudge/flash).
+    SmoothSeams {
+        project: PathBuf,
+        #[arg(long, default_value = "documentary")]
+        genre: String,
+        #[arg(long, default_value_t = 45.0)]
+        min_delta_y: f64,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -3856,6 +3865,28 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                 ),
             )
         }
+        TimelineCommands::SmoothSeams {
+            project,
+            genre,
+            min_delta_y,
+        } => {
+            let parsed_genre = genre.parse::<DirectorGenre>().map_err(|e| anyhow!(e))?;
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(smooth_cut_luminance_seams(p, parsed_genre, min_delta_y)?)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Smooth cut seams: scanned={} harsh={} transitions={} brightness={} skipped={}",
+                    report.cuts_scanned,
+                    report.harsh_seams_found,
+                    report.transitions_added,
+                    report.brightness_nudged,
+                    report.skipped_existing
+                ),
+            )
+        }
         TimelineCommands::AddSplitScreen {
             project,
             left_source,
@@ -5625,6 +5656,16 @@ enum DirectorCommands {
         #[arg(long, default_value = "explainer")]
         genre: String,
     },
+    /// Build local zero-network social delivery pack (Grade scorecard, SRT/VTT/chapters, poster PNG, bilingual titles & hashtags).
+    DeliveryPack {
+        project: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long)]
+        video: Option<PathBuf>,
+        #[arg(long, default_value = "explainer")]
+        genre: String,
+    },
     /// Render a watch proxy, audit cuts & loudness, and emit review_pack.json.
     ReviewPack {
         project: PathBuf,
@@ -5811,6 +5852,30 @@ fn handle_director(json_mode: bool, action: DirectorCommands) -> Result<()> {
                     report.cliffhanger_heartbeat_added,
                     report.safe_zones_adjusted,
                     report.target_lufs
+                ),
+            )
+        }
+        DirectorCommands::DeliveryPack {
+            project,
+            out_dir,
+            video,
+            genre,
+        } => {
+            let parsed_genre = genre.parse::<DirectorGenre>().map_err(|e| anyhow!(e))?;
+            let proj = load_project(&project)?;
+            let report =
+                build_social_delivery_pack(&proj, &out_dir, video.as_deref(), parsed_genre)?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Delivery pack [{}]: GRADE {} ({}/100, ready={}) | files={} -> {}",
+                    report.genre,
+                    report.publish_grade,
+                    report.overall_score_0_100,
+                    report.publish_ready,
+                    report.files_written,
+                    report.out_dir
                 ),
             )
         }
