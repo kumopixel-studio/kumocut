@@ -154,7 +154,7 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 134);
+    assert_eq!(tools.len(), 136);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(tool_names.contains(&"timeline_smooth_cut_seams"));
@@ -1322,4 +1322,59 @@ fn v2110_mcp_sync_broll_and_chapter_cards() {
     let cc = parse_tool_payload(&resps[9]);
     assert_eq!(cc["chapter_bars_written"], 3, "{cc}");
     assert_eq!(cc["progress_bar_added"], true, "{cc}");
+}
+
+#[test]
+fn v2114_mcp_story_coherence_and_end_card() {
+    let dir = TempDir::new().unwrap();
+    let train = dir.path().join("tokyo_yamanote.mp4");
+    let ocean = dir.path().join("ocean_waves.mp4");
+    for (p, col) in [(&train, "0x336699"), (&ocean, "0x114466")] {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=320x180:r=24:d=4.0"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                &p.to_string_lossy(),
+            ])
+            .output()
+            .expect("ffmpeg synth");
+        assert!(status.status.success());
+    }
+    let project_path = dir.path().join("v2114.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2114","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":ocean.to_string_lossy(),"in_sec":0.0,"out_sec":3.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":train.to_string_lossy(),"in_sec":0.0,"out_sec":3.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_add_subtitle","arguments":{"project":proj,"start_sec":0.0,"end_sec":3.0,"text":"清晨抵达东京山手线"}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_add_subtitle","arguments":{"project":proj,"start_sec":3.0,"end_sec":6.0,"text":"午后听着海岸线涨潮"}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"audit_story_coherence","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"timeline_sync_broll_to_vo","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"audit_story_coherence","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"timeline_apply_end_card","arguments":{"project":proj,"headline":"记录每一次出发","duration_sec":2.2}}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"timeline_apply_end_card","arguments":{"project":proj,"headline":"再出发","duration_sec":2.0}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(5) {
+        parse_tool_payload(r);
+    }
+    let bad = parse_tool_payload(&resps[5]);
+    assert_eq!(bad["mismatches"].as_array().unwrap().len(), 2, "{bad}");
+    parse_tool_payload(&resps[6]);
+    let good = parse_tool_payload(&resps[7]);
+    assert_eq!(good["story_score_0_100"], 100, "{good}");
+    let ec1 = parse_tool_payload(&resps[8]);
+    assert_eq!(ec1["fade_out_added"], true, "{ec1}");
+    let ec2 = parse_tool_payload(&resps[9]);
+    assert_eq!(ec2["replaced_existing"], true, "{ec2}");
 }

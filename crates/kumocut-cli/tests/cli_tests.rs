@@ -1879,3 +1879,91 @@ fn v2110_cli_sync_broll_and_chapter_cards() {
     assert_eq!(cc["markers_synced"], 3, "{cc}");
     assert_eq!(cc["progress_bar_added"], true, "{cc}");
 }
+
+#[test]
+fn v2114_cli_story_coherence_and_end_card() {
+    let dir = TempDir::new().unwrap();
+    let train = dir.path().join("tokyo_yamanote.mp4");
+    let ocean = dir.path().join("ocean_waves.mp4");
+    synth_mp4_with_tone(&train, "0x336699", "320x180", 4.0, 330);
+    synth_mp4_with_tone(&ocean, "0x114466", "320x180", 4.0, 440);
+    let proj_path = dir.path().join("v2114_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2114_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    for p in [&ocean, &train] {
+        run_cli_json(&[
+            "timeline",
+            "add-clip",
+            &proj,
+            "--source",
+            &p.to_string_lossy(),
+            "--in",
+            "0.0",
+            "--out",
+            "3.0",
+            "--mute",
+        ]);
+    }
+    run_cli_json(&[
+        "timeline",
+        "add-subtitle",
+        &proj,
+        "--start",
+        "0.0",
+        "--end",
+        "3.0",
+        "--text",
+        "清晨抵达东京山手线",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-subtitle",
+        &proj,
+        "--start",
+        "3.0",
+        "--end",
+        "6.0",
+        "--text",
+        "午后听着海岸线涨潮",
+    ]);
+
+    let st_bad = run_cli_json(&["audit", "story", &proj]);
+    assert_eq!(
+        st_bad["mismatches"].as_array().unwrap().len(),
+        2,
+        "{st_bad}"
+    );
+    run_cli_json(&["timeline", "sync-broll", &proj]);
+    let st_ok = run_cli_json(&["audit", "story", &proj]);
+    assert_eq!(st_ok["story_score_0_100"], 100, "{st_ok}");
+
+    let ec1 = run_cli_json(&[
+        "timeline",
+        "end-card",
+        &proj,
+        "--headline",
+        "记录每一次出发",
+        "--duration",
+        "2.2",
+    ]);
+    assert_eq!(ec1["fade_out_added"], true, "{ec1}");
+    assert_eq!(ec1["replaced_existing"], false, "{ec1}");
+    let ec2 = run_cli_json(&[
+        "timeline",
+        "end-card",
+        &proj,
+        "--headline",
+        "再出发",
+        "--duration",
+        "2.0",
+    ]);
+    assert_eq!(ec2["replaced_existing"], true, "{ec2}");
+}
