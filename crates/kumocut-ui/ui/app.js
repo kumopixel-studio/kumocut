@@ -16,6 +16,8 @@
     btnHealth: document.getElementById("btn-health-badge"),
     healthPopover: document.getElementById("health-popover"),
     exportLufs: document.getElementById("export-lufs"),
+    exportHwAccel: document.getElementById("export-hw-accel"),
+    hwStatusPill: document.getElementById("hw-status-pill"),
     btnExport: document.getElementById("btn-export"),
     genreGrid: document.getElementById("genre-grid"),
     dirVoiceText: document.getElementById("dir-voice-text"),
@@ -43,8 +45,11 @@
     thumbHeadline: document.getElementById("thumb-headline"),
     thumbSubheadline: document.getElementById("thumb-subheadline"),
     thumbBadge: document.getElementById("thumb-badge"),
+    thumbLayout: document.getElementById("thumb-layout"),
     btnGenThumb: document.getElementById("btn-gen-thumb"),
     thumbPreviewImg: document.getElementById("thumb-preview-img"),
+    btnExtractShorts: document.getElementById("btn-extract-shorts"),
+    shortsResults: document.getElementById("shorts-results"),
     providerPill: document.getElementById("provider-status-pill"),
     btnAbToggle: document.getElementById("btn-ab-toggle"),
     docuStatus: document.getElementById("docu-status"),
@@ -1723,6 +1728,7 @@
           headline: els.thumbHeadline?.value?.trim() || "精选纪实",
           subheadline: els.thumbSubheadline?.value?.trim() || "",
           badge: els.thumbBadge?.value?.trim() || "",
+          layout: els.thumbLayout?.value || "bottom_center",
         });
         if (res?.preview_url && els.thumbPreviewImg) {
           els.thumbPreviewImg.src = `${res.preview_url}&_ts=${Date.now()}`;
@@ -1731,6 +1737,40 @@
         showToast(`封面已生成 (t=${Number(res?.report?.selected_time_sec || 0).toFixed(2)}s)`, "ok");
       } catch (err) { showToast(`封面生成失败：${err}`, "error"); }
       finally { els.btnGenThumb.disabled = false; }
+    });
+
+    els.btnExtractShorts?.addEventListener("click", async () => {
+      els.btnExtractShorts.disabled = true;
+      showToast("正在分析音频能量并提取 9:16 高光切片…");
+      try {
+        const res = await rpc("extract_shorts", "POST", "/director/extract-shorts", {
+          min_dur_sec: 3.0,
+          max_dur_sec: 15.0,
+          max_clips: 3,
+        });
+        const cands = res?.report?.candidates || [];
+        if (els.shortsResults) {
+          els.shortsResults.innerHTML = "";
+          if (cands.length === 0) {
+            const empty = document.createElement("div");
+            empty.className = "muted mono";
+            empty.textContent = "未发现可用切片候选";
+            els.shortsResults.appendChild(empty);
+          } else {
+            for (const c of cands) {
+              const row = document.createElement("button");
+              row.type = "button";
+              row.className = "short-row";
+              row.textContent = `#${c.rank} · ${Number(c.start_sec).toFixed(2)}s–${Number(c.end_sec).toFixed(2)}s · E=${Number(c.energy_score).toFixed(2)}`;
+              row.title = c.suggested_title || "点击跳转播放头";
+              row.addEventListener("click", () => seekTo(Number(c.start_sec || 0), true));
+              els.shortsResults.appendChild(row);
+            }
+          }
+        }
+        showToast(`已提取 ${cands.length} 个高光切片候选`, "ok");
+      } catch (err) { showToast(`切片提取失败：${err}`, "error"); }
+      finally { els.btnExtractShorts.disabled = false; }
     });
 
     async function refreshAssetLibrary() {
@@ -1853,10 +1893,11 @@
     els.btnExport.addEventListener("click", async () => {
       els.btnExport.disabled = true;
       const targetLufs = Number(els.exportLufs?.value || -16);
-      showToast(`正在通过 FFmpeg 导出 MP4 成片 (${targetLufs} LUFS)…`);
+      const hwAccel = Boolean(els.exportHwAccel?.checked);
+      showToast(`正在导出 MP4 成片 (${targetLufs} LUFS${hwAccel ? " · HW" : ""})…`);
       try {
-        const res = await rpc("export_mp4", "POST", "/export", invoke ? { outputPath: null, targetLufs } : { output_path: null, target_lufs: targetLufs });
-        showToast(`导出成功：${res.output_path}`, "ok");
+        const res = await rpc("export_mp4", "POST", "/export", invoke ? { outputPath: null, targetLufs, hwAccel } : { output_path: null, target_lufs: targetLufs, hw_accel: hwAccel });
+        showToast(`导出成功 (${res.backend_used || "ffmpeg"})：${res.output_path}`, "ok");
       } catch (err) {
         showToast(`导出失败：${err}`, "error");
       } finally {
@@ -2023,7 +2064,25 @@
         showToast(`连接本地预览桥失败：${err}`, "error");
       }
     }
+    async function refreshHwStatus() {
+      if (!els.hwStatusPill) return;
+      try {
+        const res = await rpc("get_system_hw", "GET", "/system/hw", null);
+        const encs = res?.encoders || [];
+        const preferred = encs.find((e) => e.available && e.codec_name !== "libx264")
+          || encs.find((e) => e.available);
+        if (preferred) {
+          els.hwStatusPill.textContent = `HW: ${preferred.codec_name}`;
+          els.hwStatusPill.className = preferred.codec_name !== "libx264" ? "badge badge-human" : "badge badge-neutral";
+          els.hwStatusPill.title = encs.map((e) => `${e.codec_name}: ${e.available ? "ready" : "unavailable"} (${e.detail})`).join("\n");
+        }
+      } catch {
+        els.hwStatusPill.textContent = "HW: -";
+      }
+    }
+
     refreshProviders();
+    refreshHwStatus();
     requestAnimationFrame(rafLoop);
   }
 

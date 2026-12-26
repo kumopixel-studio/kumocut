@@ -14,14 +14,15 @@ use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
 use kumocut_assets::{AssetLibrary, analyze_wav, synthesize_starter_sfx};
 use kumocut_render::{
     AsrOptions, DirectorAutoEditOptions, DirectorGenre, HwEncoderInfo, ProviderRegistry,
-    RenderBackend, RenderError, RenderOptions, RenderResult, TextEditOptions,
+    RenderBackend, RenderError, RenderOptions, RenderResult, TextEditOptions, ThumbnailLayout,
     TranscriptImportBackend, apply_text_edits, apply_transcript_to_project, audit_cut_continuity,
     audit_documentary, auto_grade_project, auto_reframe_project,
-    build_editable_transcript_from_subtitles, detect_available_hw_encoders, director_auto_edit,
-    director_polish, enhance_speech_file, export_documentary_bundle, export_multi_aspect,
-    plan_documentary_gaps, probe_media, probe_provider_account, remix_bgm_to_duration,
-    render_frame_rgba, render_project, render_project_thumbnail_poster, snap_timeline_to_beats,
-    synth_narration_segment, transcribe_media,
+    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
+    detect_available_hw_encoders, director_auto_edit, director_polish, enhance_speech_file,
+    export_documentary_bundle, export_multi_aspect, extract_viral_shorts, plan_documentary_gaps,
+    probe_media, probe_provider_account, remix_bgm_to_duration, render_frame_rgba, render_project,
+    render_project_thumbnail_poster_with_layout, snap_timeline_to_beats, synth_narration_segment,
+    transcribe_media, try_auto_transcribe_for_shorts,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
@@ -469,15 +470,16 @@ impl SharedPreviewSession {
     }
 
     pub fn export_mp4(&self, output_path: Option<PathBuf>) -> Result<RenderResult, UiError> {
-        self.core.export_mp4(output_path, None)
+        self.core.export_mp4(output_path, None, false)
     }
 
     pub fn export_mp4_with_lufs(
         &self,
         output_path: Option<PathBuf>,
         target_lufs: Option<f64>,
+        hw_accel: bool,
     ) -> Result<RenderResult, UiError> {
-        self.core.export_mp4(output_path, target_lufs)
+        self.core.export_mp4(output_path, target_lufs, hw_accel)
     }
 
     pub fn audit_cut(&self) -> Result<serde_json::Value, UiError> {
@@ -1715,6 +1717,7 @@ impl SessionCore {
         &self,
         output_path: Option<PathBuf>,
         target_lufs: Option<f64>,
+        hw_accel: bool,
     ) -> Result<RenderResult, UiError> {
         let project = with_project_lock(&self.project_path, || load_project(&self.project_path))?;
         let out_path = output_path.unwrap_or_else(|| {
@@ -1733,6 +1736,7 @@ impl SessionCore {
         });
         let mut opts = RenderOptions::new(out_path);
         opts.target_lufs = target_lufs.or(Some(-16.0));
+        opts.hw_accel = hw_accel;
         let result = render_project(&project, &opts)?;
         Ok(result)
     }
@@ -3100,7 +3104,9 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                             .filter(|s| !s.trim().is_empty())
                             .map(PathBuf::from)
                             .unwrap_or_else(|| parent.join("thumbnail_poster.png"));
-                        match render_project_thumbnail_poster(
+                        let layout =
+                            ThumbnailLayout::from_str_opt(v.get("layout").and_then(|x| x.as_str()));
+                        match render_project_thumbnail_poster_with_layout(
                             &p,
                             &out_path,
                             &headline,
@@ -3110,6 +3116,7 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                             width,
                             height,
                             samples,
+                            layout,
                         ) {
                             Ok(report) => {
                                 let preview_url = format!(
@@ -3547,6 +3554,112 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                             ),
                         }
                     }
+                    (Method::Post, "/director/extract-shorts") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let min_dur = v.get("min_dur_sec").and_then(|x| x.as_f64()).unwrap_or(8.0);
+                        let max_dur = v
+                            .get("max_dur_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(20.0);
+                        let max_clips = v
+                            .get("max_clips")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(3)
+                            .clamp(1, 10) as usize;
+                        let auto_asr = v.get("auto_asr").and_then(|x| x.as_bool()).unwrap_or(false);
+                        let asr_model = v
+                            .get("asr_model")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("base");
+                        let lang = v.get("language").and_then(|x| x.as_str()).unwrap_or("zh");
+                        let p = core
+                            .cached
+                            .read()
+                            .expect("cached lock poisoned")
+                            .project
+                            .clone();
+                        let media_path =
+                            v.get("media")
+                                .and_then(|x| x.as_str())
+                                .filter(|s| !s.trim().is_empty())
+                                .map(PathBuf::from)
+                                .or_else(|| {
+                                    p.video_track.iter().map(|c| PathBuf::from(&c.source)).find(
+                                        |mp| {
+                                            let ext = mp
+                                                .extension()
+                                                .and_then(|e| e.to_str())
+                                                .map(|s| s.to_ascii_lowercase())
+                                                .unwrap_or_default();
+                                            mp.is_file()
+                                                && !matches!(
+                                                    ext.as_str(),
+                                                    "png" | "jpg" | "jpeg" | "webp" | "bmp"
+                                                )
+                                        },
+                                    )
+                                });
+                        let Some(media_path) = media_path else {
+                            let _ = request.respond(json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": "no video clip available for shorts extraction" }),
+                            ));
+                            continue;
+                        };
+                        let tr = if auto_asr {
+                            try_auto_transcribe_for_shorts(&media_path, asr_model, lang)
+                        } else {
+                            None
+                        };
+                        match extract_viral_shorts(
+                            &media_path,
+                            tr.as_ref(),
+                            min_dur,
+                            max_dur,
+                            max_clips,
+                        ) {
+                            Ok(report) => {
+                                let mut built_projects = Vec::new();
+                                if let Some(dir_str) = v
+                                    .get("build_project_dir")
+                                    .and_then(|x| x.as_str())
+                                    .filter(|s| !s.trim().is_empty())
+                                {
+                                    let dir = Path::new(dir_str);
+                                    let _ = fs::create_dir_all(dir);
+                                    for cand in &report.candidates {
+                                        let pname = format!("short_{}", cand.rank);
+                                        if let Ok(sp) = build_short_project_from_candidate(
+                                            &pname,
+                                            &media_path,
+                                            cand,
+                                            tr.as_ref(),
+                                        ) {
+                                            let out_json =
+                                                dir.join(format!("{pname}.timeline.json"));
+                                            if save_project(&out_json, &sp).is_ok() {
+                                                built_projects
+                                                    .push(out_json.to_string_lossy().to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                json_response(
+                                    200,
+                                    &serde_json::json!({
+                                        "ok": true,
+                                        "report": report,
+                                        "built_projects": built_projects
+                                    }),
+                                )
+                            }
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
                     (Method::Post, "/export") => {
                         let v: serde_json::Value =
                             serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
@@ -3555,7 +3668,8 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                             .and_then(|x| x.as_str())
                             .map(PathBuf::from);
                         let lufs = v.get("target_lufs").and_then(|x| x.as_f64());
-                        match core.export_mp4(out, lufs) {
+                        let hw_accel = v.get("hw_accel").and_then(|x| x.as_bool()).unwrap_or(false);
+                        match core.export_mp4(out, lufs, hw_accel) {
                             Ok(res) => {
                                 json_response(200, &serde_json::to_value(&res).unwrap_or_default())
                             }

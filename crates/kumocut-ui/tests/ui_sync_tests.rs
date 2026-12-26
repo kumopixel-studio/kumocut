@@ -1098,3 +1098,102 @@ fn v2019_ui_library_dedup_publish_and_hw_routes() {
             .any(|e| e["codec_name"] == "libx264" && e["available"] == true)
     );
 }
+
+#[test]
+fn v2023_ui_hw_export_shorts_and_thumb_layout_routes() {
+    let dir = TempDir::new().unwrap();
+    let vid = dir.path().join("sample_hw_shorts.mp4");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=6.0:size=640x360:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-y",
+            vid.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let project_path = dir.path().join("v2023.timeline.json");
+    let mut project = TimelineProject::new_with_preset("v2023_ui", ProjectPreset::Landscape16x9);
+    project
+        .add_video_clip(
+            vid.to_string_lossy().to_string(),
+            0.0,
+            6.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    // 1. POST /director/extract-shorts defaults to first project clip
+    let (sc, srep) = http_request(
+        &base,
+        "POST",
+        "/director/extract-shorts",
+        Some(&json!({ "min_dur_sec": 2.5, "max_dur_sec": 4.0, "max_clips": 2 }).to_string()),
+    );
+    assert_eq!(sc, 200, "POST /director/extract-shorts failed: {srep}");
+    assert!(!srep["report"]["candidates"].as_array().unwrap().is_empty());
+
+    // 2. POST /media/thumbnail accepts layout = "bottom_left"
+    let thumb_out = dir.path().join("thumb_bl.png");
+    let (tc, trep) = http_request(
+        &base,
+        "POST",
+        "/media/thumbnail",
+        Some(
+            &json!({
+                "headline": "左下**标题**",
+                "subheadline": "UI v2.0.23",
+                "badge": "4K",
+                "layout": "bottom_left",
+                "out_path": thumb_out.to_string_lossy()
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(tc, 200, "POST /media/thumbnail bottom_left failed: {trep}");
+    assert!(thumb_out.is_file());
+
+    // 3. POST /export accepts hw_accel: true (uses HW or cleanly falls back to libx264)
+    let out_mp4 = dir.path().join("hw_out.mp4");
+    let (ec, erep) = http_request(
+        &base,
+        "POST",
+        "/export",
+        Some(
+            &json!({
+                "output_path": out_mp4.to_string_lossy(),
+                "target_lufs": -16.0,
+                "hw_accel": true
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(ec, 200, "POST /export hw_accel failed: {erep}");
+    assert!(out_mp4.is_file());
+    assert!(erep["backend_used"].as_str().unwrap().starts_with("ffmpeg"));
+}

@@ -427,10 +427,12 @@ async fn export_mp4(
     session: State<'_, Arc<SharedPreviewSession>>,
     output_path: Option<String>,
     target_lufs: Option<f64>,
+    hw_accel: Option<bool>,
 ) -> Result<RenderResult, String> {
     let session = Arc::clone(&session);
     let out = output_path.map(PathBuf::from);
-    tauri::async_runtime::spawn_blocking(move || session.export_mp4_with_lufs(out, target_lufs))
+    let hw = hw_accel.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || session.export_mp4_with_lufs(out, target_lufs, hw))
         .await
         .map_err(|e| e.to_string())?
         .map_err(|e| e.to_string())

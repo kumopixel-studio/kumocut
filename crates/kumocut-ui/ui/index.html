@@ -33,9 +33,13 @@
           <option value="-16">-16 LUFS</option>
           <option value="-14">-14 LUFS</option>
         </select>
+        <label class="hw-check-label" title="优先使用硬件 H.264 编码，失败自动回退 libx264">
+          <input id="export-hw-accel" type="checkbox" checked /> HW
+        </label>
         <button id="btn-export" class="btn btn-sm btn-accent" title="导出 MP4 成片">导出 MP4</button>
       </div>
       <div class="sync-bar">
+        <span id="hw-status-pill" class="badge badge-neutral" title="检测到的 H.264 硬件编码器">HW: -</span>
         <span id="provider-status-pill" class="badge badge-prov" title="AI Provider 状态">providers: -</span>
         <span id="sync-actor-badge" class="badge badge-neutral">actor: -</span>
         <span id="sync-rev-badge" class="badge badge-rev">rev 0</span>
@@ -121,8 +125,18 @@
               <input id="thumb-subheadline" type="text" placeholder="副标题（可选）" value="实拍纪实短片" />
               <input id="thumb-badge" type="text" placeholder="角标（如 4K）" value="4K DOCU" />
             </div>
+            <select id="thumb-layout" title="封面卡片版式位置">
+              <option value="bottom_center">版式：底部居中</option>
+              <option value="bottom_left">版式：左下纪实</option>
+              <option value="center">版式：画面居中</option>
+            </select>
             <button id="btn-gen-thumb" type="button" class="btn btn-accent btn-sm btn-block">生成高清封面</button>
             <img id="thumb-preview-img" class="thumb-preview hidden" alt="封面海报预览" />
+          </div>
+          <div class="section-label">爆款竖屏切片 (9:16 Shorts)</div>
+          <div class="stack-form">
+            <button id="btn-extract-shorts" type="button" class="chip-btn btn-primary-outline btn-block">一键提取高光切片</button>
+            <div id="shorts-results" class="shorts-list"></div>
           </div>
         </div>
 
