@@ -27,15 +27,16 @@ use kumocut_render::{
     apply_brand_kit, apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_text_edits,
     apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
     auto_cut_into_project, auto_fix_quality_gate, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_reframe_project_with_mode, build_editable_transcript,
-    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars, detect_scene_cuts,
-    detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
-    download_face_model, download_whisper_model, enhance_speech_file, ensure_ffmpeg,
-    evaluate_quality_gate, export_animated_preview, export_documentary_bundle, export_multi_aspect,
-    extract_viral_shorts, generate_contact_sheet, generate_project_proxies, ingest_media,
-    match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
-    probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project,
+    build_editable_transcript, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, compare_media_shots, detect_available_hw_encoders,
+    detect_faces_in_clip, detect_framing_bars, detect_scene_cuts, detect_silence_gaps,
+    director_auto_edit, director_polish, director_review_pack, download_face_model,
+    download_whisper_model, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
+    export_animated_preview, export_documentary_bundle, export_multi_aspect, extract_viral_shorts,
+    generate_contact_sheet, generate_project_proxies, ingest_media, match_broll_to_script,
+    plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_provider_account,
+    probe_subject_trajectory, remix_bgm_to_duration, render_project,
     render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
     select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
     synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
@@ -874,6 +875,16 @@ enum TimelineCommands {
         project: PathBuf,
         #[arg(long, default_value_t = 0.85)]
         threshold: f32,
+    },
+    /// Automatically place hit-point-aligned procedural CC0 whoosh/sub-drop SFX on major act cuts.
+    AutoSfx {
+        project: PathBuf,
+        #[arg(long, default_value = "hype-montage")]
+        genre: String,
+        #[arg(long)]
+        sfx_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 4)]
+        max_hits: usize,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -1921,6 +1932,15 @@ enum MediaCommands {
         media: PathBuf,
         #[arg(long, default_value_t = 4.0)]
         sample_sec: f64,
+    },
+    /// Compare two video timestamps perceptually using an 8x6 RGB grid signature.
+    CompareShots {
+        media_a: PathBuf,
+        #[arg(long, default_value_t = 0.0)]
+        time_a: f64,
+        media_b: PathBuf,
+        #[arg(long, default_value_t = 0.0)]
+        time_b: f64,
     },
 }
 
@@ -3108,6 +3128,32 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                 &val,
                 &format!(
                     "Upgraded {upgraded} edge-clamped 9:16 clip(s) to BlurFill (threshold={threshold:.2})"
+                ),
+            )
+        }
+        TimelineCommands::AutoSfx {
+            project,
+            genre,
+            sfx_dir,
+            max_hits,
+        } => {
+            let parsed_genre: DirectorGenre = genre.parse().map_err(|e: String| anyhow!(e))?;
+            let resolved_dir = sfx_dir.unwrap_or_else(|| {
+                project
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("auto_sfx")
+            });
+            let (report, _) = mutate_and_save(&project, |p| {
+                auto_sfx_project(p, &resolved_dir, parsed_genre, max_hits).map_err(Into::into)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Auto-SFX placed {} hit(s) (skipped {}) from {}",
+                    report.added_count, report.skipped_existing, report.sfx_dir
                 ),
             )
         }
@@ -4658,6 +4704,22 @@ fn handle_media(json_mode: bool, action: MediaCommands) -> Result<()> {
                     rep.has_pillarbox,
                     rep.has_letterbox,
                     rep.recommended_crop.as_deref().unwrap_or("none")
+                ),
+            )
+        }
+        MediaCommands::CompareShots {
+            media_a,
+            time_a,
+            media_b,
+            time_b,
+        } => {
+            let rep = compare_media_shots(&media_a, time_a, &media_b, time_b)?;
+            emit(
+                json_mode,
+                &rep,
+                &format!(
+                    "Shot compare: diff={:.2} sim={:.3} near_dup={}",
+                    rep.mean_rgb_diff, rep.similarity_0_1, rep.is_near_duplicate
                 ),
             )
         }

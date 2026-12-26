@@ -100,8 +100,8 @@ pub use shorts::{
     try_auto_transcribe_for_shorts,
 };
 pub use social::{
-    FramingBarsReport, GifExportOptions, GifExportReport, detect_framing_bars,
-    export_animated_preview,
+    AutoSfxPlacement, AutoSfxReport, FramingBarsReport, GifExportOptions, GifExportReport,
+    auto_sfx_project, detect_framing_bars, export_animated_preview,
 };
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};
 pub use text_edit::{

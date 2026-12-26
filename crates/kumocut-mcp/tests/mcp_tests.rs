@@ -154,13 +154,14 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 100);
+    assert_eq!(tools.len(), 102);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(tool_names.contains(&"media_probe_hw"));
     assert!(tool_names.contains(&"media_make_proxies"));
     assert!(tool_names.contains(&"media_export_gif"));
     assert!(tool_names.contains(&"media_detect_framing_bars"));
+    assert!(tool_names.contains(&"media_compare_shots"));
     assert!(tool_names.contains(&"timeline_import_bilingual"));
     assert!(tool_names.contains(&"timeline_auto_punch_in"));
     assert!(tool_names.contains(&"audit_quality_gate"));
@@ -168,6 +169,7 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert!(tool_names.contains(&"timeline_apply_look"));
     assert!(tool_names.contains(&"timeline_apply_brand_kit"));
     assert!(tool_names.contains(&"timeline_edge_safe_reframe"));
+    assert!(tool_names.contains(&"timeline_auto_sfx"));
     assert!(tool_names.contains(&"timeline_normalize_subtitles"));
     assert!(tool_names.contains(&"director_extract_shorts"));
     assert!(tool_names.contains(&"timeline_export_subtitles"));

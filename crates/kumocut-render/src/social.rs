@@ -3,8 +3,130 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use kumocut_assets::{analyze_wav, synthesize_cinema_sfx};
+use kumocut_timeline::TimelineProject;
+
+use crate::director::DirectorGenre;
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
 use crate::probe::probe_media;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoSfxPlacement {
+    pub sfx_id: String,
+    pub kind: String,
+    pub at_sec: f64,
+    pub gain_db: f32,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoSfxReport {
+    pub sfx_dir: String,
+    pub added_count: usize,
+    pub skipped_existing: usize,
+    pub placements: Vec<AutoSfxPlacement>,
+}
+
+/// Automatically places restrained, hit-point-aligned procedural CC0 SFX on major act/source cuts.
+/// Idempotent: skips any cut that already has an SFX clip within `±0.75s`.
+pub fn auto_sfx_project(
+    project: &mut TimelineProject,
+    sfx_dir: &Path,
+    genre: DirectorGenre,
+    max_hits: usize,
+) -> Result<AutoSfxReport, RenderError> {
+    fs::create_dir_all(sfx_dir)?;
+    let soft_path = sfx_dir.join("sfx_cinema_whoosh_soft.wav");
+    if !soft_path.exists() {
+        synthesize_cinema_sfx(sfx_dir).map_err(|e| RenderError::Probe(e.to_string()))?;
+    }
+
+    let insp = project.inspect();
+    let total_dur = project.total_duration_sec();
+    if insp.video_clips.len() < 2 || total_dur < 3.0 {
+        return Ok(AutoSfxReport {
+            sfx_dir: sfx_dir.to_string_lossy().to_string(),
+            added_count: 0,
+            skipped_existing: 0,
+            placements: Vec::new(),
+        });
+    }
+
+    // Prioritize source/act-change cuts first, then remaining internal cuts.
+    let mut act_cuts: Vec<f64> = Vec::new();
+    let mut other_cuts: Vec<f64> = Vec::new();
+    for i in 1..insp.video_clips.len() {
+        let t = insp.video_clips[i].timeline_start_sec;
+        if t < 1.2 || t > total_dur - 1.0 {
+            continue;
+        }
+        if insp.video_clips[i].source != insp.video_clips[i - 1].source {
+            act_cuts.push(t);
+        } else {
+            other_cuts.push(t);
+        }
+    }
+    act_cuts.extend(other_cuts);
+
+    let cap = max_hits.clamp(1, 8);
+    let mut selected: Vec<f64> = Vec::new();
+    for t in act_cuts {
+        if selected.len() >= cap {
+            break;
+        }
+        if selected.iter().all(|&prev| (prev - t).abs() >= 3.2) {
+            selected.push(t);
+        }
+    }
+    selected.sort_by(|a, b| a.total_cmp(b));
+
+    let mut placements = Vec::new();
+    let mut skipped_existing = 0_usize;
+    let is_hype = matches!(genre, DirectorGenre::HypeMontage | DirectorGenre::Tvc);
+
+    for (idx, t) in selected.into_iter().enumerate() {
+        let already_covered = project
+            .sfx_track
+            .iter()
+            .any(|s| (s.at_sec - t).abs() <= 0.75);
+        if already_covered {
+            skipped_existing += 1;
+            continue;
+        }
+        let (filename, kind, gain_db) = if is_hype {
+            match idx {
+                0 => ("sfx_cinema_whoosh_heavy.wav", "whoosh_heavy", -15.0_f32),
+                1 => ("sfx_cinema_sub_drop_01.wav", "sub_drop", -16.5_f32),
+                k if k % 2 == 0 => ("sfx_cinema_whoosh_soft.wav", "whoosh_soft", -15.5_f32),
+                _ => ("sfx_cinema_whoosh_heavy.wav", "whoosh_heavy", -15.5_f32),
+            }
+        } else {
+            ("sfx_cinema_whoosh_soft.wav", "whoosh_soft", -20.0_f32)
+        };
+        let wav_path = sfx_dir.join(filename);
+        let hit_sec = analyze_wav(&wav_path)
+            .map(|m| m.hit_point_sec)
+            .unwrap_or(0.15);
+        let src_str = wav_path.to_string_lossy().to_string();
+        let sfx_id = project
+            .add_sfx(&src_str, t, hit_sec, 0.0, None, gain_db, None)
+            .map_err(|e| RenderError::Timeline(e.to_string()))?;
+        placements.push(AutoSfxPlacement {
+            sfx_id,
+            kind: kind.to_string(),
+            at_sec: (t * 100.0).round() / 100.0,
+            gain_db,
+            path: src_str,
+        });
+    }
+
+    Ok(AutoSfxReport {
+        sfx_dir: sfx_dir.to_string_lossy().to_string(),
+        added_count: placements.len(),
+        skipped_existing,
+        placements,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FramingBarsReport {

@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Runtime-isolated FFmpeg/FFprobe render, media probe, contact-sheet preview, audio audit, ASR, and smart auto-cut engine for kumocut."
 
 [dependencies]
+kumocut-assets.workspace = true
 kumocut-timeline.workspace = true
 kumocut-render-gpu.workspace = true
 kumocut-text.workspace = true
@@ -24,5 +25,4 @@ tract-onnx = "0.21"
 sha2 = "0.11"
 
 [dev-dependencies]
-kumocut-assets.workspace = true
 tiny_http = "0.12"

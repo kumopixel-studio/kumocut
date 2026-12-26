@@ -6235,3 +6235,54 @@ fn v2045_perceptual_shot_dedup_chronological_acts_and_cut_aligned_title() {
         audit.pacing_warnings
     );
 }
+
+#[test]
+fn v2046_auto_sfx_places_act_cut_whooshes_idempotently() {
+    use kumocut_render::{DirectorGenre, auto_sfx_project, evaluate_quality_gate};
+
+    let dir = TempDir::new().unwrap();
+    let sfx_dir = dir.path().join("auto_sfx");
+    let c1 = dir.path().join("c1.mp4");
+    let c2 = dir.path().join("c2.mp4");
+    let c3 = dir.path().join("c3.mp4");
+    for (col, p) in [("0x223344", &c1), ("0x443322", &c2), ("0x224433", &c3)] {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={col}:size=480x270:rate=24:duration=4.5"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    }
+
+    let mut proj = TimelineProject::new_with_preset("sfx_test", ProjectPreset::Landscape16x9);
+    for p in [&c1, &c2, &c3] {
+        proj.add_video_clip(
+            p.to_string_lossy().to_string(),
+            0.0,
+            4.2,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    }
+
+    let rep1 = auto_sfx_project(&mut proj, &sfx_dir, DirectorGenre::HypeMontage, 4).unwrap();
+    assert!(rep1.added_count >= 2, "expected >=2 SFX hits: {:?}", rep1);
+    assert_eq!(proj.sfx_track.len(), rep1.added_count);
+
+    let rep2 = auto_sfx_project(&mut proj, &sfx_dir, DirectorGenre::HypeMontage, 4).unwrap();
+    assert_eq!(rep2.added_count, 0, "expected idempotent skip: {:?}", rep2);
+    assert!(rep2.skipped_existing >= 2);
+
+    let gate = evaluate_quality_gate(&proj, None, 0).unwrap();
+    assert_eq!(gate.score_0_100, 100, "expected 100/100 gate: {:?}", gate);
+}
