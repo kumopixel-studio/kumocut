@@ -1030,6 +1030,8 @@ struct RenderBatchArgs {
     backend: CliRenderBackend,
     #[arg(long, allow_hyphen_values = true)]
     target_lufs: Option<f64>,
+    #[arg(long)]
+    no_lufs: bool,
 }
 
 #[derive(Debug, Args)]
@@ -4210,6 +4212,8 @@ struct DirectorAutoEditArgs {
     #[arg(long, required = true)]
     media: Vec<PathBuf>,
     #[arg(long)]
+    media_desc: Vec<String>,
+    #[arg(long)]
     voice_text: Option<String>,
     #[arg(long)]
     voice_file: Option<PathBuf>,
@@ -4294,6 +4298,7 @@ fn handle_director(json_mode: bool, action: DirectorCommands) -> Result<()> {
                 name,
                 genre,
                 media,
+                media_desc,
                 voice_text,
                 voice_file,
                 voice,
@@ -4341,6 +4346,7 @@ fn handle_director(json_mode: bool, action: DirectorCommands) -> Result<()> {
                 project_name: proj_name,
                 genre: parsed_genre,
                 media_paths: media,
+                media_descriptions: media_desc,
                 voice_text: resolved_voice,
                 voice_name: voice,
                 voice_rate: rate,
@@ -5269,6 +5275,7 @@ fn handle_render_batch(json_mode: bool, args: RenderBatchArgs) -> Result<()> {
         font_name,
         backend,
         target_lufs,
+        no_lufs,
     } = args;
     let p = load_project(&project)?;
     let parsed_presets = parse_aspect_presets(&presets)?;
@@ -5278,7 +5285,11 @@ fn handle_render_batch(json_mode: bool, args: RenderBatchArgs) -> Result<()> {
         preset,
         font_name,
         backend: backend.into(),
-        target_lufs,
+        target_lufs: if no_lufs {
+            None
+        } else {
+            Some(target_lufs.unwrap_or(-16.0))
+        },
     };
     let report = export_multi_aspect(&p, &out_dir, &parsed_presets, &base_opts)?;
     emit(

@@ -2030,6 +2030,15 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                     .to_string(),
                 genre,
                 media_paths,
+                media_descriptions: args
+                    .get("media_descriptions")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(ToString::to_string))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
                 voice_text: opt_str(args, "voice_text").map(ToString::to_string),
                 voice_name: opt_str(args, "voice_name").map(ToString::to_string),
                 voice_rate: opt_str(args, "voice_rate").map(ToString::to_string),
@@ -2376,11 +2385,18 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             }
             let crf = opt_f64(args, "crf").unwrap_or(20.0).clamp(0.0, 51.0) as u8;
             let preset = opt_str(args, "preset").unwrap_or("veryfast").to_string();
+            let disable_lufs = opt_bool(args, "disable_lufs", false);
+            let target_lufs = if disable_lufs {
+                None
+            } else {
+                opt_f64(args, "target_lufs").or(Some(-16.0))
+            };
             let opts = RenderOptions {
                 output_path: out_dir.join("placeholder.mp4"),
                 crf,
                 preset,
                 backend: RenderBackend::Auto,
+                target_lufs,
                 ..Default::default()
             };
             Ok(serde_json::to_value(export_multi_aspect(
@@ -3504,6 +3520,7 @@ fn tool_definitions() -> Value {
                     "name": { "type": "string" },
                     "genre": { "type": "string", "enum": ["explainer", "tvc", "short_drama", "vlog", "compare", "hype_montage", "podcast_clip", "documentary", "knowledge_talk", "explore_vlog"] },
                     "media": { "type": "array", "items": { "type": "string" } },
+                    "media_descriptions": { "type": "array", "items": { "type": "string" } },
                     "voice_text": { "type": "string" },
                     "voice_name": { "type": "string" },
                     "voice_rate": { "type": "string" },

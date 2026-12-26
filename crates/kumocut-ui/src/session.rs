@@ -1862,6 +1862,7 @@ impl SessionCore {
             project_name: req.name.unwrap_or_else(|| "ai-director-studio".to_string()),
             genre,
             media_paths: existing_media,
+            media_descriptions: Vec::new(),
             voice_text: req.voice_text,
             voice_name: req.voice_name,
             voice_rate: None,

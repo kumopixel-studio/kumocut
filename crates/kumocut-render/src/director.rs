@@ -214,6 +214,8 @@ pub struct DirectorAutoEditOptions {
     pub genre: DirectorGenre,
     pub media_paths: Vec<PathBuf>,
     #[serde(default)]
+    pub media_descriptions: Vec<String>,
+    #[serde(default)]
     pub voice_text: Option<String>,
     #[serde(default)]
     pub voice_name: Option<String>,
@@ -455,27 +457,113 @@ pub fn director_auto_edit(
     };
 
     const PACE_WAVE: [f64; 5] = [1.18, 0.78, 1.06, 0.84, 1.14];
+    // Optional bilingual semantic B-roll plan when voiceover segments & multiple clips exist.
+    let semantic_plan: Vec<usize> = if !vo_segments.is_empty() && probed.len() > 1 {
+        let candidates: Vec<crate::broll::BrollCandidate> = probed
+            .iter()
+            .enumerate()
+            .map(|(i, (p, info))| crate::broll::BrollCandidate {
+                id: i.to_string(),
+                path: p.to_string_lossy().to_string(),
+                description: opts.media_descriptions.get(i).cloned().unwrap_or_default(),
+                tags: Vec::new(),
+                duration_sec: info.duration_sec,
+            })
+            .collect();
+        let mut beats = Vec::new();
+        let mut bt = 0.0_f64;
+        let mut bi = 0_usize;
+        while bt < target_dur - 0.15 && bi < 40 {
+            let slot_dur = (base_shot_len * PACE_WAVE[bi % PACE_WAVE.len()])
+                .max(1.2)
+                .min((target_dur - bt).max(0.5));
+            let b_end = bt + slot_dur;
+            let mut text_joined: String = vo_segments
+                .iter()
+                .filter(|seg| {
+                    let mid = vo_start + (seg.start_sec + seg.end_sec) * 0.5;
+                    mid >= bt && mid < b_end
+                })
+                .map(|seg| seg.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if text_joined.is_empty()
+                && let Some(nearest) = vo_segments.iter().min_by(|a, b| {
+                    let slot_mid = (bt + b_end) * 0.5;
+                    let da = (vo_start + (a.start_sec + a.end_sec) * 0.5 - slot_mid).abs();
+                    let db = (vo_start + (b.start_sec + b.end_sec) * 0.5 - slot_mid).abs();
+                    da.total_cmp(&db)
+                })
+            {
+                text_joined = nearest.text.clone();
+            }
+            beats.push(crate::broll::BrollBeatQuery {
+                beat_id: format!("b{bi}"),
+                text: text_joined,
+                start_sec: bt,
+                end_sec: b_end,
+            });
+            bt = b_end;
+            bi += 1;
+        }
+        let matched = crate::broll::match_broll_to_script(&beats, &candidates);
+        if matched.iter().any(|a| a.score > 0.0) {
+            matched
+                .into_iter()
+                .filter_map(|a| a.candidate_id.parse::<usize>().ok())
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+
     let mut cur_t = 0.0_f64;
     let mut idx = 0_usize;
     let mut last_src_cursor = vec![0.0_f64; probed.len()];
     while cur_t < target_dur - 0.15 {
-        let (ref p, ref info) = probed[idx % probed.len()];
-        let is_still = info.duration_sec <= 0.25;
         let slot_rem = target_dur - cur_t;
+        if slot_rem < 0.90
+            && let Some(prev) = project.video_track.last_mut()
+        {
+            let max_d = probed
+                .iter()
+                .find(|(pp, _)| pp.to_string_lossy() == prev.source)
+                .map(|(_, info)| info.duration_sec)
+                .unwrap_or(prev.out_sec);
+            let new_out = if max_d <= 0.25 {
+                prev.out_sec + slot_rem
+            } else {
+                (prev.out_sec + slot_rem).min(max_d)
+            };
+            if new_out > prev.out_sec + 0.01 {
+                let rounded = (new_out * 100.0).round() / 100.0;
+                prev.out_sec = rounded;
+            }
+            break;
+        }
+        let chosen_idx = semantic_plan
+            .get(idx)
+            .copied()
+            .unwrap_or(idx % probed.len())
+            % probed.len();
+        let (ref p, ref info) = probed[chosen_idx];
+        let is_still = info.duration_sec <= 0.25;
         let varied_len = (base_shot_len * PACE_WAVE[idx % PACE_WAVE.len()]).max(1.2);
         let mut shot_len = varied_len.min(slot_rem);
         let (in_s, out_s) = if is_still {
             (0.0, shot_len.max(1.0))
         } else {
             let max_d = info.duration_sec.max(0.5);
-            let safe_start = last_src_cursor[idx % probed.len()];
+            let safe_start = last_src_cursor[chosen_idx];
             let start = if safe_start + 1.2 < max_d {
                 safe_start
             } else {
                 0.0
             };
             shot_len = shot_len.min((max_d - start).max(0.5));
-            last_src_cursor[idx % probed.len()] = start + shot_len;
+            last_src_cursor[chosen_idx] = start + shot_len;
             (start, (start + shot_len).min(max_d))
         };
 
@@ -487,6 +575,13 @@ pub fn director_auto_edit(
         };
         let keep_orig_audio = (opts.genre == DirectorGenre::ShortDrama && vo_dur_opt.is_none())
             || opts.genre == DirectorGenre::ExploreVlog;
+        let clip_vol = if !keep_orig_audio {
+            0.0
+        } else if opts.genre == DirectorGenre::ExploreVlog && vo_dur_opt.is_some() {
+            0.45
+        } else {
+            1.0
+        };
         let fit = if preset == ProjectPreset::Landscape16x9
             && info.height.unwrap_or(0) > info.width.unwrap_or(0)
         {
@@ -500,7 +595,7 @@ pub fn director_auto_edit(
                 p.to_string_lossy().as_ref(),
                 (in_s * 100.0).round() / 100.0,
                 (out_s * 100.0).round() / 100.0,
-                if keep_orig_audio { 1.0 } else { 0.0 },
+                clip_vol,
                 !keep_orig_audio,
                 fit,
             )
@@ -642,11 +737,16 @@ pub fn director_auto_edit(
             .title
             .clone()
             .unwrap_or_else(|| opts.project_name.clone());
+        let loc_y = if !opts.chapters.is_empty() {
+            0.22
+        } else {
+            0.16
+        };
         let _ = project.add_vector_overlay(
             0.35,
             (4.4_f64).min(total_dur - 0.6).max(1.5),
             0.18,
-            0.18,
+            loc_y,
             VectorOverlayKind::LocationStamp {
                 location: loc_title,
                 detail: opts
@@ -702,6 +802,17 @@ pub fn director_auto_edit(
             }
             _ => SubtitleAnimation::KaraokePop,
         };
+        let sub_style = match opts.genre {
+            DirectorGenre::Documentary | DirectorGenre::Vlog | DirectorGenre::ExploreVlog => {
+                SubtitleStyle::Cinema
+            }
+            _ => SubtitleStyle::Default,
+        };
+        let sub_source = if opts.genre == DirectorGenre::ExploreVlog {
+            kumocut_timeline::SubtitleSource::AiNarration
+        } else {
+            kumocut_timeline::SubtitleSource::Standard
+        };
         for seg in &vo_segments {
             if !seg.words.is_empty() {
                 let st = ((vo_start + seg.start_sec) * 100.0).round() / 100.0;
@@ -722,11 +833,14 @@ pub fn director_auto_edit(
                         st,
                         en,
                         seg.text.clone(),
-                        SubtitleStyle::Default,
+                        sub_style,
                         SubtitlePosition::Bottom,
                         sub_anim,
                         shifted_words,
                     );
+                    if let Some(last) = project.subtitle_track.last_mut() {
+                        last.source = sub_source;
+                    }
                 }
                 continue;
             }
@@ -743,11 +857,12 @@ pub fn director_auto_edit(
                         (cursor * 100.0).round() / 100.0,
                         (end_t * 100.0).round() / 100.0,
                         part,
-                        SubtitleStyle::Default,
+                        sub_style,
                         SubtitlePosition::Bottom,
                     );
                     if let Some(last) = project.subtitle_track.last_mut() {
                         last.animation = sub_anim;
+                        last.source = sub_source;
                     }
                 }
                 cursor += piece_dur;

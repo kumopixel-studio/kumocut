@@ -3709,6 +3709,7 @@ fn v14_director_auto_edit_and_polish_zero_warnings() {
         project_name: "v14-podcast-test".to_string(),
         genre: kumocut_render::DirectorGenre::PodcastClip,
         media_paths: vec![clip_a, clip_b],
+        media_descriptions: Vec::new(),
         voice_text: None,
         voice_name: None,
         voice_rate: None,
@@ -4649,4 +4650,123 @@ fn v2012_thumbnail_scorer_and_poster_renderer() {
     assert_eq!((img.width(), img.height()), (1280, 720));
     assert_eq!(rep.width, 1280);
     assert_eq!(rep.height, 720);
+}
+
+#[test]
+fn v2013_director_semantic_broll_no_stub_and_safe_layout() {
+    let dir = TempDir::new().unwrap();
+    let train_clip = dir.path().join("tokyo_train.mp4");
+    let ocean_clip = dir.path().join("pacific_ocean.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x224488:duration=12.0:size=160x90:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=12.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        train_clip.to_str().unwrap(),
+    ]);
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x116655:duration=12.0:size=160x90:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=330:duration=12.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        ocean_clip.to_str().unwrap(),
+    ]);
+
+    let opts = kumocut_render::DirectorAutoEditOptions {
+        project_name: "v2013_explore_test".to_string(),
+        genre: kumocut_render::DirectorGenre::ExploreVlog,
+        media_paths: vec![train_clip, ocean_clip],
+        media_descriptions: vec![
+            "东京 山手线 电车 清晨 站台".to_string(),
+            "太平洋 海岸 浪花 日落".to_string(),
+        ],
+        voice_text: Some(
+            "清晨的太平洋海岸浪花翻涌，远方的海风让人慢慢安静下来，只剩下一层一层的海浪拍打礁石。随后坐上东京山手线电车出发，穿过拥挤的站台与明亮的街角。"
+                .to_string(),
+        ),
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: Some("山海之间".to_string()),
+        subtitle_author: Some("KumoCut Test".to_string()),
+        chapters: vec!["海岸".to_string(), "东京".to_string()],
+        quote_highlight: None,
+        // Deliberately pick target_duration that would leave a ~0.4s trailing stub without folding!
+        target_duration_sec: Some(10.0),
+        work_dir: dir.path().to_path_buf(),
+        allow_offline_tts: true,
+    };
+
+    let (proj, _rep) = kumocut_render::director_auto_edit(&opts).unwrap();
+    // 1. Semantic B-roll picks ocean clip first because opening narration mentions 太平洋 海岸 浪花
+    assert!(
+        proj.video_track[0].source.contains("pacific_ocean"),
+        "expected semantic match to pick pacific_ocean first, got {}",
+        proj.video_track[0].source
+    );
+    // 2. Zero ultra-short trailing stubs (< 0.5s)
+    assert!(
+        proj.video_track.iter().all(|c| c.duration_sec() >= 0.5),
+        "found stub clip: {:?}",
+        proj.video_track
+            .iter()
+            .map(|c| c.duration_sec())
+            .collect::<Vec<_>>()
+    );
+    // 3. LocationStamp pushed cleanly below ChapterBar (y >= 0.20)
+    let loc_ov = proj
+        .vector_overlays
+        .iter()
+        .find(|v| {
+            matches!(
+                v.kind,
+                kumocut_timeline::VectorOverlayKind::LocationStamp { .. }
+            )
+        })
+        .expect("LocationStamp expected");
+    assert!(
+        loc_ov.y >= 0.20,
+        "LocationStamp y={} overlaps ChapterBar",
+        loc_ov.y
+    );
+    // 4. ExploreVlog uses balanced camera volume + reverse ducking + Cinema AiNarration subtitles
+    assert_eq!(proj.original_duck_db, Some(-11.0));
+    assert!(proj.video_track.iter().all(|c| c.volume <= 0.5));
+    if !proj.subtitle_track.is_empty() {
+        assert!(
+            proj.subtitle_track
+                .iter()
+                .all(|s| s.style == SubtitleStyle::Cinema
+                    && s.source == kumocut_timeline::SubtitleSource::AiNarration)
+        );
+    }
 }
