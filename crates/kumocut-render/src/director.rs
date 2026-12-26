@@ -683,6 +683,22 @@ pub fn director_auto_edit(
                     }
                 }
             }
+            // Soft consecutive same-source guard (<= 3) to keep act pacing energetic.
+            let target_src = probed[chosen_idx].0.to_string_lossy();
+            let consec = project
+                .video_track
+                .iter()
+                .rev()
+                .take_while(|c| c.source == target_src.as_ref())
+                .count();
+            if consec >= 3 {
+                for alt in (chosen_idx + 1..probed.len()).chain(0..chosen_idx) {
+                    if has_vis_cand(alt, &mut hl_cache) {
+                        chosen_idx = alt;
+                        break;
+                    }
+                }
+            }
         }
         let (ref p, ref info) = probed[chosen_idx];
         let is_still = info.duration_sec <= 0.25;
@@ -1089,7 +1105,7 @@ pub fn director_auto_edit(
             title_start,
             title_end,
             0.22,
-            0.70,
+            0.82,
             VectorOverlayKind::LowerThird {
                 title: title.to_string(),
                 subtitle: opts.subtitle_author.clone().unwrap_or_default(),

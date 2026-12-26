@@ -4,11 +4,154 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use kumocut_assets::{analyze_wav, synthesize_cinema_sfx};
-use kumocut_timeline::TimelineProject;
+use kumocut_timeline::{TimelineProject, TransitionKind};
 
 use crate::director::DirectorGenre;
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
 use crate::probe::probe_media;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SmartTransitionPlacement {
+    pub transition_id: String,
+    pub after_clip_index: usize,
+    pub kind: String,
+    pub duration_sec: f64,
+    pub at_sec: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SmartTransitionReport {
+    pub genre: String,
+    pub transitions_added: usize,
+    pub l_cuts_applied: usize,
+    pub skipped_existing: usize,
+    pub placements: Vec<SmartTransitionPlacement>,
+}
+
+fn transition_kind_label(kind: TransitionKind) -> &'static str {
+    match kind {
+        TransitionKind::Crossfade => "crossfade",
+        TransitionKind::DirectionalBlur => "directional_blur",
+        TransitionKind::FlashCut => "flash_cut",
+        _ => "transition",
+    }
+}
+
+/// Applies restrained, idempotent genre-appropriate transitions and optional documentary L-cuts
+/// at major act/source-change boundaries while respecting clip duration headroom (`>= max(1.8, dur*3)`).
+pub fn apply_smart_transitions(
+    project: &mut TimelineProject,
+    genre: DirectorGenre,
+    max_transitions: usize,
+    enable_l_cuts: bool,
+) -> Result<SmartTransitionReport, RenderError> {
+    let insp = project.inspect();
+    if insp.video_clips.len() < 2 {
+        return Ok(SmartTransitionReport {
+            genre: genre.as_str().to_string(),
+            transitions_added: 0,
+            l_cuts_applied: 0,
+            skipped_existing: 0,
+            placements: Vec::new(),
+        });
+    }
+
+    let (base_dur, min_spacing, is_docu, is_hype) = match genre {
+        DirectorGenre::Documentary | DirectorGenre::Vlog | DirectorGenre::ExploreVlog => {
+            (0.45_f64, 4.5_f64, true, false)
+        }
+        DirectorGenre::HypeMontage | DirectorGenre::Tvc => (0.18_f64, 5.0_f64, false, true),
+        _ => (0.25_f64, 6.0_f64, false, false),
+    };
+    let min_clip_dur = 1.8_f64.max(base_dur * 3.0);
+
+    let mut source_changes = Vec::new();
+    for i in 0..insp.video_clips.len() - 1 {
+        if insp.video_clips[i].source != insp.video_clips[i + 1].source {
+            source_changes.push(i);
+        }
+    }
+
+    let cap = max_transitions.clamp(1, 8);
+    let mut selected_times: Vec<f64> = Vec::new();
+    let mut placements = Vec::new();
+    let mut skipped_existing = 0_usize;
+    let mut l_cuts_applied = 0_usize;
+
+    for after_idx in source_changes {
+        if placements.len() >= cap {
+            break;
+        }
+        if project
+            .transitions
+            .iter()
+            .any(|t| t.after_clip_index == after_idx)
+        {
+            skipped_existing += 1;
+            continue;
+        }
+        let ca = &insp.video_clips[after_idx];
+        let cb = &insp.video_clips[after_idx + 1];
+        let dur_a = ca.timeline_end_sec - ca.timeline_start_sec;
+        let dur_b = cb.timeline_end_sec - cb.timeline_start_sec;
+        if dur_a < min_clip_dur || dur_b < min_clip_dur {
+            continue;
+        }
+        let cut_t = ca.timeline_end_sec;
+        if selected_times
+            .iter()
+            .any(|&prev| (prev - cut_t).abs() < min_spacing)
+        {
+            continue;
+        }
+
+        let kind = if is_hype {
+            if placements.len().is_multiple_of(2) {
+                TransitionKind::DirectionalBlur
+            } else {
+                TransitionKind::FlashCut
+            }
+        } else {
+            TransitionKind::Crossfade
+        };
+
+        let tr_id = project
+            .add_transition(after_idx, kind, base_dur)
+            .map_err(|e| RenderError::Timeline(e.to_string()))?;
+        selected_times.push(cut_t);
+        placements.push(SmartTransitionPlacement {
+            transition_id: tr_id,
+            after_clip_index: after_idx,
+            kind: transition_kind_label(kind).to_string(),
+            duration_sec: base_dur,
+            at_sec: (cut_t * 100.0).round() / 100.0,
+        });
+
+        if is_docu
+            && enable_l_cuts
+            && let Some(raw_a) = project.video_track.get(after_idx)
+            && !raw_a.mute
+            && raw_a.volume > 0.05
+            && raw_a.audio_lag_sec == 0.0
+            && (raw_a.out_sec - raw_a.in_sec) >= 2.8
+            && dur_b >= 2.0
+        {
+            let clip_id = raw_a.id.clone();
+            let lead = raw_a.audio_lead_sec;
+            if project.set_clip_audio_overlap(&clip_id, lead, 0.75).is_ok() {
+                l_cuts_applied += 1;
+            }
+        }
+    }
+
+    Ok(SmartTransitionReport {
+        genre: genre.as_str().to_string(),
+        transitions_added: placements.len(),
+        l_cuts_applied,
+        skipped_existing,
+        placements,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoSfxPlacement {

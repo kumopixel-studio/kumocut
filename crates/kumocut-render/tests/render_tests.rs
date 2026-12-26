@@ -6286,3 +6286,86 @@ fn v2046_auto_sfx_places_act_cut_whooshes_idempotently() {
     let gate = evaluate_quality_gate(&proj, None, 0).unwrap();
     assert_eq!(gate.score_0_100, 100, "expected 100/100 gate: {:?}", gate);
 }
+
+#[test]
+fn v2049_smart_transitions_idempotent_and_l_cuts() {
+    use kumocut_render::{DirectorGenre, apply_smart_transitions, evaluate_quality_gate};
+
+    let dir = TempDir::new().unwrap();
+    let c1 = dir.path().join("doc1.mp4");
+    let c2 = dir.path().join("doc2.mp4");
+    let c3 = dir.path().join("doc3.mp4");
+    for (col, p) in [("0x223344", &c1), ("0x443322", &c2), ("0x224433", &c3)] {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={col}:size=480x270:rate=24:duration=5.5"),
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=5.5",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    }
+
+    let mut proj = TimelineProject::new_with_preset("tr_docu", ProjectPreset::Landscape16x9);
+    for p in [&c1, &c2, &c3] {
+        proj.add_video_clip(
+            p.to_string_lossy().to_string(),
+            0.0,
+            4.8,
+            0.8,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    }
+
+    let r1 = apply_smart_transitions(&mut proj, DirectorGenre::ExploreVlog, 4, true).unwrap();
+    assert!(
+        r1.transitions_added >= 2,
+        "expected >=2 transitions: {r1:?}"
+    );
+    assert!(r1.l_cuts_applied >= 1, "expected >=1 L-cut: {r1:?}");
+
+    let r2 = apply_smart_transitions(&mut proj, DirectorGenre::ExploreVlog, 4, true).unwrap();
+    assert_eq!(r2.transitions_added, 0, "expected idempotent skip: {r2:?}");
+    assert!(r2.skipped_existing >= 2);
+
+    let gate = evaluate_quality_gate(&proj, None, 0).unwrap();
+    assert_eq!(gate.score_0_100, 100, "expected 100/100 gate: {gate:?}");
+
+    let mut hype = TimelineProject::new_with_preset("tr_hype", ProjectPreset::Landscape16x9);
+    for p in [&c1, &c2, &c3] {
+        hype.add_video_clip(
+            p.to_string_lossy().to_string(),
+            0.0,
+            5.2,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    }
+    let hr = apply_smart_transitions(&mut hype, DirectorGenre::HypeMontage, 4, false).unwrap();
+    assert!(
+        hr.transitions_added >= 1,
+        "expected hype transition: {hr:?}"
+    );
+    assert!(matches!(
+        hr.placements[0].kind.as_str(),
+        "directional_blur" | "flash_cut"
+    ));
+    assert!((hr.placements[0].duration_sec - 0.18).abs() < 1e-6);
+}
