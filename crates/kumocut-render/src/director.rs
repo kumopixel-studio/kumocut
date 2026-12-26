@@ -440,6 +440,7 @@ pub fn director_auto_edit(
         _ => 3.9,
     };
 
+    const PACE_WAVE: [f64; 5] = [1.18, 0.78, 1.06, 0.84, 1.14];
     let mut cur_t = 0.0_f64;
     let mut idx = 0_usize;
     let mut last_src_cursor = vec![0.0_f64; probed.len()];
@@ -447,7 +448,8 @@ pub fn director_auto_edit(
         let (ref p, ref info) = probed[idx % probed.len()];
         let is_still = info.duration_sec <= 0.25;
         let slot_rem = target_dur - cur_t;
-        let mut shot_len = base_shot_len.min(slot_rem);
+        let varied_len = (base_shot_len * PACE_WAVE[idx % PACE_WAVE.len()]).max(1.2);
+        let mut shot_len = varied_len.min(slot_rem);
         let (in_s, out_s) = if is_still {
             (0.0, shot_len.max(1.0))
         } else {
@@ -643,6 +645,33 @@ pub fn director_auto_edit(
             _ => SubtitleAnimation::KaraokePop,
         };
         for seg in &vo_segments {
+            if !seg.words.is_empty() {
+                let st = ((vo_start + seg.start_sec) * 100.0).round() / 100.0;
+                let en = ((vo_start + seg.end_sec).min(total_dur - 0.15) * 100.0).round() / 100.0;
+                if en > st + 0.25 {
+                    let shifted_words = seg
+                        .words
+                        .iter()
+                        .map(|w| kumocut_timeline::TimedWord {
+                            text: w.text.clone(),
+                            start_sec: (vo_start + w.start_sec).max(st),
+                            end_sec: (vo_start + w.end_sec).min(en).max(st + 0.04),
+                            confidence: w.confidence,
+                            is_filler: w.is_filler,
+                        })
+                        .collect();
+                    let _ = project.add_subtitle_with_words(
+                        st,
+                        en,
+                        seg.text.clone(),
+                        SubtitleStyle::Default,
+                        SubtitlePosition::Bottom,
+                        sub_anim,
+                        shifted_words,
+                    );
+                }
+                continue;
+            }
             let parts = split_chinese_clauses(&seg.text, max_c);
             let seg_dur = (seg.end_sec - seg.start_sec).max(0.4);
             let total_chars: usize = parts.iter().map(|s| s.chars().count().max(1)).sum();

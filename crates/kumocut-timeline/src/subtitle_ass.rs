@@ -1,6 +1,8 @@
 use std::fmt::Write;
 
-use crate::model::{SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimelineProject};
+use crate::model::{
+    SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimedWord, TimelineProject,
+};
 
 pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> String {
     let w = project.canvas.width;
@@ -208,7 +210,14 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
                 );
             }
             SubtitleAnimation::KaraokePop => {
-                let kp_text = build_karaoke_pop_text(&wrapped_text, style, dur_ms);
+                let kp_text = build_karaoke_pop_text(
+                    &wrapped_text,
+                    &item.words,
+                    item.start_sec,
+                    max_line_units,
+                    style,
+                    dur_ms,
+                );
                 let _ = writeln!(
                     out,
                     "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}}}{kp_text}"
@@ -298,10 +307,57 @@ fn build_typewriter_text(input: &str, style_name: &str, dur_ms: u32) -> String {
 }
 
 /// Builds CapCut / OpusClip-style chunk-by-chunk karaoke gold highlight + subtle pop animation.
-/// Splits Latin phrases by whitespace and CJK runs into rhythmic 2–3 character spoken chunks.
-fn build_karaoke_pop_text(input: &str, style_name: &str, dur_ms: u32) -> String {
+/// When real word-level timings (`words`) are provided (e.g. from `edge-tts` `WordBoundary` or
+/// FFmpeg `whisper` JSONL), emits millisecond-locked ASS `\t(...)` envelopes per spoken word.
+/// Falls back cleanly to uniform chunk timing when `words` is empty.
+fn build_karaoke_pop_text(
+    input: &str,
+    words: &[TimedWord],
+    cue_start_sec: f64,
+    max_line_units: f64,
+    style_name: &str,
+    dur_ms: u32,
+) -> String {
     let base_col = style_base_color(style_name);
     let active_col = "&H38D8FF&";
+    if !words.is_empty() {
+        let mut out = String::with_capacity(words.len() * 64);
+        let mut line_units = 0.0_f64;
+        for (idx, w) in words.iter().enumerate() {
+            let clean = w.text.replace(['\r', '\n'], "");
+            if clean.is_empty() {
+                continue;
+            }
+            let w_units: f64 = clean.chars().map(char_unit_weight).sum();
+            let needs_space = idx > 0
+                && !clean.starts_with(' ')
+                && clean.is_ascii()
+                && !out.ends_with("\\N")
+                && !out.is_empty()
+                && words[idx - 1].text.is_ascii();
+            let sep_units = if needs_space { 0.55 } else { 0.0 };
+            if idx > 0 && line_units > 0.5 && line_units + sep_units + w_units > max_line_units {
+                out.push_str("\\N");
+                line_units = 0.0;
+            } else if needs_space {
+                out.push(' ');
+                line_units += sep_units;
+            }
+            let raw_t0 = ((w.start_sec - cue_start_sec) * 1000.0).round() as i64;
+            let raw_t1 = ((w.end_sec - cue_start_sec) * 1000.0).round() as i64;
+            let t0 = raw_t0.clamp(0, dur_ms as i64) as u32;
+            let t1 = raw_t1.clamp(t0 as i64 + 40, dur_ms.max(t0 + 1) as i64) as u32;
+            let t_peak = (t0 + 45).min(t1);
+            let _ = write!(
+                out,
+                "{{\\c{base_col}\\fscx100\\fscy100\\t({t0},{t_peak},\\c{active_col}\\fscx114\\fscy114)\\t({t_peak},{t1},\\c{base_col}\\fscx100\\fscy100)}}{clean}"
+            );
+            line_units += w_units;
+        }
+        if !out.is_empty() {
+            return out;
+        }
+    }
     let sanitized = input.replace('\r', "");
 
     // Split into (chunk_text, is_newline, is_highlighted) tokens.

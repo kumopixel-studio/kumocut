@@ -5,6 +5,8 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
+use kumocut_timeline::TimedWord;
+
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
 use crate::probe::probe_media;
 
@@ -13,6 +15,8 @@ pub struct VoiceSegment {
     pub start_sec: f64,
     pub end_sec: f64,
     pub text: String,
+    #[serde(default)]
+    pub words: Vec<TimedWord>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,10 +52,13 @@ pub struct VoiceSynthResult {
     pub duration_sec: f64,
     pub backend: String,
     pub segments: Vec<VoiceSegment>,
+    #[serde(default)]
+    pub words: Vec<TimedWord>,
 }
 
-/// Synthesizes narration to a 48 kHz stereo PCM16 WAV (plus optional VTT cue timings).
-/// Uses `uvx edge-tts` as the primary neural voice backend, with Windows offline SAPI fallback.
+/// Synthesizes narration to a 48 kHz stereo PCM16 WAV (plus optional VTT cue timings & word boundaries).
+/// Uses `edge-tts` with `boundary="WordBoundary"` as the primary neural voice backend, falling back
+/// to the `uvx edge-tts` CLI and then Windows offline SAPI when `allow_offline_fallback` is true.
 pub fn synthesize_voiceover(opts: &VoiceSynthOptions) -> Result<VoiceSynthResult, RenderError> {
     ensure_ffmpeg()?;
     let trimmed = opts.text.trim();
@@ -68,15 +75,22 @@ pub fn synthesize_voiceover(opts: &VoiceSynthOptions) -> Result<VoiceSynthResult
 
     let tmp = TempDir::new()?;
     let edge_res = run_edge_tts(opts, tmp.path());
-    let (backend, vtt_content) = match edge_res {
-        Ok(vtt_raw) => ("edge-tts".to_string(), vtt_raw),
+    let (backend, vtt_content, words) = match edge_res {
+        Ok((vtt_raw, wb_words)) => {
+            let tag = if wb_words.is_empty() {
+                "edge-tts".to_string()
+            } else {
+                "edge-tts-word".to_string()
+            };
+            (tag, vtt_raw, wb_words)
+        }
         Err(err) if opts.allow_offline_fallback => {
             run_offline_sapi_tts(opts, tmp.path()).map_err(|fb_err| {
                 RenderError::Probe(format!(
                     "edge-tts failed ({err}) and offline TTS fallback failed ({fb_err})"
                 ))
             })?;
-            ("windows-sapi".to_string(), String::new())
+            ("windows-sapi".to_string(), String::new(), Vec::new())
         }
         Err(err) => return Err(err),
     };
@@ -84,12 +98,17 @@ pub fn synthesize_voiceover(opts: &VoiceSynthOptions) -> Result<VoiceSynthResult
     let probe = probe_media(&opts.out_wav)?;
     let duration_sec = probe.duration_sec.max(0.0);
 
-    let mut segments = parse_vtt_segments(&vtt_content);
+    let mut segments = if !words.is_empty() {
+        group_words_into_segments(&words, opts.voice.to_ascii_lowercase().starts_with("zh"))
+    } else {
+        parse_vtt_segments(&vtt_content)
+    };
     if segments.is_empty() && duration_sec > 0.05 {
         segments.push(VoiceSegment {
             start_sec: 0.0,
             end_sec: (duration_sec * 1000.0).round() / 1000.0,
             text: trimmed.to_string(),
+            words: Vec::new(),
         });
     }
 
@@ -99,7 +118,7 @@ pub fn synthesize_voiceover(opts: &VoiceSynthOptions) -> Result<VoiceSynthResult
         {
             fs::create_dir_all(parent)?;
         }
-        let body = if vtt_content.trim().is_empty() {
+        let body = if vtt_content.trim().is_empty() || !words.is_empty() {
             format_vtt_from_segments(&segments)
         } else {
             vtt_content
@@ -116,15 +135,76 @@ pub fn synthesize_voiceover(opts: &VoiceSynthOptions) -> Result<VoiceSynthResult
         duration_sec,
         backend,
         segments,
+        words,
     })
 }
 
-fn run_edge_tts(opts: &VoiceSynthOptions, tmp_dir: &Path) -> Result<String, RenderError> {
+fn run_edge_tts(
+    opts: &VoiceSynthOptions,
+    tmp_dir: &Path,
+) -> Result<(String, Vec<TimedWord>), RenderError> {
     let mp3_path = tmp_dir.join("tts.mp3");
     let vtt_path = tmp_dir.join("tts.vtt");
+    let words_path = tmp_dir.join("tts_words.json");
     let text_file = tmp_dir.join("tts_input.txt");
+    let py_script = tmp_dir.join("edge_word_tts.py");
     fs::write(&text_file, opts.text.trim())?;
 
+    // Primary path: Python API with `boundary="WordBoundary"` for millisecond word timestamps.
+    let script = r#"import asyncio, json, pathlib, sys
+import edge_tts
+
+async def main():
+    text_path, mp3_path, words_path, voice, rate, pitch = sys.argv[1:7]
+    text = pathlib.Path(text_path).read_text(encoding="utf-8").strip()
+    comm = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, boundary="WordBoundary")
+    words = []
+    with open(mp3_path, "wb") as f:
+        async for chunk in comm.stream():
+            ctype = chunk.get("type")
+            if ctype == "audio":
+                f.write(chunk["data"])
+            elif ctype == "WordBoundary":
+                start = round(chunk["offset"] / 10_000_000.0, 3)
+                end = round((chunk["offset"] + chunk["duration"]) / 10_000_000.0, 3)
+                tok = str(chunk.get("text", "")).strip()
+                if tok:
+                    words.append({"text": tok, "start_sec": start, "end_sec": max(end, round(start + 0.04, 3)), "confidence": 1.0, "is_filler": False})
+    pathlib.Path(words_path).write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
+
+asyncio.run(main())
+"#;
+    fs::write(&py_script, script)?;
+
+    let py_out = Command::new("uvx")
+        .args([
+            "--from",
+            "edge-tts",
+            "python",
+            &py_script.to_string_lossy(),
+            &text_file.to_string_lossy(),
+            &mp3_path.to_string_lossy(),
+            &words_path.to_string_lossy(),
+            &opts.voice,
+            &opts.rate,
+            &opts.pitch,
+        ])
+        .output();
+
+    if let Ok(out) = py_out
+        && out.status.success()
+        && mp3_path.exists()
+        && mp3_path.metadata().map(|m| m.len() > 0).unwrap_or(false)
+    {
+        let wb_words: Vec<TimedWord> = fs::read_to_string(&words_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        convert_to_48k_stereo_wav(&mp3_path, &opts.out_wav)?;
+        return Ok((String::new(), wb_words));
+    }
+
+    // Secondary fallback: standard `uvx edge-tts` CLI (sentence-level VTT cues).
     let mut cmd = Command::new("uvx");
     cmd.args([
         "edge-tts",
@@ -160,7 +240,92 @@ fn run_edge_tts(opts: &VoiceSynthOptions, tmp_dir: &Path) -> Result<String, Rend
 
     convert_to_48k_stereo_wav(&mp3_path, &opts.out_wav)?;
     let vtt_raw = fs::read_to_string(&vtt_path).unwrap_or_default();
-    Ok(vtt_raw)
+    Ok((vtt_raw, Vec::new()))
+}
+
+/// Groups word-boundary tokens into crisp readable subtitle segments (~16 CJK units / ~24 Latin units)
+/// while preserving exact per-word `TimedWord` timestamps, respecting natural speech pauses, and
+/// merging tiny trailing orphans (e.g. `"转场"`).
+pub fn group_words_into_segments(words: &[TimedWord], prefer_cjk: bool) -> Vec<VoiceSegment> {
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let max_units = if prefer_cjk { 16.0 } else { 24.0 };
+    let soft_units = if prefer_cjk { 7.0 } else { 10.0 };
+    let mut groups: Vec<Vec<TimedWord>> = Vec::new();
+    let mut cur: Vec<TimedWord> = Vec::new();
+    let mut cur_units = 0.0_f64;
+
+    let unit_len = |t: &str| -> f64 {
+        t.chars()
+            .map(|c| if c.is_ascii() { 0.55 } else { 1.0 })
+            .sum()
+    };
+
+    for w in words {
+        let wt = unit_len(&w.text);
+        if let Some(prev) = cur.last() {
+            let gap = w.start_sec - prev.end_sec;
+            let ends_punct = prev
+                .text
+                .ends_with(['。', '！', '？', '；', '，', '.', '!', '?', ';', ',']);
+            let pause_break = gap > 0.30 || (gap > 0.14 && cur_units >= soft_units);
+            if pause_break || (ends_punct && cur_units >= 4.0) || cur_units + wt > max_units {
+                groups.push(std::mem::take(&mut cur));
+                cur_units = 0.0;
+            }
+        }
+        cur.push(w.clone());
+        cur_units += wt;
+    }
+    if !cur.is_empty() {
+        groups.push(cur);
+    }
+
+    // Rebalance tiny orphan segments (<= 3.5 units) by pulling one word from the previous group
+    // or merging into the previous group if the combined cue stays crisp (<= max_units + 3.0).
+    let mut i = 1_usize;
+    while i < groups.len() {
+        let g_units: f64 = groups[i].iter().map(|w| unit_len(&w.text)).sum();
+        let prev_units: f64 = groups[i - 1].iter().map(|w| unit_len(&w.text)).sum();
+        if g_units <= 3.5 {
+            if prev_units + g_units <= max_units + 3.0 {
+                let tail = groups.remove(i);
+                groups[i - 1].extend(tail);
+                continue;
+            } else if groups[i - 1].len() >= 3 {
+                let moved = groups[i - 1].pop().unwrap();
+                groups[i].insert(0, moved);
+            }
+        }
+        i += 1;
+    }
+
+    groups
+        .into_iter()
+        .filter(|g| !g.is_empty())
+        .map(|g| {
+            let start = g.first().unwrap().start_sec;
+            let end = g.last().unwrap().end_sec.max(start + 0.25);
+            let mut text = String::new();
+            for (k, w) in g.iter().enumerate() {
+                if k > 0
+                    && w.text.is_ascii()
+                    && g[k - 1].text.is_ascii()
+                    && !w.text.starts_with(['.', ',', '!', '?', ';', ':'])
+                {
+                    text.push(' ');
+                }
+                text.push_str(&w.text);
+            }
+            VoiceSegment {
+                start_sec: (start * 1000.0).round() / 1000.0,
+                end_sec: (end * 1000.0).round() / 1000.0,
+                text: text.trim().to_string(),
+                words: g,
+            }
+        })
+        .collect()
 }
 
 #[cfg(target_os = "windows")]
@@ -250,6 +415,7 @@ pub fn parse_vtt_segments(raw: &str) -> Vec<VoiceSegment> {
                     start_sec: (st * 1000.0).round() / 1000.0,
                     end_sec: (en * 1000.0).round() / 1000.0,
                     text,
+                    words: Vec::new(),
                 });
             }
         }

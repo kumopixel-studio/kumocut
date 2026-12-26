@@ -10,8 +10,9 @@ use crate::model::{
     DuckingRule, EffectKind, FitMode, Keyframe, KeyframeProperty, LutConfig, OverlayClip,
     OverlayKind, OverlayLayer, ProjectPreset, SfxClip, SidechainSource, SplitScreenLayout,
     SubtitleAnimation, SubtitleItem, SubtitlePosition, SubtitleStyle, TIMELINE_SCHEMA_VERSION,
-    TimelineMarker, TimelineProject, TimelineTransition, TransitionKind, VectorOverlayItem,
-    VectorOverlayKind, VideoClip, VideoEffect, WeChatTheme, effective_transition_overlap_sec,
+    TimedWord, TimelineMarker, TimelineProject, TimelineTransition, TransitionKind,
+    VectorOverlayItem, VectorOverlayKind, VideoClip, VideoEffect, WeChatTheme,
+    effective_transition_overlap_sec,
 };
 use crate::preview_state::{acquire_project_lock, atomic_write_file};
 use crate::validate::{ValidationIssue, validate_project};
@@ -1370,8 +1371,40 @@ impl TimelineProject {
             animation: SubtitleAnimation::None,
             fade_in_ms: None,
             fade_out_ms: None,
+            words: Vec::new(),
         });
         Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_subtitle_with_words(
+        &mut self,
+        start_sec: f64,
+        end_sec: f64,
+        text: impl Into<String>,
+        style: SubtitleStyle,
+        position: SubtitlePosition,
+        animation: SubtitleAnimation,
+        words: Vec<TimedWord>,
+    ) -> Result<String, TimelineError> {
+        let id = self.add_subtitle(start_sec, end_sec, text, style, position)?;
+        if let Some(item) = self.subtitle_track.iter_mut().find(|s| s.id == id) {
+            item.animation = animation;
+            item.words = words;
+        }
+        Ok(id)
+    }
+
+    pub fn set_subtitle_words(
+        &mut self,
+        id: &str,
+        words: Vec<TimedWord>,
+    ) -> Result<(), TimelineError> {
+        let Some(item) = self.subtitle_track.iter_mut().find(|s| s.id == id) else {
+            return Err(TimelineError::ItemNotFound(id.to_string()));
+        };
+        item.words = words;
+        Ok(())
     }
 
     pub fn add_effect(

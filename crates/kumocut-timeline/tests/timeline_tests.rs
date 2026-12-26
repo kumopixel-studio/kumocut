@@ -1295,3 +1295,58 @@ fn v07_audio_beds_bgm_keyframes_blur_fill_and_broadcast_vectors() {
     assert_eq!(p.audio_beds.len(), 0);
     assert!(!v1.is_empty());
 }
+
+#[test]
+fn v201_word_synced_karaoke_pop_ass_emits_exact_timings() {
+    use kumocut_timeline::{
+        ProjectPreset, SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimedWord, generate_ass,
+    };
+
+    let mut p = TimelineProject::new_with_preset("word_karaoke", ProjectPreset::ShortDrama9x16);
+    let words = vec![
+        TimedWord {
+            text: "欢迎".into(),
+            start_sec: 1.0,
+            end_sec: 1.45,
+            confidence: Some(1.0),
+            is_filler: false,
+        },
+        TimedWord {
+            text: "来到".into(),
+            start_sec: 1.50,
+            end_sec: 1.95,
+            confidence: Some(1.0),
+            is_filler: false,
+        },
+        TimedWord {
+            text: "未来".into(),
+            start_sec: 2.00,
+            end_sec: 2.60,
+            confidence: Some(1.0),
+            is_filler: false,
+        },
+    ];
+    let id = p
+        .add_subtitle_with_words(
+            1.0,
+            2.6,
+            "欢迎来到未来",
+            SubtitleStyle::Default,
+            SubtitlePosition::Bottom,
+            SubtitleAnimation::KaraokePop,
+            words,
+        )
+        .unwrap();
+    assert!(id.starts_with("sub"));
+    let ass = generate_ass(&p, None);
+    // Relative ms: welcome=0..450, come=500..950, future=1000..1600
+    assert!(ass.contains(r"\t(0,45,"));
+    assert!(ass.contains(r"\t(500,545,"));
+    assert!(ass.contains(r"\t(1000,1045,"));
+    assert!(ass.contains("欢迎"));
+    assert!(ass.contains("未来"));
+    // Backwards-compatibility: empty words JSON still deserializes cleanly
+    let legacy = r#"{"id":"sub1","start_sec":0.0,"end_sec":1.0,"text":"Hi"}"#;
+    let parsed: kumocut_timeline::SubtitleItem = serde_json::from_str(legacy).unwrap();
+    assert!(parsed.words.is_empty());
+}

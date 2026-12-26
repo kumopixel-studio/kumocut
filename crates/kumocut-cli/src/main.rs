@@ -3358,6 +3358,8 @@ fn handle_asr_transcribe(json_mode: bool, args: AsrTranscribeArgs) -> Result<()>
         api_key,
         cli_bin,
         transcript_path: transcript,
+        word_timestamps: true,
+        max_len: None,
     };
     let asr_backend: Box<dyn AsrBackend> = match backend {
         CliAsrBackend::Mock => Box::new(MockAsrBackend::new()),

@@ -1842,15 +1842,30 @@ fn ffmpeg_whisper_filter_escaping_and_storyboard_analysis() {
 
     let filter = build_ffmpeg_whisper_filter(
         Path::new(r"C:\Users\Me\models\ggml-base.bin"),
-        Path::new(r"C:\Temp\out.srt"),
+        Path::new(r"C:\Temp\out.json"),
         Some("zh"),
         true,
     );
-    assert!(filter.contains("model='C\\:/Users/Me/models/ggml-base.bin'"));
-    assert!(filter.contains("destination='C\\:/Temp/out.srt'"));
+    assert!(filter.contains(r"model=C\\:/Users/Me/models/ggml-base.bin"));
+    assert!(filter.contains(r"destination=C\\:/Temp/out.json"));
     assert!(filter.contains("language=zh"));
     assert!(filter.contains("use_gpu=1"));
-    assert!(filter.contains("format=srt"));
+    assert!(filter.contains("format=json"));
+    assert!(filter.contains("queue=3"));
+
+    // Parse FFmpeg 9.1 whisper JSONL into grouped segments with exact word timings
+    let jsonl = r#"{"start":0,"end":450,"text":"欢迎","language":"zh"}
+{"start":500,"end":950,"text":"使用","language":"zh"}
+{"start":1000,"end":1600,"text":"剪辑。","language":"zh"}
+{"start":2300,"end":2800,"text":"真棒！","language":"zh"}
+"#;
+    let parsed =
+        kumocut_render::parse_ffmpeg_whisper_jsonl_str("ffmpeg-whisper", jsonl, None, 3.0).unwrap();
+    assert_eq!(parsed.language.as_deref(), Some("zh"));
+    assert_eq!(parsed.segments.len(), 2);
+    assert_eq!(parsed.segments[0].words.len(), 3);
+    assert!((parsed.segments[0].words[1].start_sec - 0.5).abs() < 1e-3);
+    assert_eq!(parsed.segments[1].text, "真棒！");
 
     // Test atomic model download from local mock HTTP server
     let dir = TempDir::new().unwrap();

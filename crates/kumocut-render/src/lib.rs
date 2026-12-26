@@ -15,8 +15,10 @@ pub mod voice;
 pub use asr::{
     AsrBackend, AsrOptions, AsrSegment, AsrTranscript, AsrWord, FfmpegWhisperBackend,
     MockAsrBackend, OpenAiWhisperHttpBackend, TranscriptImportBackend, WhisperCliBackend,
-    apply_transcript_to_project, build_ffmpeg_whisper_filter, default_whisper_model_dir,
-    download_whisper_model, download_whisper_model_from_url, transcribe_media, whisper_model_path,
+    apply_transcript_to_project, build_ffmpeg_whisper_filter,
+    build_ffmpeg_whisper_filter_with_opts, default_whisper_model_dir, download_whisper_model,
+    download_whisper_model_from_url, escape_whisper_filter_path, parse_ffmpeg_whisper_jsonl_str,
+    transcribe_media, whisper_model_path,
 };
 pub use audit::{
     AudioAuditReport, AudioEnergyReport, AudioSection, BeatSnapAdjustment, BeatSnapReport,
@@ -47,5 +49,6 @@ pub use reframe::{
 pub use render::{RenderBackend, RenderOptions, RenderResult, render_frame_rgba, render_project};
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};
 pub use voice::{
-    VoiceSegment, VoiceSynthOptions, VoiceSynthResult, parse_vtt_segments, synthesize_voiceover,
+    VoiceSegment, VoiceSynthOptions, VoiceSynthResult, group_words_into_segments,
+    parse_vtt_segments, synthesize_voiceover,
 };

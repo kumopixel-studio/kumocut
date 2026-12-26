@@ -646,6 +646,17 @@ pub enum SubtitlePosition {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TimedWord {
+    pub text: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    #[serde(default)]
+    pub confidence: Option<f32>,
+    #[serde(default)]
+    pub is_filler: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubtitleItem {
     pub id: String,
     pub start_sec: f64,
@@ -661,6 +672,8 @@ pub struct SubtitleItem {
     pub fade_in_ms: Option<u32>,
     #[serde(default)]
     pub fade_out_ms: Option<u32>,
+    #[serde(default)]
+    pub words: Vec<TimedWord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

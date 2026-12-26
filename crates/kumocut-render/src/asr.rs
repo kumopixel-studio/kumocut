@@ -8,7 +8,7 @@ use serde_json::Value;
 use tempfile::TempDir;
 use ureq::unversioned::multipart::Form;
 
-use kumocut_timeline::{SubtitlePosition, SubtitleStyle, TimelineProject};
+use kumocut_timeline::{SubtitlePosition, SubtitleStyle, TimedWord, TimelineProject};
 
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
 use crate::probe::probe_media;
@@ -29,6 +29,10 @@ pub struct AsrOptions {
     pub cli_bin: Option<String>,
     #[serde(default)]
     pub transcript_path: Option<PathBuf>,
+    #[serde(default)]
+    pub word_timestamps: bool,
+    #[serde(default)]
+    pub max_len: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -147,9 +151,34 @@ pub fn apply_transcript_to_project(
         } else {
             start + 0.25
         };
-        let id = project
-            .add_subtitle(start, end, text.to_string(), style, position)
-            .map_err(|e| RenderError::Timeline(e.to_string()))?;
+        let words: Vec<TimedWord> = seg
+            .words
+            .iter()
+            .map(|w| TimedWord {
+                text: w.word.clone(),
+                start_sec: w.start_sec.max(start),
+                end_sec: w.end_sec.min(end).max(w.start_sec.max(start) + 0.04),
+                confidence: w.probability,
+                is_filler: false,
+            })
+            .collect();
+        let id = if words.is_empty() {
+            project
+                .add_subtitle(start, end, text.to_string(), style, position)
+                .map_err(|e| RenderError::Timeline(e.to_string()))?
+        } else {
+            project
+                .add_subtitle_with_words(
+                    start,
+                    end,
+                    text.to_string(),
+                    style,
+                    position,
+                    kumocut_timeline::SubtitleAnimation::KaraokePop,
+                    words,
+                )
+                .map_err(|e| RenderError::Timeline(e.to_string()))?
+        };
         created_ids.push(id);
     }
     Ok(created_ids)
@@ -625,23 +654,176 @@ pub fn download_whisper_model_from_url(url: &str, dest: &Path) -> Result<PathBuf
     Ok(dest.to_path_buf())
 }
 
-/// Builds the FFmpeg `whisper` audio filter expression with proper Windows path escaping.
+/// Escapes a filesystem path specifically for FFmpeg 9.1 `whisper` filter options,
+/// where `avfilter_graph_parse2` strips one layer of escaping before option parsing (`C\\:/...`).
+pub fn escape_whisper_filter_path(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::with_capacity(normalized.len() + 8);
+    for ch in normalized.chars() {
+        match ch {
+            ':' => out.push_str("\\\\:"),
+            '\'' | '[' | ']' | ',' | ';' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Builds the FFmpeg `whisper` audio filter expression using JSONL output and FFmpeg 9.1-safe escaping.
 pub fn build_ffmpeg_whisper_filter(
     model_path: &Path,
-    dest_srt_path: &Path,
+    dest_path: &Path,
     language: Option<&str>,
     use_gpu: bool,
 ) -> String {
-    let escaped_model = crate::ffmpeg::escape_ffmpeg_filter_path(model_path);
-    let escaped_dest = crate::ffmpeg::escape_ffmpeg_filter_path(dest_srt_path);
+    build_ffmpeg_whisper_filter_with_opts(model_path, dest_path, language, use_gpu, "json", None)
+}
+
+/// Builds an FFmpeg `whisper` filter expression with explicit output format (`json`/`srt`) and optional `max_len`.
+pub fn build_ffmpeg_whisper_filter_with_opts(
+    model_path: &Path,
+    dest_path: &Path,
+    language: Option<&str>,
+    use_gpu: bool,
+    format: &str,
+    max_len: Option<u32>,
+) -> String {
+    let escaped_model = escape_whisper_filter_path(model_path);
+    let escaped_dest = escape_whisper_filter_path(dest_path);
     let lang = language
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("auto");
     let gpu_flag = if use_gpu { 1 } else { 0 };
-    format!(
-        "whisper=model='{escaped_model}':language={lang}:use_gpu={gpu_flag}:format=srt:destination='{escaped_dest}'"
-    )
+    let mut expr = format!(
+        "whisper=model={escaped_model}:language={lang}:use_gpu={gpu_flag}:format={format}:queue=3:destination={escaped_dest}"
+    );
+    if let Some(ml) = max_len
+        && ml > 0
+    {
+        expr.push_str(&format!(":max_len={ml}"));
+    }
+    expr
+}
+
+/// Parses FFmpeg 9.1 `whisper` JSONL output (`{"start":ms,"end":ms,"text":"...","language":"..."}`)
+/// into `AsrTranscript`, populating per-token `AsrWord` timings and grouping short tokens into clauses.
+pub fn parse_ffmpeg_whisper_jsonl_str(
+    backend_name: &str,
+    raw: &str,
+    language_hint: Option<String>,
+    duration_hint: f64,
+) -> Result<AsrTranscript, RenderError> {
+    let clean = strip_bom_and_crlf(raw);
+    let mut tokens: Vec<(f64, f64, String)> = Vec::new();
+    let mut detected_lang = language_hint;
+
+    for line in clean.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || !trimmed.starts_with('{') {
+            continue;
+        }
+        let val: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if detected_lang.is_none()
+            && let Some(l) = val.get("language").and_then(Value::as_str)
+            && !l.trim().is_empty()
+        {
+            detected_lang = Some(l.trim().to_string());
+        }
+        let Some(text) = val.get("text").and_then(Value::as_str) else {
+            continue;
+        };
+        let t_clean = text.trim();
+        if t_clean.is_empty() {
+            continue;
+        }
+        // FFmpeg whisper JSONL timestamps are integers in milliseconds.
+        let start_ms = val.get("start").and_then(Value::as_f64).unwrap_or(0.0);
+        let end_ms = val
+            .get("end")
+            .and_then(Value::as_f64)
+            .unwrap_or(start_ms + 200.0);
+        let st = (start_ms / 1000.0).max(0.0);
+        let en = (end_ms / 1000.0).max(st + 0.04);
+        tokens.push((round3(st), round3(en), t_clean.to_string()));
+    }
+
+    let mut segments: Vec<AsrSegment> = Vec::new();
+    let mut cur_words: Vec<AsrWord> = Vec::new();
+    let mut cur_units = 0.0_f64;
+    let is_zh = detected_lang
+        .as_deref()
+        .is_some_and(|l| l.to_ascii_lowercase().starts_with("zh"));
+    let max_units = if is_zh { 16.0 } else { 28.0 };
+
+    let flush = |cur: &mut Vec<AsrWord>, segs: &mut Vec<AsrSegment>| {
+        if cur.is_empty() {
+            return;
+        }
+        let st = cur.first().unwrap().start_sec;
+        let en = cur.last().unwrap().end_sec.max(st + 0.1);
+        let mut text = String::new();
+        for (i, w) in cur.iter().enumerate() {
+            if i > 0
+                && w.word.is_ascii()
+                && cur[i - 1].word.is_ascii()
+                && !w.word.starts_with(['.', ',', '!', '?', ';', ':'])
+            {
+                text.push(' ');
+            }
+            text.push_str(&w.word);
+        }
+        let id = segs.len();
+        segs.push(AsrSegment {
+            id,
+            start_sec: st,
+            end_sec: en,
+            text: text.trim().to_string(),
+            words: std::mem::take(cur),
+        });
+    };
+
+    for (st, en, tok) in tokens {
+        let wt: f64 = tok
+            .chars()
+            .map(|c| if c.is_ascii() { 0.55 } else { 1.0 })
+            .sum();
+        if let Some(prev) = cur_words.last() {
+            let gap = st - prev.end_sec;
+            let ends_punct = prev
+                .word
+                .ends_with(['。', '！', '？', '；', '，', '.', '!', '?', ';', ',']);
+            if gap > 0.45 || (ends_punct && cur_units >= 4.0) || cur_units + wt > max_units {
+                flush(&mut cur_words, &mut segments);
+                cur_units = 0.0;
+            }
+        }
+        cur_words.push(AsrWord {
+            word: tok,
+            start_sec: st,
+            end_sec: en,
+            probability: None,
+        });
+        cur_units += wt;
+    }
+    flush(&mut cur_words, &mut segments);
+
+    let dur = segments
+        .iter()
+        .map(|s| s.end_sec)
+        .fold(duration_hint, f64::max);
+    Ok(AsrTranscript {
+        backend: backend_name.to_string(),
+        language: detected_lang,
+        duration_sec: round3(dur),
+        segments,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -685,12 +867,22 @@ impl AsrBackend for FfmpegWhisperBackend {
         }
 
         let td = TempDir::new()?;
-        let srt_path = td.path().join("transcript.srt");
+        let json_path = td.path().join("transcript.json");
         let lang = opts.language.as_deref();
+        let max_len = opts
+            .max_len
+            .or(if opts.word_timestamps { Some(1) } else { None });
 
         let try_run = |use_gpu: bool| -> Result<(), RenderError> {
-            let _ = fs::remove_file(&srt_path);
-            let filter = build_ffmpeg_whisper_filter(&self.model_path, &srt_path, lang, use_gpu);
+            let _ = fs::remove_file(&json_path);
+            let filter = build_ffmpeg_whisper_filter_with_opts(
+                &self.model_path,
+                &json_path,
+                lang,
+                use_gpu,
+                "json",
+                max_len,
+            );
             let args = vec![
                 "-i".to_string(),
                 audio_wav.to_string_lossy().to_string(),
@@ -714,13 +906,13 @@ impl AsrBackend for FfmpegWhisperBackend {
             }
         }
 
-        let raw = if srt_path.exists() {
-            fs::read_to_string(&srt_path)?
+        let raw = if json_path.exists() {
+            fs::read_to_string(&json_path)?
         } else {
             String::new()
         };
         let duration_hint = wav_duration_sec(audio_wav).unwrap_or(0.0);
-        parse_srt_str(self.name(), &raw, opts.language.clone(), duration_hint)
+        parse_ffmpeg_whisper_jsonl_str(self.name(), &raw, opts.language.clone(), duration_hint)
     }
 }
 

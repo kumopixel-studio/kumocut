@@ -1349,6 +1349,8 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 api_key: opt_str(args, "api_key").map(ToString::to_string),
                 cli_bin: opt_str(args, "cli_bin").map(ToString::to_string),
                 transcript_path: opt_str(args, "transcript_path").map(PathBuf::from),
+                word_timestamps: opt_bool(args, "word_timestamps", true),
+                max_len: opt_u64(args, "max_len").map(|v| v as u32),
             };
 
             let backend: Box<dyn AsrBackend> = match backend_name {
