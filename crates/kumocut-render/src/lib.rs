@@ -68,11 +68,12 @@ pub use ffmpeg::{
     RenderError, ensure_ffmpeg, ensure_ffprobe, escape_ffmpeg_filter_path, find_default_font,
 };
 pub use grade::{
-    AutoFixReport, AutoGradeClipResult, AutoGradeReport, BrandKitOptions, BrandKitReport,
-    CinemaLookReport, OverlayAdjustment, OverlayCollisionReport, QualityGateReport,
+    AutoFixReport, AutoGradeClipResult, AutoGradeReport, AutoMixBalanceReport, BrandKitOptions,
+    BrandKitReport, CinemaLookReport, OverlayAdjustment, OverlayCollisionReport, QualityGateReport,
     SafeZoneAdjustment, SafeZoneFixReport, apply_brand_kit, apply_genre_cinema_look,
-    auto_fix_quality_gate, auto_grade_project, clamp_tracks_to_timeline_duration,
-    evaluate_quality_gate, fix_vertical_safe_zones, resolve_vector_overlay_collisions,
+    auto_balance_audio_mix, auto_fix_quality_gate, auto_grade_project,
+    clamp_tracks_to_timeline_duration, evaluate_quality_gate, fix_vertical_safe_zones,
+    resolve_vector_overlay_collisions,
 };
 pub use highlight::{
     HighlightSelectionReport, HighlightWindow, ShotSimilarityReport, compare_media_shots,
@@ -106,12 +107,13 @@ pub use shorts::{
 };
 pub use social::{
     AmbienceDuckClipItem, AmbienceDuckReport, AutoChapterItem, AutoChaptersReport,
-    AutoSfxPlacement, AutoSfxReport, BakedTextReport, ColdOpenHookReport, FramingBarsReport,
-    GifExportOptions, GifExportReport, PatternInterruptItem, PatternInterruptReport,
-    SmartTransitionPlacement, SmartTransitionReport, SpeechCutAdjustment, SpeechCutAlignReport,
-    StoryboardSheetReport, StoryboardShot, VisualProfileReport, align_cuts_to_speech,
-    apply_smart_transitions, apply_smart_transitions_with_l_cut, auto_generate_chapters,
-    auto_sfx_project, build_cold_open_hook, detect_framing_bars, detect_media_baked_text,
+    AutoSfxPlacement, AutoSfxReport, BakedTextReport, ColdOpenHookReport, DialogueJCutItem,
+    DialogueJCutReport, FramingBarsReport, GifExportOptions, GifExportReport, PatternInterruptItem,
+    PatternInterruptReport, SmartTransitionPlacement, SmartTransitionReport, SpeechCutAdjustment,
+    SpeechCutAlignReport, StoryboardSheetReport, StoryboardShot, VisualProfileReport,
+    align_cuts_to_speech, apply_dialogue_j_cuts, apply_smart_transitions,
+    apply_smart_transitions_with_l_cut, auto_generate_chapters, auto_sfx_project,
+    build_cold_open_hook, detect_framing_bars, detect_media_baked_text,
     duck_clip_ambience_for_voiceover, export_animated_preview, export_project_storyboard,
     export_project_storyboard_with_cover, inject_pattern_interrupts, probe_media_visual_profile,
 };

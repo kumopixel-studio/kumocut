@@ -433,7 +433,7 @@ pub fn director_auto_edit(
     let target_dur = if let Some(td) = opts.target_duration_sec.filter(|&d| d > 1.0) {
         td
     } else if let Some(vd) = vo_dur_opt {
-        vo_start + vd + 2.4
+        vo_start + vd + 1.5
     } else {
         match opts.genre {
             DirectorGenre::HypeMontage | DirectorGenre::Tvc => 28.0,
@@ -1196,7 +1196,14 @@ pub fn director_auto_edit(
                 theme: WeChatTheme::Dark,
             },
         );
-        if total_dur >= 18.0 {
+        if total_dur >= 18.0
+            && let Some(alt_quote) = vo_segments
+                .iter()
+                .rev()
+                .map(|s| s.text.trim())
+                .find(|t| !t.is_empty() && *t != quote_txt.as_str() && t.chars().count() >= 6)
+                .map(|t| t.chars().take(20).collect::<String>())
+        {
             let p_start = (total_dur - 8.2).max(q_end + 2.0);
             let p_end = (total_dur - 1.4).max(p_start + 1.5);
             let _ = project.add_vector_overlay(
@@ -1205,7 +1212,7 @@ pub fn director_auto_edit(
                 0.5,
                 0.23,
                 VectorOverlayKind::QuoteCard {
-                    quote: quote_txt,
+                    quote: alt_quote,
                     author: author_txt,
                     badge: Some("核心观点".to_string()),
                     accent_color: accent.to_string(),
@@ -1368,7 +1375,7 @@ pub fn director_auto_edit(
             let _ = project.add_vector_overlay(
                 card_start,
                 card_end,
-                0.5,
+                0.26,
                 0.22,
                 VectorOverlayKind::InfoCard {
                     heading: opts

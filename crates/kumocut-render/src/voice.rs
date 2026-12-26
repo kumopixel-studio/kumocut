@@ -251,7 +251,7 @@ pub fn group_words_into_segments(words: &[TimedWord], prefer_cjk: bool) -> Vec<V
         return Vec::new();
     }
     let max_units = if prefer_cjk { 16.0 } else { 24.0 };
-    let soft_units = if prefer_cjk { 7.0 } else { 10.0 };
+    let soft_units = if prefer_cjk { 5.5 } else { 10.0 };
     let mut groups: Vec<Vec<TimedWord>> = Vec::new();
     let mut cur: Vec<TimedWord> = Vec::new();
     let mut cur_units = 0.0_f64;
@@ -269,7 +269,9 @@ pub fn group_words_into_segments(words: &[TimedWord], prefer_cjk: bool) -> Vec<V
             let ends_punct = prev
                 .text
                 .ends_with(['。', '！', '？', '；', '，', '.', '!', '?', ';', ',']);
-            let pause_break = gap > 0.30 || (gap > 0.14 && cur_units >= soft_units);
+            let pause_break = gap > 0.30
+                || (gap > 0.14 && cur_units >= soft_units)
+                || (gap >= 0.18 && cur_units >= 5.0);
             if pause_break || (ends_punct && cur_units >= 4.0) || cur_units + wt > max_units {
                 groups.push(std::mem::take(&mut cur));
                 cur_units = 0.0;
@@ -309,12 +311,14 @@ pub fn group_words_into_segments(words: &[TimedWord], prefer_cjk: bool) -> Vec<V
             let end = g.last().unwrap().end_sec.max(start + 0.25);
             let mut text = String::new();
             for (k, w) in g.iter().enumerate() {
-                if k > 0
-                    && w.text.is_ascii()
-                    && g[k - 1].text.is_ascii()
-                    && !w.text.starts_with(['.', ',', '!', '?', ';', ':'])
-                {
-                    text.push(' ');
+                if k > 0 {
+                    let gap = w.start_sec - g[k - 1].end_sec;
+                    let ascii_pair = w.text.is_ascii()
+                        && g[k - 1].text.is_ascii()
+                        && !w.text.starts_with(['.', ',', '!', '?', ';', ':']);
+                    if ascii_pair || gap >= 0.16 {
+                        text.push(' ');
+                    }
                 }
                 text.push_str(&w.text);
             }

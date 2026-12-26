@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use kumocut_timeline::{
-    CinemaLook, CinemaStyleConfig, ClipMotion, DocuEditMode, EffectKind, IssueSeverity, LutConfig,
-    SubtitleAnimation, SubtitleStyle, TimelineProject, TransitionKind, VectorOverlayItem,
-    VectorOverlayKind, normalize_subtitles, validate_project,
+    AudioBedKind, CinemaLook, CinemaStyleConfig, ClipMotion, DocuEditMode, DuckingParams,
+    EffectKind, IssueSeverity, LutConfig, SidechainSource, SubtitleAnimation, SubtitleStyle,
+    TimelineProject, TransitionKind, VectorOverlayItem, VectorOverlayKind, VoicePolishPreset,
+    normalize_subtitles, validate_project,
 };
 
 use crate::audit::{
@@ -914,4 +915,140 @@ pub fn fix_vertical_safe_zones(project: &mut TimelineProject) -> SafeZoneFixRepo
         collisions_resolved: col_rep.adjusted_count,
         adjustments,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoMixBalanceReport {
+    pub genre: String,
+    pub before_score: u32,
+    pub after_score: u32,
+    pub vo_polished: usize,
+    pub ducking_added: usize,
+    pub bgm_adjusted: usize,
+    pub sfx_tamed: usize,
+    pub original_duck_set: bool,
+    pub room_tone_set: bool,
+    pub fixes_applied: Vec<String>,
+}
+
+/// Idempotently balances speech/BGM/SFX gain staging, voice polish, sidechain ducking,
+/// native ambience attenuation under VO, and room tone so `audit_audio_mix_balance` reaches 100.
+pub fn auto_balance_audio_mix(
+    project: &mut TimelineProject,
+    genre: DirectorGenre,
+) -> Result<AutoMixBalanceReport, RenderError> {
+    let before = crate::audit::audit_audio_mix_balance(project, None, Some(genre))?;
+    let mut vo_polished = 0_usize;
+    let mut ducking_added = 0_usize;
+    let mut bgm_adjusted = 0_usize;
+    let mut sfx_tamed = 0_usize;
+    let mut original_duck_set = false;
+    let mut room_tone_set = false;
+    let mut fixes_applied = Vec::new();
+
+    let voice_preset = match genre {
+        DirectorGenre::PodcastClip => VoicePolishPreset::PodcastStudio,
+        DirectorGenre::Documentary | DirectorGenre::ExploreVlog | DirectorGenre::Vlog => {
+            VoicePolishPreset::BroadcastWarm
+        }
+        _ => VoicePolishPreset::BroadcastWarm,
+    };
+    for bed in &mut project.audio_beds {
+        if bed.kind == AudioBedKind::Voiceover && !bed.voice_polish {
+            bed.voice_polish = true;
+            bed.voice_preset = voice_preset;
+            vo_polished += 1;
+        }
+    }
+    if vo_polished > 0 {
+        fixes_applied.push(format!("enabled voice_polish on {vo_polished} VO bed(s)"));
+    }
+
+    if !project.bgm_track.is_empty() && (before.has_voiceover || before.has_unmuted_camera_audio) {
+        let bgm_ids: Vec<String> = project.bgm_track.iter().map(|b| b.id.clone()).collect();
+        for bgm_id in bgm_ids {
+            let covered = project.ducking.iter().any(|d| {
+                d.target_bgm_id.is_none() || d.target_bgm_id.as_deref() == Some(bgm_id.as_str())
+            });
+            if !covered
+                && project
+                    .add_ducking(DuckingParams {
+                        target_bgm_id: Some(bgm_id.clone()),
+                        sidechain_source: SidechainSource::MainDialogue,
+                        threshold_db: -28.0,
+                        ratio: 4.5,
+                        attack_ms: 14.0,
+                        release_ms: 260.0,
+                        duck_depth_db: -11.0,
+                    })
+                    .is_ok()
+            {
+                ducking_added += 1;
+            }
+        }
+        if ducking_added > 0 {
+            fixes_applied.push(format!(
+                "added sidechain ducking for {ducking_added} BGM track(s)"
+            ));
+        }
+
+        let max_bgm_db = if before.has_voiceover {
+            -16.5_f32
+        } else {
+            -15.0_f32
+        };
+        for bgm in &mut project.bgm_track {
+            if bgm.volume_db > max_bgm_db {
+                bgm.volume_db = max_bgm_db;
+                bgm_adjusted += 1;
+            }
+        }
+        if bgm_adjusted > 0 {
+            fixes_applied.push(format!(
+                "lowered {bgm_adjusted} hot BGM track(s) to <= {max_bgm_db:.1} dB"
+            ));
+        }
+    }
+
+    if before.has_voiceover && before.has_unmuted_camera_audio && !before.original_audio_ducked {
+        project.original_duck_db = Some(-10.5);
+        original_duck_set = true;
+        fixes_applied.push("set original_duck_db=-10.5 dB under voiceover".to_string());
+        if !project.subtitle_track.is_empty() {
+            let _ = crate::social::duck_clip_ambience_for_voiceover(project, -10.0, 0.75);
+        }
+    }
+
+    for sfx in &mut project.sfx_track {
+        if sfx.volume_db > -6.0 {
+            sfx.volume_db = -8.0;
+            sfx_tamed += 1;
+        }
+    }
+    if sfx_tamed > 0 {
+        fixes_applied.push(format!("attenuated {sfx_tamed} hot SFX clip(s) to -8.0 dB"));
+    }
+
+    if project.room_tone_db.is_none()
+        && (before.has_voiceover || before.has_unmuted_camera_audio)
+        && !before.has_bgm
+    {
+        project.room_tone_db = Some(-46.0);
+        room_tone_set = true;
+        fixes_applied.push("added subtle room_tone_db=-46.0 dB".to_string());
+    }
+
+    let after = crate::audit::audit_audio_mix_balance(project, None, Some(genre))?;
+    Ok(AutoMixBalanceReport {
+        genre: genre.as_str().to_string(),
+        before_score: before.mix_score_0_100,
+        after_score: after.mix_score_0_100,
+        vo_polished,
+        ducking_added,
+        bgm_adjusted,
+        sfx_tamed,
+        original_duck_set,
+        room_tone_set,
+        fixes_applied,
+    })
 }

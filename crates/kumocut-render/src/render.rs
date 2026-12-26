@@ -489,7 +489,66 @@ fn render_project_ffmpeg(
         let idx = next_input_idx;
         args.push("-i".to_string());
         args.push(scrim_path.to_string_lossy().to_string());
+        next_input_idx += 1;
         Some((idx, scrim_h))
+    } else {
+        None
+    };
+
+    // 5c. Rounded translucent glass pill backdrop PNG behind AudioVisualizer (anti-aliased SDF)
+    let viz_pill_input = if let Some(viz) = &project.audio_visualizer {
+        let vw = (((viz.width_ratio.clamp(0.10, 1.0) * w as f32).round() as u32).max(32)) & !1;
+        let vh = (((viz.height_ratio.clamp(0.03, 0.50) * h as f32).round() as u32).max(16)) & !1;
+        let radius = (vh / 4).clamp(6, 14) as f64;
+        let half_w = vw as f64 * 0.5;
+        let half_h = vh as f64 * 0.5;
+        let inner_w = (half_w - radius).max(0.0);
+        let inner_h = (half_h - radius).max(0.0);
+        let mut pill_img = image::RgbaImage::new(vw, vh);
+        for py in 0..vh {
+            let dy = (py as f64 + 0.5 - half_h).abs() - inner_h;
+            for px in 0..vw {
+                let dx = (px as f64 + 0.5 - half_w).abs() - inner_w;
+                let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+                let inside = dx.max(dy).min(0.0);
+                let sdf = outside + inside - radius;
+                if sdf > 0.5 {
+                    continue;
+                }
+                let cov = (0.5 - sdf).clamp(0.0, 1.0);
+                let (mut rr, mut gg, mut bb, mut aa) = (11.0_f64, 14.0_f64, 20.0_f64, 54.0 * cov);
+                if sdf >= -1.2 {
+                    rr = 255.0;
+                    gg = 255.0;
+                    bb = 255.0;
+                    aa = (28.0 * cov).max(aa * 0.65);
+                } else if py + 2 == vh && (px as f64) >= radius && (px as f64) + radius < vw as f64
+                {
+                    rr = 255.0;
+                    gg = 255.0;
+                    bb = 255.0;
+                    aa = 42.0;
+                }
+                pill_img.put_pixel(
+                    px,
+                    py,
+                    image::Rgba([
+                        rr.round() as u8,
+                        gg.round() as u8,
+                        bb.round() as u8,
+                        aa.round().clamp(0.0, 255.0) as u8,
+                    ]),
+                );
+            }
+        }
+        let pill_path = temp_dir.path().join("audio_viz_pill.png");
+        image::DynamicImage::ImageRgba8(pill_img)
+            .save(&pill_path)
+            .map_err(|e| RenderError::Probe(format!("failed to save viz pill PNG: {e}")))?;
+        let idx = next_input_idx;
+        args.push("-i".to_string());
+        args.push(pill_path.to_string_lossy().to_string());
+        Some(idx)
     } else {
         None
     };
@@ -1139,16 +1198,19 @@ fn render_project_ffmpeg(
                 )
             }
         };
-        filter_parts.push(format!(
-            "color=c=0x0B0E14@0.26:s={vw}x{vh}:r={fps:.4}:d={total_dur:.4},format=rgba[aviz_bg]"
-        ));
+        if let Some(pill_idx) = viz_pill_input {
+            filter_parts.push(format!("[{pill_idx}:v]format=rgba[aviz_bg]"));
+            filter_parts.push(format!(
+                "[{v_cur}][aviz_bg]overlay=x={vx}:y={vy}:eof_action=repeat:shortest=0[vviz_bg]"
+            ));
+            v_cur = "vviz_bg".to_string();
+        }
         filter_parts.push(format!(
             "[aviz_in]{viz_gen},format=rgba,colorkey=0x000000:0.06:0.12,colorchannelmixer=aa={aa:.3},trim=0:{total_dur:.4},setpts=PTS-STARTPTS[aviz_bars]"
         ));
-        filter_parts.push("[aviz_bg][aviz_bars]overlay=0:0:shortest=1[aviz_ov]".to_string());
         let next_v = "vviz".to_string();
         filter_parts.push(format!(
-            "[{v_cur}][aviz_ov]overlay=x={vx}:y={vy}:eof_action=pass:shortest=0[{next_v}]"
+            "[{v_cur}][aviz_bars]overlay=x={vx}:y={vy}:eof_action=pass:shortest=0[{next_v}]"
         ));
         v_cur = next_v;
         "[aout_fin]"

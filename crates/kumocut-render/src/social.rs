@@ -2483,3 +2483,114 @@ pub fn build_cold_open_hook(
         caption_id,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DialogueJCutItem {
+    pub clip_index: usize,
+    pub clip_id: String,
+    pub lead_sec: f64,
+    pub at_cut_sec: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DialogueJCutReport {
+    pub genre: String,
+    pub target_lead_sec: f64,
+    pub j_cuts_applied: usize,
+    pub skipped_muted: usize,
+    pub skipped_no_headroom: usize,
+    pub skipped_existing: usize,
+    pub items: Vec<DialogueJCutItem>,
+}
+
+/// Applies handle-safe, idempotent J-cuts (`audio_lead_sec`, "声音先入") across internal cuts
+/// where the incoming clip is unmuted and has sufficient `in_sec` head headroom.
+pub fn apply_dialogue_j_cuts(
+    project: &mut TimelineProject,
+    lead_sec: Option<f64>,
+    genre: DirectorGenre,
+) -> DialogueJCutReport {
+    let default_lead = match genre {
+        DirectorGenre::ShortDrama | DirectorGenre::Documentary | DirectorGenre::ExploreVlog => 0.35,
+        DirectorGenre::PodcastClip
+        | DirectorGenre::Explainer
+        | DirectorGenre::KnowledgeTalk
+        | DirectorGenre::Vlog
+        | DirectorGenre::Compare => 0.25,
+        DirectorGenre::HypeMontage | DirectorGenre::Tvc => 0.0,
+    };
+    let target = ((lead_sec.unwrap_or(default_lead).clamp(0.0, 1.20)) * 100.0).round() / 100.0;
+    if target < 0.05 || project.video_track.len() < 2 {
+        return DialogueJCutReport {
+            genre: genre.as_str().to_string(),
+            target_lead_sec: target,
+            j_cuts_applied: 0,
+            skipped_muted: 0,
+            skipped_no_headroom: 0,
+            skipped_existing: 0,
+            items: Vec::new(),
+        };
+    }
+
+    let spans = project.inspect().video_clips;
+    let mut skipped_muted = 0_usize;
+    let mut skipped_no_headroom = 0_usize;
+    let mut skipped_existing = 0_usize;
+    let mut items = Vec::new();
+
+    for i in 1..project.video_track.len() {
+        let prev_dur = project.video_track[i - 1].duration_sec();
+        let (clip_id, muted, vol, existing_lead, existing_lag, in_sec, speed, cur_dur) = {
+            let c = &project.video_track[i];
+            (
+                c.id.clone(),
+                c.mute,
+                c.volume,
+                c.audio_lead_sec,
+                c.audio_lag_sec,
+                c.in_sec,
+                c.effective_speed().max(0.1),
+                c.duration_sec(),
+            )
+        };
+        if muted || vol <= 0.05 {
+            skipped_muted += 1;
+            continue;
+        }
+        if existing_lead > 0.01 {
+            skipped_existing += 1;
+            continue;
+        }
+        let avail_head = (in_sec / speed).max(0.0);
+        let applied = ((target.min(avail_head).min(prev_dur * 0.45)) * 100.0).round() / 100.0;
+        if applied < 0.08 || cur_dur < 1.0 || prev_dur < 0.8 {
+            skipped_no_headroom += 1;
+            continue;
+        }
+        if project
+            .set_clip_audio_overlap(&clip_id, applied, existing_lag)
+            .is_ok()
+        {
+            let at_cut = spans
+                .get(i)
+                .map(|s| (s.timeline_start_sec * 100.0).round() / 100.0)
+                .unwrap_or(0.0);
+            items.push(DialogueJCutItem {
+                clip_index: i,
+                clip_id,
+                lead_sec: applied,
+                at_cut_sec: at_cut,
+            });
+        }
+    }
+
+    DialogueJCutReport {
+        genre: genre.as_str().to_string(),
+        target_lead_sec: target,
+        j_cuts_applied: items.len(),
+        skipped_muted,
+        skipped_no_headroom,
+        skipped_existing,
+        items,
+    }
+}

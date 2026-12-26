@@ -164,18 +164,24 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
-fn frame_metrics(rgb: &[u8]) -> (f64, f64, f64, Vec<f64>) {
+fn frame_metrics(rgb: &[u8]) -> (f64, f64, f64, f64, Vec<f64>) {
     let n = HL_W * HL_H;
     let mut luma = Vec::with_capacity(n);
     let mut sum = 0.0_f64;
+    let mut chroma_sum = 0.0_f64;
     for i in 0..n {
-        let y = 0.299 * rgb[i * 3] as f64
-            + 0.587 * rgb[i * 3 + 1] as f64
-            + 0.114 * rgb[i * 3 + 2] as f64;
+        let r = rgb[i * 3] as f64;
+        let g = rgb[i * 3 + 1] as f64;
+        let b = rgb[i * 3 + 2] as f64;
+        let y = 0.299 * r + 0.587 * g + 0.114 * b;
         luma.push(y);
         sum += y;
+        let cmax = r.max(g).max(b);
+        let cmin = r.min(g).min(b);
+        chroma_sum += (cmax - cmin) / 255.0;
     }
     let mean = sum / n.max(1) as f64;
+    let color_richness = chroma_sum / n.max(1) as f64;
     let var = luma.iter().map(|y| (y - mean) * (y - mean)).sum::<f64>() / n.max(1) as f64;
     let contrast = var.sqrt();
 
@@ -206,7 +212,7 @@ fn frame_metrics(rgb: &[u8]) -> (f64, f64, f64, Vec<f64>) {
     } else {
         1.0
     };
-    (sharpness, contrast, exposure, luma)
+    (sharpness, contrast, exposure, color_richness, luma)
 }
 
 fn letterbox_rgb640(src: &[u8]) -> Vec<u8> {
@@ -324,10 +330,10 @@ pub fn select_best_clip_segment_with_face_weight(
             continue;
         }
         let f0 = &raw[..frame_bytes];
-        let (sharpness, contrast, exposure, luma0) = frame_metrics(f0);
+        let (sharpness, contrast, exposure, color_richness, luma0) = frame_metrics(f0);
         let motion = if raw.len() >= frame_bytes * 2 {
             let f1 = &raw[frame_bytes..frame_bytes * 2];
-            let (_, _, _, luma1) = frame_metrics(f1);
+            let (_, _, _, _, luma1) = frame_metrics(f1);
             luma0
                 .iter()
                 .zip(luma1.iter())
@@ -341,7 +347,10 @@ pub fn select_best_clip_segment_with_face_weight(
         let sharp_norm = (sharpness / 3500.0).min(1.0);
         let contrast_norm = (contrast / 80.0).min(1.0);
         let motion_norm = (motion / 24.0).min(1.0);
-        let total = (sharp_norm * 0.45 + contrast_norm * 0.30 + motion_norm * 0.25) * exposure;
+        let color_norm = (color_richness / 0.35).min(1.0);
+        let total =
+            (sharp_norm * 0.40 + contrast_norm * 0.25 + motion_norm * 0.20 + color_norm * 0.15)
+                * exposure;
 
         let frame_sig = compute_rgb_grid_signature(f0, HL_W, HL_H);
         entries.push((

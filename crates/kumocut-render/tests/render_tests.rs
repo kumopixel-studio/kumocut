@@ -7726,3 +7726,242 @@ fn v2073_cold_open_hook_mix_balance_vocal_viz_chromatic_reframe_and_sentence_bro
         "expected parsed ebur128 metrics: {mix_meas:?}"
     );
 }
+
+#[test]
+fn v2077_auto_mix_j_cuts_rounded_pill_pause_space_and_color_highlight() {
+    use kumocut_render::{
+        DirectorGenre, RenderOptions, apply_dialogue_j_cuts, audit_retention_pacing,
+        auto_balance_audio_mix, group_words_into_segments, render_project,
+    };
+    use kumocut_timeline::{
+        AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, FitMode,
+        ProjectPreset, TimedWord, TimelineProject, VoicePolishPreset,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let clip = tmp.path().join("src_jcut.mp4");
+    let tone = tmp.path().join("tone.wav");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0xF8F8F8:size=320x180:rate=24:duration=10.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=10.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-y",
+        clip.to_str().unwrap(),
+    ]);
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=220:sample_rate=48000:duration=6.0",
+        "-y",
+        tone.to_str().unwrap(),
+    ]);
+
+    // 1. auto_balance_audio_mix heals unpolished VO + hot un-ducked BGM + un-ducked camera audio + hot SFX -> 100
+    let mut mp = TimelineProject::new_with_preset("v2077_mix", ProjectPreset::Landscape16x9);
+    mp.add_video_clip(
+        clip.to_string_lossy().to_string(),
+        0.0,
+        4.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    mp.add_audio_bed(AudioBedParams {
+        source: tone.to_string_lossy().to_string(),
+        kind: AudioBedKind::Voiceover,
+        source_in_sec: 0.0,
+        start_sec: 0.0,
+        end_sec: Some(2.0),
+        volume_db: 0.0,
+        loop_audio: false,
+        fade_in_sec: 0.05,
+        fade_out_sec: 0.05,
+        voice_polish: false,
+        voice_preset: VoicePolishPreset::Standard,
+    })
+    .unwrap();
+    mp.add_bgm(
+        tone.to_string_lossy().as_ref(),
+        0.0,
+        Some(4.0),
+        -6.0,
+        true,
+        0.1,
+        0.2,
+        None,
+    )
+    .unwrap();
+    mp.add_sfx(
+        tone.to_string_lossy().as_ref(),
+        1.0,
+        0.0,
+        0.0,
+        Some(0.5),
+        -1.0,
+        None,
+    )
+    .unwrap();
+    let r1 = auto_balance_audio_mix(&mut mp, DirectorGenre::Explainer).unwrap();
+    assert!(r1.before_score < 60, "expected poor starting score: {r1:?}");
+    assert_eq!(r1.after_score, 100, "expected 100 after auto-mix: {r1:?}");
+    assert_eq!(r1.vo_polished, 1);
+    assert_eq!(r1.ducking_added, 1);
+    assert_eq!(r1.bgm_adjusted, 1);
+    assert_eq!(r1.sfx_tamed, 1);
+    assert!(r1.original_duck_set);
+    let r2 = auto_balance_audio_mix(&mut mp, DirectorGenre::Explainer).unwrap();
+    assert_eq!(r2.before_score, 100);
+    assert_eq!(r2.after_score, 100);
+    assert!(r2.fixes_applied.is_empty(), "must be idempotent: {r2:?}");
+
+    // 2. apply_dialogue_j_cuts applies handle-safe 0.35s J-cut on ShortDrama & skips zero-headroom clip
+    let mut jp = TimelineProject::new_with_preset("v2077_jcut", ProjectPreset::ShortDrama9x16);
+    jp.add_video_clip(
+        clip.to_string_lossy().to_string(),
+        0.0,
+        3.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    jp.add_video_clip(
+        clip.to_string_lossy().to_string(),
+        0.0,
+        3.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    jp.add_video_clip(
+        clip.to_string_lossy().to_string(),
+        1.5,
+        4.5,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let jr1 = apply_dialogue_j_cuts(&mut jp, None, DirectorGenre::ShortDrama);
+    assert_eq!(jr1.j_cuts_applied, 1, "{jr1:?}");
+    assert_eq!(jr1.skipped_no_headroom, 1, "{jr1:?}");
+    assert!((jp.video_track[2].audio_lead_sec - 0.35).abs() < 1e-3);
+    let jr2 = apply_dialogue_j_cuts(&mut jp, None, DirectorGenre::ShortDrama);
+    assert_eq!(jr2.j_cuts_applied, 0);
+    assert_eq!(jr2.skipped_existing, 1);
+    let pace = audit_retention_pacing(&jp, 4.5);
+    assert!(pace.jl_cut_ratio > 0.0, "{pace:?}");
+    let j_mp4 = tmp.path().join("v2077_jcut_out.mp4");
+    render_project(&jp, &RenderOptions::new(&j_mp4)).unwrap();
+    assert!(j_mp4.exists());
+
+    // 3. Rounded translucent glass pill leaves outer corner un-darkened while darkening interior + keeping amber bars
+    let mut vp = TimelineProject::new_with_preset("v2077_pill", ProjectPreset::Landscape16x9);
+    vp.canvas.width = 320;
+    vp.canvas.height = 180;
+    vp.add_video_clip(
+        clip.to_string_lossy().to_string(),
+        0.0,
+        2.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    vp.audio_visualizer = Some(AudioVisualizerConfig {
+        style: AudioVisualizerStyle::SpectrumBars,
+        x_ratio: 0.10,
+        y_ratio: 0.35,
+        width_ratio: 0.80,
+        height_ratio: 0.35,
+        color: "#F59E0B".to_string(),
+        opacity: 1.0,
+    });
+    let viz_mp4 = tmp.path().join("v2077_viz_pill.mp4");
+    render_project(&vp, &RenderOptions::new(&viz_mp4)).unwrap();
+    let frame_out = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-ss",
+            "0.8",
+            "-i",
+            viz_mp4.to_str().unwrap(),
+            "-frames:v",
+            "1",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-",
+        ])
+        .output()
+        .expect("ffmpeg dump");
+    assert!(frame_out.status.success() && frame_out.stdout.len() >= 320 * 180 * 3);
+    let buf = &frame_out.stdout[..320 * 180 * 3];
+    // Pill rect is x=32..288, y=63..125 -> outer rounded corner (32,63) stays pure white (>= 235)
+    let out_off = (63 * 320 + 32) * 3;
+    let out_luma = (buf[out_off] as u32 + buf[out_off + 1] as u32 + buf[out_off + 2] as u32) / 3;
+    assert!(
+        out_luma >= 235,
+        "expected transparent rounded corner (>= 235), got {out_luma}"
+    );
+    let in_off = (75 * 320 + 46) * 3;
+    let in_luma = (buf[in_off] as u32 + buf[in_off + 1] as u32 + buf[in_off + 2] as u32) / 3;
+    assert!(
+        in_luma < 225,
+        "expected darkened glass pill interior (< 225), got {in_luma}"
+    );
+
+    // 4. Acoustic-pause clause splitting separates "开场先抛冲突" + 0.22s pause + "镜头紧跟句子语义"
+    let words = vec![
+        TimedWord {
+            text: "开场".into(),
+            start_sec: 0.0,
+            end_sec: 0.4,
+            confidence: Some(1.0),
+            is_filler: false,
+        },
+        TimedWord {
+            text: "先抛冲突".into(),
+            start_sec: 0.42,
+            end_sec: 1.2,
+            confidence: Some(1.0),
+            is_filler: false,
+        },
+        TimedWord {
+            text: "镜头".into(),
+            start_sec: 1.42,
+            end_sec: 1.85,
+            confidence: Some(1.0),
+            is_filler: false,
+        },
+        TimedWord {
+            text: "紧跟句子语义".into(),
+            start_sec: 1.86,
+            end_sec: 2.9,
+            confidence: Some(1.0),
+            is_filler: false,
+        },
+    ];
+    let segs = group_words_into_segments(&words, true);
+    assert_eq!(segs.len(), 2, "expected 2 clause segments: {segs:?}");
+    assert_eq!(segs[0].text, "开场先抛冲突");
+    assert_eq!(segs[1].text, "镜头紧跟句子语义");
+}
