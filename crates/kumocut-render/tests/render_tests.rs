@@ -11783,3 +11783,140 @@ fn v2149_baked_text_clean_night_grade_and_face_closing() {
     assert_eq!(matched[2].candidate_id, "tokyo", "{matched:?}");
     assert_eq!(matched[3].candidate_id, "fireworks", "{matched:?}");
 }
+
+#[test]
+fn v2153_eyetrace_audit_and_two_shot_framing() {
+    use kumocut_render::{
+        audit_eyetrace_framing, exact_portrait_crop_x, optimize_eyetrace_framing,
+        portrait_visible_x_range,
+    };
+    use kumocut_timeline::{FitMode, ProjectPreset, TimelineProject};
+
+    // 1. Exact portrait crop_x & visible range for a tight 16:9 -> 9:16 2-shot
+    let cx = exact_portrait_crop_x(0.254, 16.0 / 9.0, 9.0 / 16.0);
+    assert!(
+        (cx - (-0.720)).abs() < 0.02,
+        "expected exact crop_x near -0.720, got {cx}"
+    );
+    let (xl, xr) = portrait_visible_x_range(cx, 16.0 / 9.0, 9.0 / 16.0);
+    assert!(
+        xl <= 0.166 - 0.05 && xr >= 0.342 + 0.05,
+        "both faces must fit comfortably with >=0.05 margin: [{xl}..{xr}]"
+    );
+
+    // 2. Opening fast lower-band foreground obstruction + idempotent clear
+    let dir = TempDir::new().unwrap();
+    let obstr = dir.path().join("opening_block.mp4");
+    let vf = "[0:v][2:v]overlay=x='t*360':y=130:shortest=1[s0];\
+              [1:v]drawbox=x=120:y=20:w=80:h=40:color=0xE8B84A:t=fill[s1];\
+              [s0][s1]concat=n=2:v=1:a=0[v]";
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x141820:size=320x180:rate=24:duration=0.7",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x1e2836:size=320x180:rate=24:duration=4.3",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=white:size=140x45:rate=24:duration=0.7",
+                "-filter_complex",
+                vf,
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&obstr)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut proj = TimelineProject::new_with_preset("v2153_open", ProjectPreset::Landscape16x9);
+    proj.add_video_clip(
+        obstr.to_string_lossy().to_string(),
+        0.0,
+        2.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let bad = audit_eyetrace_framing(&proj).unwrap();
+    assert_eq!(bad.opening_foreground_blocks, 1, "{bad:?}");
+    assert_eq!(bad.eyetrace_score_0_100, 85, "{bad:?}");
+
+    let opt1 = optimize_eyetrace_framing(&mut proj).unwrap();
+    assert_eq!(opt1.openings_cleared, 1, "{opt1:?}");
+    assert_eq!(opt1.after_score_0_100, 100, "{opt1:?}");
+    assert!(
+        proj.video_track[0].in_sec >= 1.3,
+        "{:?}",
+        proj.video_track[0]
+    );
+    assert!(
+        ((proj.video_track[0].out_sec - proj.video_track[0].in_sec) - 2.0).abs() < 0.02,
+        "{:?}",
+        proj.video_track[0]
+    );
+    let opt2 = optimize_eyetrace_framing(&mut proj).unwrap();
+    assert_eq!(opt2.clips_optimized, 0, "{opt2:?}");
+
+    // 3. Hard-cut eyetrace_whiplash detection
+    let left_p = dir.path().join("left_pillar.mp4");
+    let right_p = dir.path().join("right_pillar.mp4");
+    for (p, x) in [(&left_p, 8), (&right_p, 272)] {
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=0x101418:size=320x180:rate=24:duration=1.2",
+                    "-vf",
+                    &format!("drawbox=x={x}:y=10:w=40:h=160:color=white:t=fill"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-y",
+                ])
+                .arg(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mut wproj = TimelineProject::new_with_preset("v2153_whip", ProjectPreset::Landscape16x9);
+    for p in [&left_p, &right_p] {
+        wproj
+            .add_video_clip(
+                p.to_string_lossy().to_string(),
+                0.0,
+                1.2,
+                0.0,
+                true,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    let whip = audit_eyetrace_framing(&wproj).unwrap();
+    assert_eq!(whip.eyetrace_jumps, 1, "{whip:?}");
+}

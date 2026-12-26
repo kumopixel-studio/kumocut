@@ -7260,3 +7260,243 @@ pub fn clean_baked_text_windows(
         items,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EyeTraceOptItem {
+    pub clip_id: String,
+    pub action: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EyeTraceOptReport {
+    pub clips_scanned: usize,
+    pub clips_optimized: usize,
+    pub two_shots_reframed: usize,
+    pub openings_cleared: usize,
+    pub before_score_0_100: u32,
+    pub after_score_0_100: u32,
+    pub items: Vec<EyeTraceOptItem>,
+}
+
+/// Idempotently frames portrait 2-shots to keep both prominent faces unclipped via exact
+/// aspect-aware `crop_x` math and slips opening clips off fast lower-band foreground obstructions.
+pub fn optimize_eyetrace_framing(
+    project: &mut TimelineProject,
+) -> Result<EyeTraceOptReport, RenderError> {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let r3 = |v: f32| (v * 1000.0).round() / 1000.0;
+    let before = crate::audit::audit_eyetrace_framing(project)?;
+    let before_score_0_100 = before.eyetrace_score_0_100;
+    if before.issues.is_empty()
+        || (project.markers.iter().any(|m| m.author == "eyetrace-opt") && before_score_0_100 == 100)
+    {
+        return Ok(EyeTraceOptReport {
+            clips_scanned: before.clips_checked,
+            clips_optimized: 0,
+            two_shots_reframed: 0,
+            openings_cleared: 0,
+            before_score_0_100,
+            after_score_0_100: before_score_0_100,
+            items: Vec::new(),
+        });
+    }
+
+    let can_ar = (project.canvas.width.max(1) as f32) / (project.canvas.height.max(1) as f32);
+    let can_ar_f64 = can_ar as f64;
+    let face_edge_ids: std::collections::HashSet<String> = before
+        .issues
+        .iter()
+        .filter(|i| i.code == "face_edge_clipped")
+        .map(|i| i.clip_id.clone())
+        .collect();
+    let clear_opening = before
+        .issues
+        .iter()
+        .any(|i| i.code == "opening_foreground_obstruction");
+
+    let mut clips_optimized = 0_usize;
+    let mut two_shots_reframed = 0_usize;
+    let mut openings_cleared = 0_usize;
+    let mut items = Vec::new();
+
+    // 1. Dual-face 2-shot reframing with exact aspect-aware crop_x
+    for clip in &mut project.video_track {
+        if !face_edge_ids.contains(&clip.id) {
+            continue;
+        }
+        let sp = Path::new(&clip.source);
+        if !sp.exists() {
+            continue;
+        }
+        let src_ar = probe_media(sp)
+            .ok()
+            .and_then(|info| Some((info.width?.max(1) as f32) / (info.height?.max(1) as f32)))
+            .unwrap_or(can_ar);
+        if src_ar <= can_ar + 0.05 {
+            continue;
+        }
+        let vis_w = (can_ar / src_ar).clamp(0.15, 0.99);
+        let Ok(frames) =
+            crate::face::detect_faces_in_clip(sp, clip.in_sec, clip.out_sec, 2.0, None)
+        else {
+            continue;
+        };
+        if frames.is_empty() {
+            continue;
+        }
+
+        let mut samples: Vec<(f64, f32)> = Vec::with_capacity(frames.len());
+        let mut last_cx = clip.crop_x;
+        for fr in &frames {
+            let cx = if let Some((_, _, mid_x)) =
+                crate::reframe::prominent_two_shot_union(&fr.faces, vis_w * 0.85)
+            {
+                crate::reframe::exact_portrait_crop_x(mid_x, src_ar, can_ar)
+            } else if let Some(best) = fr.faces.iter().max_by(|a, b| {
+                let area_a = (a.bbox_norm[2] - a.bbox_norm[0]).max(0.0)
+                    * (a.bbox_norm[3] - a.bbox_norm[1]).max(0.0);
+                let area_b = (b.bbox_norm[2] - b.bbox_norm[0]).max(0.0)
+                    * (b.bbox_norm[3] - b.bbox_norm[1]).max(0.0);
+                let sa = a.score + a.mouth_motion * 1.5 + area_a.sqrt();
+                let sb = b.score + b.mouth_motion * 1.5 + area_b.sqrt();
+                sa.total_cmp(&sb)
+            }) {
+                let fcx = (best.bbox_norm[0] + best.bbox_norm[2]) * 0.5;
+                crate::reframe::exact_portrait_crop_x(fcx, src_ar, can_ar)
+            } else {
+                last_cx
+            };
+            last_cx = cx;
+            samples.push((fr.time_sec, r3(cx)));
+        }
+
+        let mean_cx = r3(samples.iter().map(|s| s.1).sum::<f32>() / samples.len() as f32);
+        clip.crop_x = mean_cx;
+        clip.keyframes
+            .retain(|k| k.property != KeyframeProperty::CropX);
+
+        let mut kfs: Vec<Keyframe> = vec![Keyframe {
+            time_sec: samples[0].0,
+            property: KeyframeProperty::CropX,
+            value: samples[0].1 as f64,
+            easing: EasingKind::EaseInOut,
+        }];
+        let mut prev_v = samples[0].1;
+        for &(t, v) in samples.iter().skip(1) {
+            if (v - prev_v).abs() >= 0.06 {
+                let is_snap = (v - prev_v).abs() > 0.35;
+                if is_snap && t - kfs.last().unwrap().time_sec > 0.06 {
+                    kfs.push(Keyframe {
+                        time_sec: ((t - 0.033) * 1000.0).round() / 1000.0,
+                        property: KeyframeProperty::CropX,
+                        value: prev_v as f64,
+                        easing: EasingKind::Linear,
+                    });
+                }
+                kfs.push(Keyframe {
+                    time_sec: t,
+                    property: KeyframeProperty::CropX,
+                    value: v as f64,
+                    easing: if is_snap {
+                        EasingKind::Linear
+                    } else {
+                        EasingKind::EaseInOut
+                    },
+                });
+                prev_v = v;
+            }
+        }
+        if kfs.len() >= 2 {
+            let last_s = samples.last().copied().unwrap();
+            if (last_s.0 - kfs.last().unwrap().time_sec).abs() > 0.05 {
+                kfs.push(Keyframe {
+                    time_sec: last_s.0,
+                    property: KeyframeProperty::CropX,
+                    value: last_s.1 as f64,
+                    easing: EasingKind::EaseInOut,
+                });
+            }
+            clip.keyframes.extend(kfs);
+        }
+
+        two_shots_reframed += 1;
+        clips_optimized += 1;
+        items.push(EyeTraceOptItem {
+            clip_id: clip.id.clone(),
+            action: "two_shot_reframe".to_string(),
+            detail: format!("exact crop_x={mean_cx:.3}"),
+        });
+    }
+
+    // 2. Clear opening fast-moving foreground obstruction (zero drift, non-overlapping)
+    if clear_opening && !project.video_track.is_empty() {
+        let clip_id = project.video_track[0].id.clone();
+        let src = project.video_track[0].source.clone();
+        let old_in = project.video_track[0].in_sec;
+        let old_out = project.video_track[0].out_sec;
+        let dur = (old_out - old_in).max(0.1);
+        let sp = Path::new(&src);
+        if let Ok(info) = probe_media(sp) {
+            let media_dur = info.duration_sec;
+            let other_windows: Vec<(f64, f64)> = project
+                .video_track
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| *i != 0 && c.source == src)
+                .map(|(_, c)| (c.in_sec, c.out_sec))
+                .collect();
+            for offset in [1.4_f64, 1.8, 2.2, 2.6, 3.0] {
+                let cs = r2(old_in + offset);
+                let ce = r2(cs + dur);
+                if ce > media_dur - 0.05 {
+                    continue;
+                }
+                if other_windows
+                    .iter()
+                    .any(|&(os, oe)| !(ce + 0.25 <= os || cs >= oe + 0.25))
+                {
+                    continue;
+                }
+                if crate::audit::has_opening_foreground_obstruction(sp, cs, ce) {
+                    continue;
+                }
+                if crate::audit::clip_has_baked_text(sp, cs, ce, 3).is_some() {
+                    continue;
+                }
+                project.video_track[0].in_sec = cs;
+                project.video_track[0].out_sec = ce;
+                let _ = recenter_portrait_cover_clip(&mut project.video_track[0], can_ar_f64);
+                openings_cleared += 1;
+                clips_optimized += 1;
+                items.push(EyeTraceOptItem {
+                    clip_id: clip_id.clone(),
+                    action: "clear_opening_obstruction".to_string(),
+                    detail: format!("[{old_in:.2}..{old_out:.2}] -> [{cs:.2}..{ce:.2}]"),
+                });
+                break;
+            }
+        }
+    }
+
+    if clips_optimized > 0 && !project.markers.iter().any(|m| m.author == "eyetrace-opt") {
+        let _ = project.add_marker(
+            0.0,
+            "EyeTrace Optimize".to_string(),
+            Some("#38BDF8".to_string()),
+            "eyetrace-opt",
+            Some(format!("optimized {clips_optimized} clip(s)")),
+        );
+    }
+
+    let after_score_0_100 = crate::audit::audit_eyetrace_framing(project)?.eyetrace_score_0_100;
+    Ok(EyeTraceOptReport {
+        clips_scanned: before.clips_checked,
+        clips_optimized,
+        two_shots_reframed,
+        openings_cleared,
+        before_score_0_100,
+        after_score_0_100,
+        items,
+    })
+}

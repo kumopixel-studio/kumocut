@@ -3398,3 +3398,255 @@ pub fn audit_baked_text_collisions(
         suggestions,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EyeTraceIssue {
+    pub clip_id: String,
+    pub code: String,
+    pub time_sec: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EyeTraceAuditReport {
+    pub clips_checked: usize,
+    pub face_edge_clips: usize,
+    pub opening_foreground_blocks: usize,
+    pub eyetrace_jumps: usize,
+    pub eyetrace_score_0_100: u32,
+    pub issues: Vec<EyeTraceIssue>,
+    pub suggestions: Vec<String>,
+}
+
+fn eval_clip_crop_x(clip: &kumocut_timeline::VideoClip, local_t: f64) -> f32 {
+    let mut kfs: Vec<(f64, f32)> = clip
+        .keyframes
+        .iter()
+        .filter(|k| k.property == KeyframeProperty::CropX)
+        .map(|k| (k.time_sec, k.value as f32))
+        .collect();
+    if kfs.is_empty() {
+        return clip.crop_x;
+    }
+    kfs.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if local_t <= kfs[0].0 {
+        return kfs[0].1;
+    }
+    for win in kfs.windows(2) {
+        if local_t <= win[1].0 {
+            let span = (win[1].0 - win[0].0).max(1e-6);
+            let frac = ((local_t - win[0].0) / span).clamp(0.0, 1.0) as f32;
+            return win[0].1 + (win[1].1 - win[0].1) * frac;
+        }
+    }
+    kfs.last().map(|x| x.1).unwrap_or(clip.crop_x)
+}
+
+fn band_mean_abs_luma_diff(a: &[u8], b: &[u8], w: u32, y0: u32, y1: u32) -> f64 {
+    let mut sum = 0.0_f64;
+    let mut cnt = 0_u64;
+    let pa = a.as_chunks::<4>().0;
+    let pb = b.as_chunks::<4>().0;
+    let wu = w as usize;
+    for y in (y0 as usize)..(y1 as usize) {
+        let row = y * wu;
+        for x in 0..wu {
+            let i = row + x;
+            if i < pa.len() && i < pb.len() {
+                let la =
+                    0.299 * pa[i][0] as f64 + 0.587 * pa[i][1] as f64 + 0.114 * pa[i][2] as f64;
+                let lb =
+                    0.299 * pb[i][0] as f64 + 0.587 * pb[i][1] as f64 + 0.114 * pb[i][2] as f64;
+                sum += (la - lb).abs();
+                cnt += 1;
+            }
+        }
+    }
+    if cnt == 0 { 0.0 } else { sum / cnt as f64 }
+}
+
+/// Checks whether a clip window opens with a fast-sweeping bottom-band foreground obstruction
+/// (e.g. passing sedan/pedestrian hood crossing the opening 0.5s).
+pub(crate) fn has_opening_foreground_obstruction(path: &Path, in_sec: f64, out_sec: f64) -> bool {
+    let dur = out_sec - in_sec;
+    if dur < 1.5 || !path.exists() {
+        return false;
+    }
+    let t0 = in_sec + 0.10;
+    let t1 = in_sec + 0.50;
+    let t2 = in_sec + dur * 0.60;
+    let t3 = in_sec + dur * 0.85;
+    let (Ok(f0), Ok(f1), Ok(f2), Ok(f3)) = (
+        crate::storyboard::extract_scaled_rgba_frame(path, t0, 160, 90),
+        crate::storyboard::extract_scaled_rgba_frame(path, t1, 160, 90),
+        crate::storyboard::extract_scaled_rgba_frame(path, t2, 160, 90),
+        crate::storyboard::extract_scaled_rgba_frame(path, t3, 160, 90),
+    ) else {
+        return false;
+    };
+    let bot_open = band_mean_abs_luma_diff(&f0, &f1, 160, 65, 90);
+    let mid_open = band_mean_abs_luma_diff(&f0, &f1, 160, 18, 61);
+    let bot_body = band_mean_abs_luma_diff(&f2, &f3, 160, 65, 90);
+    bot_open >= 22.0 && bot_open > mid_open * 2.4 && bot_open > bot_body * 2.0
+}
+
+/// Audits portrait 2-shot edge clipping, opening foreground obstructions, and hard-cut eye-trace whiplash.
+pub fn audit_eyetrace_framing(
+    project: &TimelineProject,
+) -> Result<EyeTraceAuditReport, RenderError> {
+    let can_ar = (project.canvas.width.max(1) as f32) / (project.canvas.height.max(1) as f32);
+    let is_portrait = project.canvas.height > project.canvas.width;
+    let has_yunet = crate::face::default_face_model_path().exists();
+    let insp = project.inspect().video_clips;
+
+    let mut clips_checked = 0_usize;
+    let mut face_edge_clips = 0_usize;
+    let mut opening_foreground_blocks = 0_usize;
+    let mut eyetrace_jumps = 0_usize;
+    let mut issues = Vec::new();
+    let mut suggestions = Vec::new();
+    let mut focal_pairs: Vec<(usize, String, f64, f32, f32)> = Vec::new(); // (idx, id, end_ts, cx_in, cx_out)
+
+    for (idx, clip) in project.video_track.iter().enumerate() {
+        let dur = clip.out_sec - clip.in_sec;
+        let path = Path::new(&clip.source);
+        if crate::render::is_still_image_path(&clip.source) || !path.exists() || dur < 0.4 {
+            continue;
+        }
+        clips_checked += 1;
+        let (ts, te) = insp
+            .get(idx)
+            .map(|c| (c.timeline_start_sec, c.timeline_end_sec))
+            .unwrap_or((0.0, dur));
+        let src_ar = probe_media(path)
+            .ok()
+            .and_then(|info| Some((info.width?.max(1) as f32) / (info.height?.max(1) as f32)))
+            .unwrap_or(can_ar);
+
+        // 1. Portrait 2-shot face edge clipping
+        if is_portrait
+            && clip.fit_mode == kumocut_timeline::FitMode::Cover
+            && dur >= 0.6
+            && src_ar > can_ar + 0.15
+            && has_yunet
+            && let Ok(frames) =
+                crate::face::detect_faces_in_clip(path, clip.in_sec, clip.out_sec, 1.0, None)
+        {
+            let vis_w = (can_ar / src_ar).clamp(0.15, 0.99);
+            let mut clipped = false;
+            for fr in &frames {
+                if let Some((min_x1, max_x2, _)) =
+                    crate::reframe::prominent_two_shot_union(&fr.faces, vis_w * 0.85)
+                {
+                    let cx = eval_clip_crop_x(clip, fr.time_sec);
+                    let (xl, xr) = crate::reframe::portrait_visible_x_range(cx, src_ar, can_ar);
+                    if min_x1 < xl + 0.015 || max_x2 > xr - 0.015 {
+                        clipped = true;
+                        break;
+                    }
+                }
+            }
+            if clipped {
+                face_edge_clips += 1;
+                issues.push(EyeTraceIssue {
+                    clip_id: clip.id.clone(),
+                    code: "face_edge_clipped".to_string(),
+                    time_sec: round2(ts),
+                    message: format!(
+                        "Portrait 2-shot '{}' clips or crowds a prominent face near crop edge",
+                        clip.id
+                    ),
+                });
+            }
+        }
+
+        // 2. Opening foreground obstruction
+        if idx == 0 && has_opening_foreground_obstruction(path, clip.in_sec, clip.out_sec) {
+            opening_foreground_blocks += 1;
+            issues.push(EyeTraceIssue {
+                clip_id: clip.id.clone(),
+                code: "opening_foreground_obstruction".to_string(),
+                time_sec: 0.0,
+                message: format!(
+                    "Opening clip '{}' has fast-moving foreground obstruction in lower band",
+                    clip.id
+                ),
+            });
+        }
+
+        // 3. Focal horizontal entry/exit estimates for hard-cut eye-trace whiplash
+        let map_fx = |raw_fx: f32, local_t: f64| -> f32 {
+            if is_portrait
+                && clip.fit_mode == kumocut_timeline::FitMode::Cover
+                && src_ar > can_ar + 0.15
+            {
+                let cx = eval_clip_crop_x(clip, local_t);
+                let (xl, xr) = crate::reframe::portrait_visible_x_range(cx, src_ar, can_ar);
+                ((raw_fx - xl) / (xr - xl).max(0.05)).clamp(0.0, 1.0)
+            } else {
+                raw_fx
+            }
+        };
+        let t_in = (clip.in_sec + 0.15).min(clip.out_sec - 0.05);
+        let t_out = (clip.out_sec - 0.15).max(clip.in_sec + 0.05);
+        if let (Ok(fi), Ok(fo)) = (
+            crate::storyboard::extract_scaled_rgba_frame(path, t_in, 160, 90),
+            crate::storyboard::extract_scaled_rgba_frame(path, t_out, 160, 90),
+        ) {
+            let (fx_in, _) = crate::social::estimate_focal_center(&fi, 160, 90);
+            let (fx_out, _) = crate::social::estimate_focal_center(&fo, 160, 90);
+            focal_pairs.push((
+                idx,
+                clip.id.clone(),
+                te,
+                map_fx(fx_in as f32, t_in - clip.in_sec),
+                map_fx(fx_out as f32, t_out - clip.in_sec),
+            ));
+        }
+    }
+
+    for pair in focal_pairs.windows(2) {
+        let (a_idx, ref a_id, a_end, _, a_out_x) = pair[0];
+        let (b_idx, ref b_id, _, b_in_x, _) = pair[1];
+        if b_idx != a_idx + 1 {
+            continue;
+        }
+        let has_tr = project
+            .transitions
+            .iter()
+            .any(|t| t.after_clip_index == a_idx);
+        if !has_tr && (b_in_x - a_out_x).abs() > 0.62 {
+            eyetrace_jumps += 1;
+            issues.push(EyeTraceIssue {
+                clip_id: b_id.clone(),
+                code: "eyetrace_whiplash".to_string(),
+                time_sec: round2(a_end),
+                message: format!(
+                    "Hard cut '{a_id}' (x={a_out_x:.2}) -> '{b_id}' (x={b_in_x:.2}) causes sharp horizontal eye-trace jump"
+                ),
+            });
+        }
+    }
+
+    let eyetrace_score_0_100 = 100u32.saturating_sub(
+        (face_edge_clips as u32) * 15
+            + (opening_foreground_blocks as u32) * 15
+            + (eyetrace_jumps as u32) * 10,
+    );
+    if eyetrace_score_0_100 < 100 {
+        suggestions.push(
+            "Run `timeline optimize-eyetrace` to frame 2-shots cleanly and clear opening foreground obstructions."
+                .to_string(),
+        );
+    }
+
+    Ok(EyeTraceAuditReport {
+        clips_checked,
+        face_edge_clips,
+        opening_foreground_blocks,
+        eyetrace_jumps,
+        eyetrace_score_0_100,
+        issues,
+        suggestions,
+    })
+}

@@ -551,6 +551,62 @@ fn apply_leading_and_bleed_guards(raw_samples: &mut [SubjectSample], in_sec: f64
     }
 }
 
+/// Maps a normalized horizontal subject center (`0.0..=1.0`) to the exact FFmpeg `crop_x`
+/// (`-1.0..=1.0`) matching `x_left = (1 - vis_w) * 0.5 * (1 + crop_x)` in `render.rs`.
+pub fn exact_portrait_crop_x(target_cx: f32, src_ar: f32, can_ar: f32) -> f32 {
+    if src_ar <= can_ar + 0.01 {
+        return 0.0;
+    }
+    let vis_w = (can_ar / src_ar).clamp(0.15, 0.99);
+    (((target_cx - vis_w * 0.5) / (1.0 - vis_w)) * 2.0 - 1.0).clamp(-1.0, 1.0)
+}
+
+/// Returns the visible normalized `[x_left, x_right]` span of a `Cover` crop window.
+pub fn portrait_visible_x_range(crop_x: f32, src_ar: f32, can_ar: f32) -> (f32, f32) {
+    if src_ar <= can_ar + 0.01 {
+        return (0.0, 1.0);
+    }
+    let vis_w = (can_ar / src_ar).clamp(0.15, 0.99);
+    let x_left = (1.0 - vis_w) * 0.5 * (1.0 + crop_x.clamp(-1.0, 1.0));
+    (x_left, (x_left + vis_w).min(1.0))
+}
+
+/// Detects a tight two-shot of two prominent faces whose horizontal union fits inside `max_span`.
+/// Returns `Some((min_x1, max_x2, mid_x))` when both faces can be framed together without clipping.
+pub(crate) fn prominent_two_shot_union(
+    faces: &[DetectedFace],
+    max_span: f32,
+) -> Option<(f32, f32, f32)> {
+    let area = |f: &DetectedFace| {
+        (f.bbox_norm[2] - f.bbox_norm[0]).max(0.0) * (f.bbox_norm[3] - f.bbox_norm[1]).max(0.0)
+    };
+    let max_area = faces.iter().map(area).fold(0.0_f32, f32::max);
+    if max_area <= 1e-5 {
+        return None;
+    }
+    let mut prom: Vec<&DetectedFace> = faces
+        .iter()
+        .filter(|f| f.score >= 0.72 && area(f) >= max_area * 0.35)
+        .collect();
+    if prom.len() < 2 {
+        return None;
+    }
+    prom.sort_by(|a, b| {
+        let sa = a.score + area(a).sqrt();
+        let sb = b.score + area(b).sqrt();
+        sb.total_cmp(&sa)
+    });
+    let a = prom[0];
+    let b = prom[1];
+    let min_x1 = a.bbox_norm[0].min(b.bbox_norm[0]);
+    let max_x2 = a.bbox_norm[2].max(b.bbox_norm[2]);
+    if max_x2 - min_x1 <= max_span {
+        Some((min_x1, max_x2, (min_x1 + max_x2) * 0.5))
+    } else {
+        None
+    }
+}
+
 /// Returns timestamps where a detected face overlaps the bottom subtitle safe band (`y2 > 0.78`).
 pub fn find_face_subtitle_overlaps(frames: &[FrameFaces]) -> Vec<f64> {
     let mut hits = Vec::new();

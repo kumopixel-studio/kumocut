@@ -2870,6 +2870,41 @@ pub fn director_master_finish(
         steps_applied.push("upgraded closing hero shot".to_string());
     }
 
+    // 3.26. Optimize portrait 2-shot dual-face framing & clear opening obstructions (gate-monotonic)
+    if matches!(
+        genre,
+        DirectorGenre::Documentary
+            | DirectorGenre::Vlog
+            | DirectorGenre::ExploreVlog
+            | DirectorGenre::Explainer
+            | DirectorGenre::KnowledgeTalk
+            | DirectorGenre::PodcastClip
+            | DirectorGenre::ShortDrama
+    ) && !project.video_track.is_empty()
+    {
+        let saved_track = project.video_track.clone();
+        let saved_markers = project.markers.clone();
+        let pre_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+            .map(|g| g.score_0_100)
+            .unwrap_or(100);
+        if let Ok(et) = crate::social::optimize_eyetrace_framing(project)
+            && et.clips_optimized > 0
+        {
+            let post_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+                .map(|g| g.score_0_100)
+                .unwrap_or(pre_gate);
+            if post_gate >= pre_gate {
+                steps_applied.push(format!(
+                    "optimized eyetrace/2-shot framing ({} clip(s), {}->{})",
+                    et.clips_optimized, et.before_score_0_100, et.after_score_0_100
+                ));
+            } else {
+                project.video_track = saved_track;
+                project.markers = saved_markers;
+            }
+        }
+    }
+
     // 3.28. Slip clip handles off burned-in subtitles / lower-third chyrons (zero drift, gate-monotonic)
     if matches!(
         genre,
