@@ -3431,3 +3431,96 @@ fn v2111_http_sync_broll_and_chapter_cards() {
     assert_eq!(crep["report"]["chapter_bars_written"], 3, "{crep}");
     assert_eq!(crep["report"]["progress_bar_added"], true, "{crep}");
 }
+
+#[test]
+fn v2115_http_story_coherence_and_end_card() {
+    let dir = TempDir::new().unwrap();
+    let train = dir.path().join("tokyo_yamanote.mp4");
+    let ocean = dir.path().join("ocean_waves.mp4");
+    for (p, col) in [(&train, "0x336699"), (&ocean, "0x114466")] {
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=320x180:r=24:d=4.0"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let project_path = dir.path().join("v2115_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2115_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    for p in [&ocean, &train] {
+        project
+            .add_video_clip(
+                p.to_string_lossy().to_string(),
+                0.0,
+                3.0,
+                0.0,
+                true,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    project
+        .add_subtitle(
+            0.0,
+            3.0,
+            "清晨抵达东京山手线",
+            kumocut_timeline::SubtitleStyle::Cinema,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    project
+        .add_subtitle(
+            3.0,
+            6.0,
+            "午后听着海岸线涨潮",
+            kumocut_timeline::SubtitleStyle::Cinema,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (sc1, srep1) = http_request(&base, "POST", "/audit/story", Some("{}"));
+    assert_eq!(sc1, 200, "{srep1}");
+    assert_eq!(srep1["report"]["mismatches"].as_array().unwrap().len(), 2);
+    http_request(&base, "POST", "/director/sync-broll", Some("{}"));
+    let (sc2, srep2) = http_request(&base, "POST", "/audit/story", Some("{}"));
+    assert_eq!(sc2, 200);
+    assert_eq!(srep2["report"]["story_score_0_100"], 100, "{srep2}");
+
+    let (ec1, erep1) = http_request(
+        &base,
+        "POST",
+        "/director/end-card",
+        Some(&json!({ "headline": "记录每一次出发", "duration_sec": 2.2 }).to_string()),
+    );
+    assert_eq!(ec1, 200, "{erep1}");
+    assert_eq!(erep1["report"]["fade_out_added"], true, "{erep1}");
+    let (ec2, erep2) = http_request(
+        &base,
+        "POST",
+        "/director/end-card",
+        Some(&json!({ "headline": "再出发", "duration_sec": 2.0 }).to_string()),
+    );
+    assert_eq!(ec2, 200);
+    assert_eq!(erep2["report"]["replaced_existing"], true, "{erep2}");
+}

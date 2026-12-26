@@ -67,6 +67,8 @@
     btnDeliveryPack: document.getElementById("btn-delivery-pack"),
     btnSyncBroll: document.getElementById("btn-sync-broll"),
     btnChapterCards: document.getElementById("btn-chapter-cards"),
+    btnAuditStory: document.getElementById("btn-audit-story"),
+    btnEndCard: document.getElementById("btn-end-card"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2396,6 +2398,44 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`多幕章节条失败：${err}`, "error"); }
       finally { els.btnChapterCards.disabled = false; }
+    });
+
+    els.btnAuditStory?.addEventListener("click", async () => {
+      els.btnAuditStory.disabled = true;
+      showToast("正在体检口播/字幕与画面的语义一致性…");
+      try {
+        const res = await rpc("audit_story", "POST", "/audit/story", {});
+        const r = res?.report || {};
+        const msg = `语义一致性：${r.story_score_0_100 ?? 0}/100 · 命中 ${r.matched_clauses ?? 0}/${r.clauses_with_visual_cue ?? 0} · 错位 ${(r.mismatches || []).length}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.mismatches || []).length === 0 ? "ok" : "warn");
+      } catch (err) { showToast(`图文语义一致性体检失败：${err}`, "error"); }
+      finally { els.btnAuditStory.disabled = false; }
+    });
+
+    els.btnEndCard?.addEventListener("click", async () => {
+      els.btnEndCard.disabled = true;
+      showToast("正在添加电影呼吸片尾落版与音乐收尾…");
+      try {
+        const headline = els.dirQuote?.value?.trim() || "记录每一次出发";
+        const res = await rpc("end_card", "POST", "/director/end-card", {
+          headline,
+          duration_sec: 2.4,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `片尾落版已添加：${r.headline ?? headline} [${Number(r.start_sec ?? 0).toFixed(2)}..${Number(r.end_sec ?? 0).toFixed(2)}s]`;
+        if (els.mixStatus) {
+          els.mixStatus.textContent = msg;
+          els.mixStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`电影片尾落版失败：${err}`, "error"); }
+      finally { els.btnEndCard.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {
