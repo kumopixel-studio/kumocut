@@ -7041,3 +7041,86 @@ fn v2061_handle_dissolves_act_chapters_and_baked_text() {
     assert!(baked_rep.likely_has_baked_text, "baked_rep={baked_rep:?}");
     assert_eq!(baked_rep.dominant_zone.as_deref(), Some("lower_left"));
 }
+
+#[test]
+fn v2062_align_cuts_to_speech_and_idempotency() {
+    use kumocut_render::{align_cuts_to_speech, evaluate_quality_gate};
+    use kumocut_timeline::{
+        FitMode, ProjectPreset, SubtitlePosition, SubtitleStyle, TimelineProject,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let c1 = tmp.path().join("sp1.mp4");
+    let c2 = tmp.path().join("sp2.mp4");
+    for (p, col) in [(&c1, "0x1d2633"), (&c2, "0x243140")] {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={col}:size=480x270:rate=24:duration=8.0"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    }
+
+    let mut proj = TimelineProject::new_with_preset("align_t", ProjectPreset::Landscape16x9);
+    proj.add_video_clip(
+        c1.to_string_lossy().to_string(),
+        0.0,
+        3.6,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_video_clip(
+        c2.to_string_lossy().to_string(),
+        1.5,
+        6.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_subtitle(
+        0.3,
+        4.2,
+        "First complete sentence.",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    proj.add_subtitle(
+        4.6,
+        7.5,
+        "Second sentence.",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+
+    let rep1 = align_cuts_to_speech(&mut proj, 1.4).unwrap();
+    assert_eq!(rep1.aligned_count, 1, "{rep1:?}");
+    let new_cut = proj.inspect().video_clips[1].timeline_start_sec;
+    assert!(
+        (new_cut - 4.26).abs() <= 0.12,
+        "expected cut near 4.26s, got {new_cut:.3}s ({rep1:?})"
+    );
+    assert!(
+        (proj.total_duration_sec() - 8.10).abs() <= 0.05,
+        "expected invariant total duration 8.10s, got {:.3}s",
+        proj.total_duration_sec()
+    );
+    let gate = evaluate_quality_gate(&proj, None, 0).unwrap();
+    assert_eq!(gate.score_0_100, 100, "gate={gate:?}");
+
+    let rep2 = align_cuts_to_speech(&mut proj, 1.4).unwrap();
+    assert_eq!(rep2.aligned_count, 0, "{rep2:?}");
+    assert!(rep2.skipped_already_aligned >= 1, "{rep2:?}");
+}

@@ -20,25 +20,25 @@ use kumocut_render::{
     FfmpegWhisperBackend, GifExportOptions, IngestOptions, MockAsrBackend,
     OpenAiWhisperHttpBackend, ProviderRegistry, RenderBackend, RenderOptions, TextEditOptions,
     ThumbnailLayout, TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
-    analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_brand_kit,
-    apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions, apply_text_edits,
-    apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
-    auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters, auto_grade_project,
-    auto_punch_in_project, auto_reframe_project, auto_sfx_project, build_editable_transcript,
-    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    compare_media_shots, detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
-    detect_scene_cuts, detect_silence_gaps, director_auto_edit, director_polish,
-    director_review_pack, download_face_model, download_whisper_model,
-    duck_clip_ambience_for_voiceover, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
-    export_animated_preview, export_documentary_bundle, export_multi_aspect,
-    export_project_storyboard, extract_viral_shorts, generate_contact_sheet,
-    generate_project_proxies, ingest_media, match_broll_to_script, plan_documentary_gaps,
-    probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
-    probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
-    resolve_vector_overlay_collisions, select_best_clip_segment, snap_range_to_cuts,
-    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
-    try_auto_transcribe_for_shorts, whisper_model_path,
+    align_cuts_to_speech, analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
+    apply_brand_kit, apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions,
+    apply_text_edits, apply_transcript_to_project, audit_audio, audit_cut_continuity,
+    audit_documentary, auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters,
+    auto_grade_project, auto_punch_in_project, auto_reframe_project, auto_sfx_project,
+    build_editable_transcript, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, compare_media_shots, detect_available_hw_encoders,
+    detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
+    detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
+    download_face_model, download_whisper_model, duck_clip_ambience_for_voiceover,
+    enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate, export_animated_preview,
+    export_documentary_bundle, export_multi_aspect, export_project_storyboard,
+    extract_viral_shorts, generate_contact_sheet, generate_project_proxies, ingest_media,
+    match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
+    probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
+    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
+    render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
+    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1881,6 +1881,14 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             })?;
             Ok(serde_json::to_value(report)?)
         }
+        "timeline_align_cuts_to_speech" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let max_shift_sec = opt_f64(args, "max_shift_sec").unwrap_or(1.4);
+            let (report, _) = mutate_project(proj_path, |p| {
+                align_cuts_to_speech(p, max_shift_sec).map_err(Into::into)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
         "timeline_apply_look" => {
             let proj_path = Path::new(req_str(args, "project")?);
             let genre: DirectorGenre = opt_str(args, "genre")
@@ -2602,6 +2610,13 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
         "media_probe_visual_profile" => {
             let media = Path::new(req_str(args, "media")?);
             Ok(serde_json::to_value(probe_media_visual_profile(media)?)?)
+        }
+        "media_detect_baked_text" => {
+            let media = Path::new(req_str(args, "media")?);
+            let samples = opt_f64(args, "samples").unwrap_or(4.0).clamp(2.0, 8.0) as usize;
+            Ok(serde_json::to_value(detect_media_baked_text(
+                media, samples,
+            )?)?)
         }
         "director_extract_shorts" => {
             let media = Path::new(req_str(args, "media")?);
@@ -3785,6 +3800,18 @@ fn tool_definitions() -> Value {
             }
         }),
         json!({
+            "name": "timeline_align_cuts_to_speech",
+            "description": "Gently nudge internal video cut points onto nearby sentence-end or speech-pause boundaries from subtitle_track, symmetrically slipping handles when headroom allows.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "max_shift_sec": { "type": "number" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
             "name": "timeline_apply_look",
             "description": "Apply a restrained genre-appropriate CinemaStyleConfig (and optional matching CC0 .cube LUT from lut_dir).",
             "inputSchema": {
@@ -4394,11 +4421,23 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "media_probe_visual_profile",
-            "description": "One-shot visual pre-flight profile returning framing bars, aspect ratio, luma/lighting mood, camera stability, face presence, and recommended fit/look.",
+            "description": "One-shot visual pre-flight profile returning framing bars, aspect ratio, luma/lighting mood, camera stability, face presence, baked-text flags, and recommended fit/look.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "media": { "type": "string" }
+                },
+                "required": ["media"]
+            }
+        }),
+        json!({
+            "name": "media_detect_baked_text",
+            "description": "Sample lower-third zones across a video to detect burned-in subtitles or chyron badges before editing.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "string" },
+                    "samples": { "type": "integer" }
                 },
                 "required": ["media"]
             }

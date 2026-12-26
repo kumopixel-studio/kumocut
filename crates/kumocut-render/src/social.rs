@@ -515,6 +515,197 @@ pub fn duck_clip_ambience_for_voiceover(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeechCutAdjustment {
+    pub clip_index: usize,
+    pub clip_id: String,
+    pub old_cut_sec: f64,
+    pub new_cut_sec: f64,
+    pub shift_sec: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeechCutAlignReport {
+    pub candidate_pauses: usize,
+    pub aligned_count: usize,
+    pub skipped_already_aligned: usize,
+    pub adjustments: Vec<SpeechCutAdjustment>,
+}
+
+/// Gently nudges internal video cut points onto nearby sentence-end or speech-pause boundaries
+/// derived from `subtitle_track`, symmetrically slipping `(clip_a.out_sec, clip_b.in_sec)`
+/// when handle headroom allows so total timeline duration stays locked.
+pub fn align_cuts_to_speech(
+    project: &mut TimelineProject,
+    max_shift_sec: f64,
+) -> Result<SpeechCutAlignReport, RenderError> {
+    let mut subs: Vec<_> = project.subtitle_track.iter().collect();
+    subs.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+
+    let mut primary = Vec::new();
+    let mut secondary = Vec::new();
+    for (idx, sub) in subs.iter().enumerate() {
+        let trimmed = sub.text.trim();
+        let is_sent_end = trimmed.ends_with(['。', '！', '？', '.', '!', '?']);
+        let gap_next = subs
+            .get(idx + 1)
+            .map(|n| n.start_sec - sub.end_sec)
+            .unwrap_or(1.0);
+        if is_sent_end || gap_next >= 0.28 {
+            primary.push(sub.end_sec + 0.06);
+        } else {
+            secondary.push(sub.end_sec + 0.04);
+        }
+    }
+    let candidate_pauses = primary.len() + secondary.len();
+    if project.video_track.len() < 2 || candidate_pauses == 0 {
+        return Ok(SpeechCutAlignReport {
+            candidate_pauses,
+            aligned_count: 0,
+            skipped_already_aligned: 0,
+            adjustments: Vec::new(),
+        });
+    }
+
+    let max_shift = max_shift_sec.clamp(0.15, 2.5);
+    let mut src_durs: HashMap<String, f64> = HashMap::new();
+    for clip in &project.video_track {
+        if !src_durs.contains_key(&clip.source) {
+            let ext = Path::new(&clip.source)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let d = if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp") {
+                0.0
+            } else {
+                probe_media(Path::new(&clip.source))
+                    .map(|info| info.duration_sec)
+                    .unwrap_or(0.0)
+            };
+            src_durs.insert(clip.source.clone(), d);
+        }
+    }
+
+    let mut adjustments = Vec::new();
+    let mut skipped_already_aligned = 0_usize;
+
+    let n_cuts = project.video_track.len() - 1;
+    for i in 0..n_cuts {
+        let insp = project.inspect();
+        let cut_t = insp.video_clips[i + 1].timeline_start_sec;
+        let target = primary
+            .iter()
+            .copied()
+            .filter(|&t| (t - cut_t).abs() <= max_shift)
+            .min_by(|a, b| (a - cut_t).abs().total_cmp(&(b - cut_t).abs()))
+            .or_else(|| {
+                secondary
+                    .iter()
+                    .copied()
+                    .filter(|&t| (t - cut_t).abs() <= max_shift * 0.65)
+                    .min_by(|a, b| (a - cut_t).abs().total_cmp(&(b - cut_t).abs()))
+            });
+        let Some(target_t) = target else {
+            continue;
+        };
+        if (target_t - cut_t).abs() < 0.08 {
+            skipped_already_aligned += 1;
+            continue;
+        }
+        let delta = target_t - cut_t;
+
+        let src_a = project.video_track[i].source.clone();
+        let in_a = project.video_track[i].in_sec;
+        let out_a = project.video_track[i].out_sec;
+        let dur_a_src = src_durs.get(&src_a).copied().unwrap_or(0.0);
+
+        let src_b = project.video_track[i + 1].source.clone();
+        let in_b = project.video_track[i + 1].in_sec;
+        let out_b = project.video_track[i + 1].out_sec;
+        let dur_b_src = src_durs.get(&src_b).copied().unwrap_or(0.0);
+
+        let no_sib_overlap = |skip_idx: usize, src: &str, cs: f64, ce: f64| -> bool {
+            project.video_track.iter().enumerate().all(|(k, sib)| {
+                if k == skip_idx || sib.source != src {
+                    return true;
+                }
+                ce + 0.25 <= sib.in_sec || cs >= sib.out_sec + 0.25
+            })
+        };
+
+        let new_out_a = out_a + delta;
+        let a_ok = new_out_a - in_a >= 1.4
+            && (dur_a_src <= 0.25 || new_out_a <= dur_a_src - 0.05)
+            && (dur_a_src <= 0.25 || no_sib_overlap(i, &src_a, in_a, new_out_a));
+
+        let new_in_b = in_b + delta;
+        let b_ok = dur_b_src > 0.25
+            && new_in_b >= 0.0
+            && out_b - new_in_b >= 1.4
+            && no_sib_overlap(i + 1, &src_b, new_in_b, out_b);
+
+        if a_ok && b_ok {
+            let na = (new_out_a * 100.0).round() / 100.0;
+            let nb = (new_in_b * 100.0).round() / 100.0;
+            let applied = ((na - out_a) * 100.0).round() / 100.0;
+            let clip_id = project.video_track[i].id.clone();
+            project.video_track[i].out_sec = na;
+            project.video_track[i + 1].in_sec = nb;
+            for kf in &mut project.video_track[i + 1].keyframes {
+                kf.time_sec = ((kf.time_sec - applied).max(0.0) * 1000.0).round() / 1000.0;
+            }
+            adjustments.push(SpeechCutAdjustment {
+                clip_index: i,
+                clip_id,
+                old_cut_sec: (cut_t * 100.0).round() / 100.0,
+                new_cut_sec: ((cut_t + applied) * 100.0).round() / 100.0,
+                shift_sec: applied,
+            });
+        } else {
+            let max_out_a = if dur_a_src <= 0.25 {
+                out_a + max_shift
+            } else {
+                let mut lim = (dur_a_src - 0.05).max(out_a);
+                for (k, sib) in project.video_track.iter().enumerate() {
+                    if k != i && sib.source == src_a && sib.in_sec >= out_a - 0.01 {
+                        lim = lim.min((sib.in_sec - 0.25).max(out_a));
+                    }
+                }
+                lim
+            };
+            let min_out_a = (in_a + 1.4).min(out_a);
+            let clamped_out_a =
+                ((out_a + delta).clamp(min_out_a, max_out_a) * 100.0).round() / 100.0;
+            let applied = ((clamped_out_a - out_a) * 100.0).round() / 100.0;
+            if applied.abs() >= 0.08
+                && (dur_a_src <= 0.25 || no_sib_overlap(i, &src_a, in_a, clamped_out_a))
+            {
+                let clip_id = project.video_track[i].id.clone();
+                project.video_track[i].out_sec = clamped_out_a;
+                adjustments.push(SpeechCutAdjustment {
+                    clip_index: i,
+                    clip_id,
+                    old_cut_sec: (cut_t * 100.0).round() / 100.0,
+                    new_cut_sec: ((cut_t + applied) * 100.0).round() / 100.0,
+                    shift_sec: applied,
+                });
+            }
+        }
+    }
+
+    if !adjustments.is_empty() {
+        crate::grade::clamp_tracks_to_timeline_duration(project);
+    }
+
+    Ok(SpeechCutAlignReport {
+        candidate_pauses,
+        aligned_count: adjustments.len(),
+        skipped_already_aligned,
+        adjustments,
+    })
+}
+
 /// Automatically derives logical act chapters from consecutive same-source runs,
 /// adding idempotent timeline markers and optional cut-aligned `ChapterBar` overlays.
 pub fn auto_generate_chapters(

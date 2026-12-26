@@ -23,26 +23,26 @@ use kumocut_render::{
     DirectorAutoEditOptions, DirectorGenre, FfmpegWhisperBackend, GifExportOptions, IngestOptions,
     MockAsrBackend, OpenAiWhisperHttpBackend, ProviderRegistry, ReframeMode, RenderBackend,
     RenderOptions, TextEditOptions, ThumbnailLayout, TranscriptImportBackend, VoiceSynthOptions,
-    WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
-    apply_brand_kit, apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions,
-    apply_text_edits, apply_transcript_to_project, audit_audio, audit_cut_continuity,
-    audit_documentary, auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters,
-    auto_grade_project, auto_punch_in_project, auto_reframe_project,
-    auto_reframe_project_with_mode, auto_sfx_project, build_editable_transcript,
-    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    compare_media_shots, detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
-    detect_scene_cuts, detect_silence_gaps, director_auto_edit, director_polish,
-    director_review_pack, download_face_model, download_whisper_model,
-    duck_clip_ambience_for_voiceover, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
-    export_animated_preview, export_documentary_bundle, export_multi_aspect,
-    export_project_storyboard, extract_viral_shorts, generate_contact_sheet,
-    generate_project_proxies, ingest_media, match_broll_to_script, plan_documentary_gaps,
-    probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
-    probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
-    resolve_vector_overlay_collisions, select_best_clip_segment, snap_range_to_cuts,
-    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
-    try_auto_transcribe_for_shorts, whisper_model_path,
+    WhisperCliBackend, align_cuts_to_speech, analyze_audio_energy_with_spacing,
+    analyze_media_library, analyze_video, apply_brand_kit, apply_edge_safe_blur_fill,
+    apply_genre_cinema_look, apply_smart_transitions, apply_text_edits,
+    apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
+    auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters, auto_grade_project,
+    auto_punch_in_project, auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project,
+    build_editable_transcript, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, compare_media_shots, detect_available_hw_encoders,
+    detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
+    detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
+    download_face_model, download_whisper_model, duck_clip_ambience_for_voiceover,
+    enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate, export_animated_preview,
+    export_documentary_bundle, export_multi_aspect, export_project_storyboard,
+    extract_viral_shorts, generate_contact_sheet, generate_project_proxies, ingest_media,
+    match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
+    probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
+    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
+    render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
+    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -928,6 +928,12 @@ enum TimelineCommands {
         duck_db: f64,
         #[arg(long, default_value_t = 0.85)]
         min_breath_sec: f64,
+    },
+    /// Gently nudge internal video cuts onto nearby sentence-end or speech-pause boundaries.
+    AlignCuts {
+        project: PathBuf,
+        #[arg(long, default_value_t = 1.4)]
+        max_shift: f64,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -1987,6 +1993,12 @@ enum MediaCommands {
     },
     /// One-shot visual pre-flight profile (bars, lighting mood, camera stability, face check & look/fit recs).
     VisualProfile { media: PathBuf },
+    /// Sample lower-third zones to detect burned-in subtitles or chyron badges before editing.
+    DetectText {
+        media: PathBuf,
+        #[arg(long, default_value_t = 4)]
+        samples: usize,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -3299,6 +3311,19 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                     report.skipped_existing,
                     report.keyframes_written,
                     report.speech_duck_db
+                ),
+            )
+        }
+        TimelineCommands::AlignCuts { project, max_shift } => {
+            let (report, _) = mutate_and_save(&project, |p| {
+                align_cuts_to_speech(p, max_shift).map_err(Into::into)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Align cuts: {} adjusted, {} already aligned (pauses={})",
+                    report.aligned_count, report.skipped_already_aligned, report.candidate_pauses
                 ),
             )
         }
@@ -4870,11 +4895,19 @@ fn handle_media(json_mode: bool, action: MediaCommands) -> Result<()> {
         }
         MediaCommands::VisualProfile { media } => {
             let rep = probe_media_visual_profile(&media)?;
+            let baked_tag = if rep.has_baked_text {
+                format!(
+                    " baked_text={}",
+                    rep.baked_text_zone.as_deref().unwrap_or("detected")
+                )
+            } else {
+                String::new()
+            };
             emit(
                 json_mode,
                 &rep,
                 &format!(
-                    "Visual profile {}: {} {} mood={} cam={} face={} fit={} look={}",
+                    "Visual profile {}: {} {} mood={} cam={} face={} fit={} look={}{baked_tag}",
                     rep.path,
                     rep.aspect_label,
                     if rep.has_pillarbox {
@@ -4889,6 +4922,22 @@ fn handle_media(json_mode: bool, action: MediaCommands) -> Result<()> {
                     rep.face_detected,
                     rep.recommended_fit,
                     rep.recommended_look
+                ),
+            )
+        }
+        MediaCommands::DetectText { media, samples } => {
+            let rep = detect_media_baked_text(&media, samples)?;
+            emit(
+                json_mode,
+                &rep,
+                &format!(
+                    "Detect text {}: baked={} zone={} conf={:.2} hits={}/{}",
+                    rep.path,
+                    rep.likely_has_baked_text,
+                    rep.dominant_zone.as_deref().unwrap_or("none"),
+                    rep.confidence,
+                    rep.hit_count,
+                    rep.samples_checked
                 ),
             )
         }
