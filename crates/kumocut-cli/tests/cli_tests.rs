@@ -2222,3 +2222,109 @@ fn v2122_cli_dodge_subjects_and_fix_phrasing() {
     let ph2 = run_cli_json(&["timeline", "fix-phrasing", &proj]);
     assert_eq!(ph2["cues_rebalanced"], 0, "{ph2}");
 }
+
+#[test]
+fn v2126_cli_focal_ken_burns_and_audio_continuity() {
+    let dir = TempDir::new().unwrap();
+    let right_mp4 = dir.path().join("right_subject.mp4");
+    let bgm_wav = dir.path().join("bgm.wav");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x0d1520:size=640x360:r=24:d=3.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x160:r=24:d=3.0",
+            "-filter_complex",
+            "[0:v][1:v]overlay=W-w-40:(H-h)/2[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            &right_mp4.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffmpeg synth");
+    assert!(st.status.success());
+    let bst = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:sample_rate=48000:d=7.0",
+            "-c:a",
+            "pcm_s16le",
+            &bgm_wav.to_string_lossy(),
+        ])
+        .output()
+        .expect("bgm synth");
+    assert!(bst.status.success());
+
+    let proj_path = dir.path().join("v2126_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2126_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &right_mp4.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "3.0",
+        "--volume",
+        "0.2",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &right_mp4.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "3.0",
+        "--volume",
+        "1.0",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-bgm",
+        &proj,
+        "--source",
+        &bgm_wav.to_string_lossy(),
+        "--fade-in",
+        "0.0",
+        "--fade-out",
+        "0.0",
+    ]);
+
+    let kb1 = run_cli_json(&["timeline", "focal-ken-burns", &proj, "--max-scale", "1.08"]);
+    assert_eq!(kb1["clips_animated"], 2, "{kb1}");
+    assert!(kb1["items"][0]["focal_x"].as_f64().unwrap() > 0.58, "{kb1}");
+    let kb2 = run_cli_json(&["timeline", "focal-ken-burns", &proj, "--max-scale", "1.08"]);
+    assert_eq!(kb2["clips_animated"], 0, "{kb2}");
+
+    let ac = run_cli_json(&["audit", "audio-continuity", &proj]);
+    assert!(ac["clip_gain_jumps"].as_u64().unwrap() >= 1, "{ac}");
+    assert!(ac["bgm_fade_issues"].as_u64().unwrap() >= 1, "{ac}");
+    assert!(ac["continuity_score_0_100"].as_u64().unwrap() < 90, "{ac}");
+}

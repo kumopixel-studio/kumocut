@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 140);
+    assert_eq!(tools.len(), 142);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"timeline_apply_focal_ken_burns"));
+    assert!(tool_names.contains(&"audit_audio_continuity"));
     assert!(tool_names.contains(&"timeline_reposition_overlays_for_subject"));
     assert!(tool_names.contains(&"timeline_rebalance_subtitle_phrasing"));
     assert!(tool_names.contains(&"timeline_balance_live_ambience"));
@@ -1540,4 +1542,77 @@ fn v2122_mcp_subject_dodge_and_subtitle_phrasing() {
     assert_eq!(ph1["phrasing_score_0_100"], 100, "{ph1}");
     let ph2 = parse_tool_payload(&resps[9]);
     assert_eq!(ph2["cues_rebalanced"], 0, "{ph2}");
+}
+
+#[test]
+fn v2126_mcp_focal_ken_burns_and_audio_continuity() {
+    let dir = TempDir::new().unwrap();
+    let right_mp4 = dir.path().join("right_subject.mp4");
+    let bgm_wav = dir.path().join("bgm.wav");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x0d1520:size=640x360:r=24:d=3.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=160x160:r=24:d=3.0",
+            "-filter_complex",
+            "[0:v][1:v]overlay=W-w-40:(H-h)/2[v]",
+            "-map",
+            "[v]",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            &right_mp4.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffmpeg synth");
+    assert!(st.status.success());
+    let bst = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:sample_rate=48000:d=7.0",
+            "-c:a",
+            "pcm_s16le",
+            &bgm_wav.to_string_lossy(),
+        ])
+        .output()
+        .expect("bgm synth");
+    assert!(bst.status.success());
+
+    let project_path = dir.path().join("v2126.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2126","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":right_mp4.to_string_lossy(),"in_sec":0.0,"out_sec":3.0,"volume":0.2,"mute":false}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":right_mp4.to_string_lossy(),"in_sec":0.0,"out_sec":3.0,"volume":1.0,"mute":false}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_add_bgm","arguments":{"project":proj,"source":bgm_wav.to_string_lossy(),"fade_in_sec":0.0,"fade_out_sec":0.0}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_apply_focal_ken_burns","arguments":{"project":proj,"max_zoom_scale":1.08}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_apply_focal_ken_burns","arguments":{"project":proj,"max_zoom_scale":1.08}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"audit_audio_continuity","arguments":{"project":proj}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(4) {
+        parse_tool_payload(r);
+    }
+    let kb1 = parse_tool_payload(&resps[4]);
+    assert_eq!(kb1["clips_animated"], 2, "{kb1}");
+    assert!(kb1["items"][0]["focal_x"].as_f64().unwrap() > 0.58, "{kb1}");
+    let kb2 = parse_tool_payload(&resps[5]);
+    assert_eq!(kb2["clips_animated"], 0, "{kb2}");
+    let ac = parse_tool_payload(&resps[6]);
+    assert!(ac["clip_gain_jumps"].as_u64().unwrap() >= 1, "{ac}");
+    assert!(ac["bgm_fade_issues"].as_u64().unwrap() >= 1, "{ac}");
+    assert!(ac["continuity_score_0_100"].as_u64().unwrap() < 90, "{ac}");
 }
