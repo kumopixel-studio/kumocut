@@ -5738,3 +5738,103 @@ fn v2034_audit_auto_fix_heals_project_to_100() {
     assert_eq!(proj.video_track[0].motion, ClipMotion::SlowZoomIn);
     assert!(proj.subtitle_track[0].end_sec < proj.subtitle_track[1].start_sec);
 }
+
+#[test]
+fn v2037_quality_gate_dedup_overlap_and_edge_safe_blur_fill() {
+    use kumocut_render::{apply_edge_safe_blur_fill, evaluate_quality_gate};
+
+    let dir = TempDir::new().unwrap();
+    let vid = dir.path().join("edge_test.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x223344:duration=5.0:size=640x360:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=5.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        vid.to_str().unwrap(),
+    ]);
+
+    let mut portrait =
+        TimelineProject::new_with_preset("edge_guard", ProjectPreset::ShortDrama9x16);
+    let c1 = portrait
+        .add_video_clip(
+            vid.to_string_lossy().to_string(),
+            0.0,
+            2.2,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    let c2 = portrait
+        .add_video_clip(
+            vid.to_string_lossy().to_string(),
+            2.2,
+            4.4,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    portrait
+        .video_track
+        .iter_mut()
+        .find(|c| c.id == c1)
+        .unwrap()
+        .crop_x = -0.95;
+    portrait
+        .video_track
+        .iter_mut()
+        .find(|c| c.id == c2)
+        .unwrap()
+        .crop_x = 0.10;
+    portrait
+        .add_subtitle(
+            0.5,
+            2.55,
+            "前一句",
+            SubtitleStyle::Punch,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    portrait
+        .add_subtitle(
+            2.50,
+            4.0,
+            "后一句",
+            SubtitleStyle::Punch,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+
+    let gate = evaluate_quality_gate(&portrait, None, 0).unwrap();
+    assert_eq!(
+        gate.warning_count, 1,
+        "expected deduped warning=1, got {:?}",
+        gate
+    );
+    assert_eq!(
+        gate.score_0_100, 93,
+        "expected exact 93/100, got {:?}",
+        gate
+    );
+
+    let upgraded = apply_edge_safe_blur_fill(&mut portrait, 0.85);
+    assert_eq!(upgraded, 1);
+    assert_eq!(portrait.video_track[0].fit_mode, FitMode::BlurFill);
+    assert_eq!(portrait.video_track[0].crop_x, 0.0);
+    assert_eq!(portrait.video_track[1].fit_mode, FitMode::Cover);
+}

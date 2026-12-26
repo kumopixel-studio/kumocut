@@ -1458,9 +1458,9 @@ fn v2035_ui_audit_fix_heals_subtitle_overlap_to_100() {
 
     let (gc1, grep1) = http_request(&base, "GET", "/audit/gate", None);
     assert_eq!(gc1, 200, "initial GET /audit/gate failed: {grep1}");
-    assert!(
-        grep1["report"]["score_0_100"].as_u64().unwrap() < 100,
-        "expected <100 score on overlapping subtitles, got {grep1}"
+    assert_eq!(
+        grep1["report"]["score_0_100"], 93,
+        "expected exact 93/100 without double-penalty, got {grep1}"
     );
     assert_eq!(grep1["report"]["passed"], false);
 

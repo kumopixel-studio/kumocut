@@ -666,6 +666,41 @@ pub fn auto_punch_in_project(
     }
 }
 
+/// Upgrades extreme edge-clamped `Cover` clips on portrait canvases to `BlurFill`
+/// so actors entering near the far left/right edges stay unclipped.
+pub fn apply_edge_safe_blur_fill(project: &mut TimelineProject, extreme_threshold: f32) -> usize {
+    if project.canvas.height <= project.canvas.width {
+        return 0;
+    }
+    let thr = extreme_threshold.clamp(0.55, 0.99);
+    let mut upgraded = 0_usize;
+    for clip in &mut project.video_track {
+        if clip.fit_mode != FitMode::Cover {
+            continue;
+        }
+        let max_edge = clip.crop_x.abs().max(
+            clip.keyframes
+                .iter()
+                .filter(|k| k.property == KeyframeProperty::CropX && k.time_sec <= 0.35)
+                .map(|k| k.value.abs() as f32)
+                .fold(0.0_f32, f32::max),
+        );
+        if max_edge >= thr {
+            clip.fit_mode = FitMode::BlurFill;
+            clip.keyframes.retain(|k| {
+                !matches!(
+                    k.property,
+                    KeyframeProperty::CropX | KeyframeProperty::CropY
+                )
+            });
+            clip.crop_x = 0.0;
+            clip.crop_y = 0.0;
+            upgraded += 1;
+        }
+    }
+    upgraded
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

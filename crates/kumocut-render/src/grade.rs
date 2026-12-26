@@ -244,6 +244,7 @@ pub fn evaluate_quality_gate(
             IssueSeverity::Warning => warnings.push(issue.message),
         }
     }
+    let has_validate_sub_overlap = warnings.iter().any(|w| w.contains("subtitle overlaps"));
 
     let cut_rep = audit_cut_continuity(project, rendered_video)?;
     for j in &cut_rep.cut_jumps {
@@ -258,6 +259,9 @@ pub fn evaluate_quality_gate(
         warnings.push(format!("pacing: {w}"));
     }
     for w in &cut_rep.subtitle_warnings {
+        if has_validate_sub_overlap && w.contains("overlap") {
+            continue;
+        }
         warnings.push(format!("subtitle: {w}"));
     }
     for w in &cut_rep.probe_warnings {

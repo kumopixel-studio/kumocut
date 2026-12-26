@@ -85,8 +85,9 @@ pub use providers::{
 };
 pub use reframe::{
     AutoPunchInReport, AutoReframeClipReport, AutoReframeReport, ReframeMode, SubjectSample,
-    SubjectTrajectory, auto_punch_in_project, auto_reframe_project, auto_reframe_project_with_mode,
-    find_face_subtitle_overlaps, probe_subject_trajectory, probe_subject_trajectory_with_mode,
+    SubjectTrajectory, apply_edge_safe_blur_fill, auto_punch_in_project, auto_reframe_project,
+    auto_reframe_project_with_mode, find_face_subtitle_overlaps, probe_subject_trajectory,
+    probe_subject_trajectory_with_mode,
 };
 pub use render::{RenderBackend, RenderOptions, RenderResult, render_frame_rgba, render_project};
 pub use shorts::{
