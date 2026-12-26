@@ -11485,3 +11485,79 @@ fn v2141_shot_boundaries_clean_viz_tail_and_burn_black_audio() {
         "expected curve=qsin BurnBlack audio dip-and-bloom"
     );
 }
+
+#[test]
+fn v2145_color_consistency_audit_and_shot_match() {
+    use kumocut_render::{audit_color_consistency, match_shot_color_consistency};
+    use kumocut_timeline::{FitMode, ProjectPreset, TimelineProject};
+
+    let dir = TempDir::new().unwrap();
+    let muted = dir.path().join("muted_twilight.mp4");
+    let cyan = dir.path().join("hot_cyan.mp4");
+    let noir = dir.path().join("dark_noir.mp4");
+    for (p, color) in [
+        (&muted, "0x5A626C"),
+        (&cyan, "0x689EC0"),
+        (&noir, "0x181A20"),
+    ] {
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:size=320x180:rate=24:duration=2.0"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-y",
+                ])
+                .arg(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let mut proj = TimelineProject::new_with_preset("v2145_color", ProjectPreset::Landscape16x9);
+    for p in [&muted, &cyan, &noir] {
+        proj.add_video_clip(
+            p.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    }
+
+    let bad = audit_color_consistency(&proj).unwrap();
+    assert!(bad.saturation_clashes >= 1, "{bad:?}");
+    assert!(bad.exposure_outliers >= 1, "{bad:?}");
+    assert!(bad.ungraded_multi_camera, "{bad:?}");
+    assert!(bad.color_score_0_100 < 80, "{bad:?}");
+    assert!(
+        !bad.issues
+            .iter()
+            .any(|i| i.clip_id == "v3" && i.code == "exposure_outlier"),
+        "dark noir clip must not be flagged as exposure_outlier: {bad:?}"
+    );
+
+    let m1 = match_shot_color_consistency(&mut proj, 0.65).unwrap();
+    assert!(m1.clips_adjusted >= 1, "{m1:?}");
+    assert_eq!(m1.after_score_0_100, 100, "{m1:?}");
+    assert!(
+        proj.video_track[2].brightness <= 0.025,
+        "{:?}",
+        proj.video_track[2]
+    );
+
+    let m2 = match_shot_color_consistency(&mut proj, 0.65).unwrap();
+    assert_eq!(m2.clips_adjusted, 0, "{m2:?}");
+}

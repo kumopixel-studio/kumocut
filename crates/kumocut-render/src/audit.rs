@@ -3041,3 +3041,203 @@ pub fn audit_shot_boundaries(
         suggestions,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColorConsistencyIssue {
+    pub clip_id: String,
+    pub code: String,
+    pub time_sec: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ColorConsistencyReport {
+    pub clips_checked: usize,
+    pub median_luma: f64,
+    pub median_saturation: f64,
+    pub luma_spread: f64,
+    pub saturation_spread: f64,
+    pub exposure_outliers: usize,
+    pub saturation_clashes: usize,
+    pub ungraded_multi_camera: bool,
+    pub color_score_0_100: u32,
+    pub issues: Vec<ColorConsistencyIssue>,
+    pub suggestions: Vec<String>,
+}
+
+fn median_f64(vals: &mut [f64]) -> f64 {
+    if vals.is_empty() {
+        return 0.0;
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    let mid = vals.len() / 2;
+    if vals.len() % 2 == 1 {
+        vals[mid]
+    } else {
+        (vals[mid - 1] + vals[mid]) * 0.5
+    }
+}
+
+/// Audits multi-camera exposure and saturation consistency across non-still video clips,
+/// protecting intentional low-key dark shots (`raw y_avg < 62.0`) and `BurnBlack` breaks.
+pub fn audit_color_consistency(
+    project: &TimelineProject,
+) -> Result<ColorConsistencyReport, RenderError> {
+    let insp = project.inspect().video_clips;
+    let mut samples: Vec<(usize, String, f64, f64, f64, f64)> = Vec::new(); // (idx, id, ts, raw_y, eff_y, eff_sat)
+    let mut distinct_sources = std::collections::HashSet::new();
+    let mut any_clip_graded = false;
+
+    for (idx, clip) in project.video_track.iter().enumerate() {
+        let dur = clip.out_sec - clip.in_sec;
+        let path = Path::new(&clip.source);
+        if crate::render::is_still_image_path(&clip.source) || !path.exists() || dur < 0.25 {
+            continue;
+        }
+        let Ok(st) = probe_clip_color_stats(path, clip.in_sec, clip.out_sec) else {
+            continue;
+        };
+        let eff_y = (st.y_avg + (clip.brightness as f64) * 180.0).clamp(0.0, 255.0);
+        let eff_sat = (st.sat_avg * (clip.saturation as f64).max(0.0)).clamp(0.0, 255.0);
+        let ts = insp.get(idx).map(|c| c.timeline_start_sec).unwrap_or(0.0);
+        distinct_sources.insert(clip.source.clone());
+        if clip.brightness.abs() > 0.005 || (clip.saturation - 1.0).abs() > 0.01 {
+            any_clip_graded = true;
+        }
+        samples.push((idx, clip.id.clone(), ts, st.y_avg, eff_y, eff_sat));
+    }
+
+    let clips_checked = samples.len();
+    if clips_checked == 0 {
+        return Ok(ColorConsistencyReport {
+            clips_checked: 0,
+            median_luma: 0.0,
+            median_saturation: 0.0,
+            luma_spread: 0.0,
+            saturation_spread: 0.0,
+            exposure_outliers: 0,
+            saturation_clashes: 0,
+            ungraded_multi_camera: false,
+            color_score_0_100: 100,
+            issues: Vec::new(),
+            suggestions: Vec::new(),
+        });
+    }
+
+    let mut ys: Vec<f64> = samples.iter().map(|s| s.4).collect();
+    let mut sats: Vec<f64> = samples.iter().map(|s| s.5).collect();
+    let median_luma = round2(median_f64(&mut ys));
+    let median_saturation = round2(median_f64(&mut sats));
+    let min_y = samples.iter().map(|s| s.4).fold(f64::INFINITY, f64::min);
+    let max_y = samples
+        .iter()
+        .map(|s| s.4)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let min_sat = samples.iter().map(|s| s.5).fold(f64::INFINITY, f64::min);
+    let max_sat = samples
+        .iter()
+        .map(|s| s.5)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let luma_spread = round2(max_y - min_y);
+    let saturation_spread = round2(max_sat - min_sat);
+
+    let mut exposure_outliers = 0_usize;
+    let mut saturation_clashes = 0_usize;
+    let mut issues = Vec::new();
+    let mut suggestions = Vec::new();
+
+    for &(idx, ref id, ts, raw_y, eff_y, eff_sat) in &samples {
+        if clips_checked >= 2
+            && (eff_y - median_luma).abs() > 38.0
+            && !(raw_y < 62.0 && eff_y <= median_luma)
+        {
+            exposure_outliers += 1;
+            issues.push(ColorConsistencyIssue {
+                clip_id: id.clone(),
+                code: "exposure_outlier".to_string(),
+                time_sec: round2(ts),
+                message: format!(
+                    "Clip '{id}' luma={eff_y:.1} deviates from timeline median {median_luma:.1}"
+                ),
+            });
+        }
+        if eff_sat > 52.0 {
+            saturation_clashes += 1;
+            issues.push(ColorConsistencyIssue {
+                clip_id: id.clone(),
+                code: "oversaturated".to_string(),
+                time_sec: round2(ts),
+                message: format!(
+                    "Clip '{id}' saturation={eff_sat:.1} exceeds safe natural ceiling (52.0)"
+                ),
+            });
+        }
+        let _ = idx;
+    }
+
+    for pair in samples.windows(2) {
+        let (a_idx, ref a_id, _, _, _, a_sat) = pair[0];
+        let (b_idx, ref b_id, b_ts, _, _, b_sat) = pair[1];
+        if b_idx != a_idx + 1 {
+            continue;
+        }
+        let separated_by_black = project
+            .transitions
+            .iter()
+            .any(|t| t.after_clip_index == a_idx && t.kind == TransitionKind::BurnBlack);
+        if !separated_by_black && (a_sat - b_sat).abs() > 24.0 {
+            saturation_clashes += 1;
+            issues.push(ColorConsistencyIssue {
+                clip_id: b_id.clone(),
+                code: "saturation_clash".to_string(),
+                time_sec: round2(b_ts),
+                message: format!(
+                    "Adjacent cut '{a_id}' (sat={a_sat:.1}) -> '{b_id}' (sat={b_sat:.1}) clashes sharply"
+                ),
+            });
+        }
+    }
+
+    let ungraded_multi_camera = distinct_sources.len() >= 3
+        && (luma_spread > 42.0 || saturation_spread > 26.0)
+        && project.cinema.is_none()
+        && project.lut.is_none()
+        && !any_clip_graded;
+    if ungraded_multi_camera {
+        issues.push(ColorConsistencyIssue {
+            clip_id: samples[0].1.clone(),
+            code: "ungraded_multi_camera".to_string(),
+            time_sec: 0.0,
+            message: format!(
+                "Ungraded multi-camera edit ({} sources, luma_spread={luma_spread:.1}, sat_spread={saturation_spread:.1})",
+                distinct_sources.len()
+            ),
+        });
+    }
+
+    let color_score_0_100 = 100u32.saturating_sub(
+        (exposure_outliers as u32) * 12
+            + (saturation_clashes as u32) * 12
+            + if ungraded_multi_camera { 10 } else { 0 },
+    );
+    if color_score_0_100 < 100 {
+        suggestions.push(
+            "Run `timeline match-color` to gently harmonize multi-camera exposure and saturation while preserving low-key dark shots."
+                .to_string(),
+        );
+    }
+
+    Ok(ColorConsistencyReport {
+        clips_checked,
+        median_luma,
+        median_saturation,
+        luma_spread,
+        saturation_spread,
+        exposure_outliers,
+        saturation_clashes,
+        ungraded_multi_camera,
+        color_score_0_100,
+        issues,
+        suggestions,
+    })
+}

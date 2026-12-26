@@ -2898,6 +2898,29 @@ pub fn director_master_finish(
         }
     }
 
+    // 3.32. Harmonize multi-camera exposure & saturation (low-key-safe, gate-monotonic)
+    if project.video_track.len() >= 2 {
+        let saved_track = project.video_track.clone();
+        let pre_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+            .map(|g| g.score_0_100)
+            .unwrap_or(100);
+        if let Ok(cm) = crate::social::match_shot_color_consistency(project, 0.65)
+            && cm.clips_adjusted > 0
+        {
+            let post_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+                .map(|g| g.score_0_100)
+                .unwrap_or(pre_gate);
+            if post_gate >= pre_gate {
+                steps_applied.push(format!(
+                    "matched color consistency ({} clip(s), {}->{})",
+                    cm.clips_adjusted, cm.before_score_0_100, cm.after_score_0_100
+                ));
+            } else {
+                project.video_track = saved_track;
+            }
+        }
+    }
+
     // 3.35. Rebalance genre transitions (upgrade chromatic crossfade clashes to BurnBlack, enforce restraint)
     if !project.transitions.is_empty()
         && let Ok(tr_rep) = crate::social::rebalance_genre_transitions(project, genre)

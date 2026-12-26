@@ -6906,3 +6906,163 @@ pub fn clean_shot_boundaries(
         items,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShotColorMatchItem {
+    pub clip_id: String,
+    pub old_brightness: f32,
+    pub new_brightness: f32,
+    pub old_saturation: f32,
+    pub new_saturation: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShotColorMatchReport {
+    pub clips_scanned: usize,
+    pub clips_adjusted: usize,
+    pub target_luma: f64,
+    pub target_saturation: f64,
+    pub before_score_0_100: u32,
+    pub after_score_0_100: u32,
+    pub items: Vec<ShotColorMatchItem>,
+}
+
+/// Gently harmonizes multi-camera exposure and saturation toward timeline medians while
+/// protecting intentional low-key dark shots (`raw y_avg < 62.0`, max brightness `0.025`).
+pub fn match_shot_color_consistency(
+    project: &mut TimelineProject,
+    strength: f64,
+) -> Result<ShotColorMatchReport, RenderError> {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let s = strength.clamp(0.15, 1.0);
+    let before = crate::audit::audit_color_consistency(project)?;
+    let before_score_0_100 = before.color_score_0_100;
+    if project.markers.iter().any(|m| m.author == "color-match") && before_score_0_100 == 100 {
+        return Ok(ShotColorMatchReport {
+            clips_scanned: before.clips_checked,
+            clips_adjusted: 0,
+            target_luma: before.median_luma,
+            target_saturation: before.median_saturation,
+            before_score_0_100,
+            after_score_0_100: before_score_0_100,
+            items: Vec::new(),
+        });
+    }
+
+    let mut probed = Vec::new();
+    for (idx, clip) in project.video_track.iter().enumerate() {
+        let dur = clip.out_sec - clip.in_sec;
+        let path = Path::new(&clip.source);
+        if crate::render::is_still_image_path(&clip.source) || !path.exists() || dur < 0.25 {
+            continue;
+        }
+        if let Ok(st) = crate::audit::probe_clip_color_stats(path, clip.in_sec, clip.out_sec) {
+            let eff_y = (st.y_avg + (clip.brightness as f64) * 180.0).clamp(0.0, 255.0);
+            let eff_sat = (st.sat_avg * (clip.saturation as f64).max(0.0)).clamp(0.0, 255.0);
+            probed.push((idx, st.y_avg, st.sat_avg, eff_y, eff_sat));
+        }
+    }
+    let clips_scanned = probed.len();
+    let any_oversat = probed.iter().any(|p| p.4 > 52.0);
+    if clips_scanned < 2 && !any_oversat {
+        return Ok(ShotColorMatchReport {
+            clips_scanned,
+            clips_adjusted: 0,
+            target_luma: before.median_luma,
+            target_saturation: before.median_saturation,
+            before_score_0_100,
+            after_score_0_100: before_score_0_100,
+            items: Vec::new(),
+        });
+    }
+
+    let target_luma = r2(before.median_luma.clamp(68.0, 118.0));
+    let target_saturation = r2(before.median_saturation.clamp(12.0, 26.0));
+    let mut clash_indices = std::collections::HashSet::new();
+    for pair in probed.windows(2) {
+        let (a_idx, _, _, _, a_sat) = pair[0];
+        let (b_idx, _, _, _, b_sat) = pair[1];
+        if b_idx != a_idx + 1 {
+            continue;
+        }
+        let separated = project
+            .transitions
+            .iter()
+            .any(|t| t.after_clip_index == a_idx && t.kind == TransitionKind::BurnBlack);
+        if !separated && (a_sat - b_sat).abs() > 22.0 {
+            clash_indices.insert(a_idx);
+            clash_indices.insert(b_idx);
+        }
+    }
+
+    let mut clips_adjusted = 0_usize;
+    let mut items = Vec::new();
+    for &(idx, raw_y, raw_sat, eff_y, eff_sat) in &probed {
+        let clip = &mut project.video_track[idx];
+        let old_b = clip.brightness;
+        let old_sat = clip.saturation;
+        let mut new_b = old_b as f64;
+        let mut new_sat = old_sat as f64;
+
+        let is_low_key = raw_y < 62.0;
+        if clips_scanned >= 2
+            && (eff_y - target_luma).abs() > 26.0
+            && !(is_low_key && eff_y <= target_luma)
+        {
+            let delta_b = ((target_luma - eff_y) / 180.0) * (s * 0.85);
+            new_b = (new_b + delta_b).clamp(-0.10, 0.10);
+        }
+        if is_low_key && new_b > 0.025 {
+            new_b = 0.025;
+        }
+
+        let needs_sat = eff_sat > 52.0
+            || (raw_sat > 1.0
+                && (eff_sat - target_saturation).abs() > 8.0
+                && (clash_indices.contains(&idx)
+                    || before.ungraded_multi_camera
+                    || before.saturation_spread > 24.0));
+        if needs_sat {
+            let desired_sat = (eff_sat + (target_saturation - eff_sat) * s).clamp(3.0, 44.0);
+            let min_mult = if eff_sat > 52.0 { 0.55 } else { 0.74 };
+            new_sat = (desired_sat / raw_sat.max(1.0)).clamp(min_mult, 1.28);
+        }
+
+        let nb_r = r3(new_b) as f32;
+        let ns_r = r3(new_sat) as f32;
+        if (nb_r - old_b).abs() >= 0.008 || (ns_r - old_sat).abs() >= 0.008 {
+            clip.brightness = nb_r;
+            clip.saturation = ns_r;
+            clips_adjusted += 1;
+            items.push(ShotColorMatchItem {
+                clip_id: clip.id.clone(),
+                old_brightness: old_b,
+                new_brightness: nb_r,
+                old_saturation: old_sat,
+                new_saturation: ns_r,
+            });
+        }
+    }
+
+    if clips_adjusted > 0 && !project.markers.iter().any(|m| m.author == "color-match") {
+        let _ = project.add_marker(
+            0.0,
+            "Color Match".to_string(),
+            Some("#38BDF8".to_string()),
+            "color-match",
+            Some(format!("harmonized {clips_adjusted} clip(s)")),
+        );
+    }
+
+    let after_score_0_100 = crate::audit::audit_color_consistency(project)?.color_score_0_100;
+    Ok(ShotColorMatchReport {
+        clips_scanned,
+        clips_adjusted,
+        target_luma,
+        target_saturation,
+        before_score_0_100,
+        after_score_0_100,
+        items,
+    })
+}
