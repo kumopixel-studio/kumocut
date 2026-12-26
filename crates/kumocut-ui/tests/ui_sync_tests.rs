@@ -1705,3 +1705,95 @@ fn v2047_ui_auto_sfx_route_adds_idempotent_transition_sfx() {
     let saved = load_project(&project_path).unwrap();
     assert_eq!(saved.sfx_track.len(), 1);
 }
+
+#[test]
+fn v2051_ui_smart_transitions_and_storyboard_routes() {
+    let dir = TempDir::new().unwrap();
+    let vid_a = dir.path().join("sa.mp4");
+    let vid_b = dir.path().join("sb.mp4");
+    for (col, p) in [("0x224466", &vid_a), ("0x664422", &vid_b)] {
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=480x270:rate=24:duration=5.5"),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=5.5",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                "-y",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+
+    let project_path = dir.path().join("v2051.timeline.json");
+    let mut project = TimelineProject::new_with_preset("v2051_ui", ProjectPreset::Landscape16x9);
+    for p in [&vid_a, &vid_b] {
+        project
+            .add_video_clip(
+                p.to_string_lossy().to_string(),
+                0.0,
+                4.8,
+                0.8,
+                false,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (tc, trep) = http_request(
+        &base,
+        "POST",
+        "/director/smart-transitions",
+        Some(&json!({ "genre": "explore-vlog", "max_transitions": 4, "l_cuts": true }).to_string()),
+    );
+    assert_eq!(tc, 200, "POST /director/smart-transitions failed: {trep}");
+    assert_eq!(trep["report"]["transitions_added"], 1);
+    assert_eq!(trep["report"]["l_cuts_applied"], 1);
+
+    let (sc, srep) = http_request(
+        &base,
+        "POST",
+        "/export/storyboard",
+        Some(&json!({ "cols": 2, "tile_width": 240 }).to_string()),
+    );
+    assert_eq!(sc, 200, "POST /export/storyboard failed: {srep}");
+    assert_eq!(srep["report"]["shot_count"], 2);
+    let preview_url = srep["preview_url"].as_str().unwrap();
+    let path_and_query = preview_url.strip_prefix(&base).unwrap_or(preview_url);
+    let addr = base.strip_prefix("http://").unwrap();
+    let mut s = TcpStream::connect(addr).unwrap();
+    write!(
+        s,
+        "GET {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let hdr_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(raw.len());
+    let hdr = String::from_utf8_lossy(&raw[..hdr_end]);
+    assert!(hdr.starts_with("HTTP/1.1 200") || hdr.starts_with("HTTP/1.0 200"));
+    assert!(hdr.to_ascii_lowercase().contains("image/png"));
+}

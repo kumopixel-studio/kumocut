@@ -36,10 +36,14 @@
     btnDirEnhance: document.getElementById("btn-dir-enhance"),
     btnDirRemix: document.getElementById("btn-dir-remix"),
     btnAutoSfx: document.getElementById("btn-auto-sfx"),
+    btnSmartTransitions: document.getElementById("btn-smart-transitions"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
     btnExportPublish: document.getElementById("btn-export-publish"),
+    btnExportStoryboard: document.getElementById("btn-export-storyboard"),
+    storyboardPreviewWrap: document.getElementById("storyboard-preview-wrap"),
+    storyboardPreviewImg: document.getElementById("storyboard-preview-img"),
     chaptersPreview: document.getElementById("chapters-preview"),
     libUrl: document.getElementById("lib-url"),
     libTitle: document.getElementById("lib-title"),
@@ -892,7 +896,8 @@
 
       const lbl = document.createElement("span");
       lbl.className = "blk-label";
-      lbl.textContent = `${s.id} · ${baseName(s.source)}`;
+      const cleanSfx = baseName(s.source).replace(/^sfx_cinema_|^sfx_/, "").replace(/\.(wav|mp3|ogg|flac)$/i, "");
+      lbl.textContent = `${s.id} · ${cleanSfx}`;
       b.appendChild(lbl);
 
       b.addEventListener("click", (ev) => { ev.stopPropagation(); selectItem("sfx", s.id); });
@@ -1788,21 +1793,60 @@
 
     els.btnAutoSfx?.addEventListener("click", async () => {
       els.btnAutoSfx.disabled = true;
-      showToast("正在合成并智能铺设转场音效 (SFX)…");
+      els.btnAutoSfx.title = `当前品类：${selectedGenre}`;
+      showToast(`正在按 [${selectedGenre}] 合成并铺设转场音效…`);
       try {
         const res = await rpc("auto_sfx", "POST", "/director/auto-sfx", {
           genre: selectedGenre,
           max_hits: 4,
         });
         if (res?.snapshot) applySnapshot(res.snapshot, false);
-        await refreshHealthAudit();
         const r = res?.report || {};
         showToast(
           `已智能铺设 ${r.added_count ?? 0} 条转场 SFX（跳过已存在 ${r.skipped_existing ?? 0}）`,
           "ok"
         );
+        await refreshHealthAudit();
       } catch (err) { showToast(`转场 SFX 铺设失败：${err}`, "error"); }
       finally { els.btnAutoSfx.disabled = false; }
+    });
+
+    els.btnSmartTransitions?.addEventListener("click", async () => {
+      els.btnSmartTransitions.disabled = true;
+      showToast(`正在按 [${selectedGenre}] 添加智能转场 / L-Cut…`);
+      try {
+        const res = await rpc("smart_transitions", "POST", "/director/smart-transitions", {
+          genre: selectedGenre,
+          max_transitions: 4,
+          l_cuts: true,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        showToast(
+          `智能转场完成：新增 ${r.transitions_added ?? 0} 处转场，${r.l_cuts_applied ?? 0} 处 L-Cut`,
+          "ok"
+        );
+        await refreshHealthAudit();
+      } catch (err) { showToast(`智能转场失败：${err}`, "error"); }
+      finally { els.btnSmartTransitions.disabled = false; }
+    });
+
+    els.btnExportStoryboard?.addEventListener("click", async () => {
+      els.btnExportStoryboard.disabled = true;
+      showToast("正在生成多镜头分镜表 (PNG + Markdown)…");
+      try {
+        const res = await rpc("export_storyboard", "POST", "/export/storyboard", {
+          cols: 4,
+          tile_width: 280,
+        });
+        if (res?.preview_url && els.storyboardPreviewImg && els.storyboardPreviewWrap) {
+          els.storyboardPreviewImg.src = `${res.preview_url}&t=${Date.now()}`;
+          els.storyboardPreviewWrap.classList.remove("hidden");
+        }
+        const r = res?.report || {};
+        showToast(`分镜表已生成（${r.shot_count ?? 0} 镜头，${r.cols ?? 4}×${r.rows ?? 1}）`, "ok");
+      } catch (err) { showToast(`分镜表生成失败：${err}`, "error"); }
+      finally { els.btnExportStoryboard.disabled = false; }
     });
 
     els.btnDirEnhance?.addEventListener("click", async () => {
