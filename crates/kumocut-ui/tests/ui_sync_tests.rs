@@ -4039,3 +4039,103 @@ fn ui_v2131_framing_audit_and_closing_hero_routes() {
     assert_eq!(frep2["report"]["weak_closing_shot"], false, "{frep2}");
     assert_eq!(frep2["report"]["framing_score_0_100"], 100, "{frep2}");
 }
+
+#[test]
+fn ui_v2135_transition_harmony_and_rebalance_routes() {
+    let dir = TempDir::new().unwrap();
+    let warm_mp4 = dir.path().join("warm.mp4");
+    let sky_mp4 = dir.path().join("sky.mp4");
+    for (p, color) in [(&warm_mp4, "0x553018"), (&sky_mp4, "0x1055D8")] {
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:size=640x360:rate=24:duration=4.0"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-y",
+                ])
+                .arg(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    let project_path = dir.path().join("v2135_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2135_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            warm_mp4.to_string_lossy().to_string(),
+            0.0,
+            3.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            sky_mp4.to_string_lossy().to_string(),
+            0.0,
+            3.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_transition(0, kumocut_timeline::TransitionKind::Crossfade, 0.45)
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let html = std::process::Command::new("curl")
+        .args(["-s", &format!("{base}/")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    assert!(html.contains("btn-audit-transitions"));
+    assert!(html.contains("btn-rebalance-transitions"));
+
+    let (tc1, trep1) = http_request(&base, "POST", "/audit/transitions", Some("{}"));
+    assert_eq!(tc1, 200, "{trep1}");
+    assert!(
+        trep1["report"]["color_clash_count"].as_u64().unwrap() >= 1,
+        "{trep1}"
+    );
+
+    let (rc1, rrep1) = http_request(
+        &base,
+        "POST",
+        "/director/rebalance-transitions",
+        Some(&json!({ "genre": "documentary" }).to_string()),
+    );
+    assert_eq!(rc1, 200, "{rrep1}");
+    assert!(
+        rrep1["report"]["upgraded_to_burn_black"].as_u64().unwrap() >= 1,
+        "{rrep1}"
+    );
+    assert_eq!(rrep1["report"]["after_score_0_100"], 100, "{rrep1}");
+
+    let (rc2, rrep2) = http_request(&base, "POST", "/director/rebalance-transitions", Some("{}"));
+    assert_eq!(rc2, 200, "{rrep2}");
+    assert_eq!(rrep2["report"]["upgraded_to_burn_black"], 0, "{rrep2}");
+
+    let (tc2, trep2) = http_request(&base, "POST", "/audit/transitions", Some("{}"));
+    assert_eq!(tc2, 200, "{trep2}");
+    assert_eq!(trep2["report"]["harmony_score_0_100"], 100, "{trep2}");
+}

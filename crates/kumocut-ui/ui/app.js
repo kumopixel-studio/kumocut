@@ -77,6 +77,8 @@
     btnAuditAudioContinuity: document.getElementById("btn-audit-audio-continuity"),
     btnAuditFraming: document.getElementById("btn-audit-framing"),
     btnClosingHero: document.getElementById("btn-closing-hero"),
+    btnAuditTransitions: document.getElementById("btn-audit-transitions"),
+    btnRebalanceTransitions: document.getElementById("btn-rebalance-transitions"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2590,6 +2592,42 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`收尾主景镜头升格失败：${err}`, "error"); }
       finally { els.btnClosingHero.disabled = false; }
+    });
+
+    els.btnAuditTransitions?.addEventListener("click", async () => {
+      els.btnAuditTransitions.disabled = true;
+      showToast("正在体检转场色温冲突、超长溶解与节奏密度…");
+      try {
+        const res = await rpc("audit_transitions", "POST", "/audit/transitions", {});
+        const r = res?.report || {};
+        const msg = `转场色温体检：${r.harmony_score_0_100 ?? 0}/100 · 色温冲突 ${r.color_clash_count ?? 0} · 超长 ${r.duration_issues ?? 0}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
+      } catch (err) { showToast(`转场色温与节奏体检失败：${err}`, "error"); }
+      finally { els.btnAuditTransitions.disabled = false; }
+    });
+
+    els.btnRebalanceTransitions?.addEventListener("click", async () => {
+      els.btnRebalanceTransitions.disabled = true;
+      showToast("正在将跨色温叠化升级为黑场呼吸并收紧冗余转场…");
+      try {
+        const res = await rpc("rebalance_transitions", "POST", "/director/rebalance-transitions", {
+          genre: els.dirGenre?.value || "documentary",
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `转场精修：黑场升级 ${r.upgraded_to_burn_black ?? 0} · 裁短 ${r.durations_clamped ?? 0} · 去冗余 ${r.removed_excess ?? 0} (${r.before_score_0_100 ?? 0}→${r.after_score_0_100 ?? 0})`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`转场色温与节制精修失败：${err}`, "error"); }
+      finally { els.btnRebalanceTransitions.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {
