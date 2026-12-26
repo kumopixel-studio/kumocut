@@ -1,8 +1,8 @@
 # kumocut
 
-**AI-Native video editor & AI Director engine written in Rust (`v2.0.8`)** — CLI, **79-tool MCP server**, declarative Timeline IR, `wgpu` + WGSL GPU shader engine, `cosmic-text` + `tiny-skia` vector graphics, **10-genre AI Director**, pure-Rust **YuNet neural face/landmark `auto-reframe`**, **Descript-style text-based editing**, broadcast vocal DSP & **bar-aligned BGM auto-remix**, **DocuStudio documentary core** (protected zones, reverse ducking, hash-cached narration, 6-file delivery bundle), **canonical link dedup library**, **compliant 4-layer provider registry**, dual-mode **Tauri v2 desktop + `--web` cinema workstation**, and a license-aware CC0 asset hub.
+**AI-Native video editor & AI Director engine written in Rust (`v2.0.12`)** — CLI, **84-tool MCP server**, declarative Timeline IR, `wgpu` + WGSL GPU shader engine, `cosmic-text` + `tiny-skia` vector graphics, **10-genre AI Director**, pure-Rust **YuNet neural face/landmark `auto-reframe`**, **Descript-style text-based editing**, broadcast vocal DSP & **bar-aligned BGM auto-remix**, **DocuStudio documentary core** (protected zones, reverse ducking, hash-cached narration, 6-file delivery bundle), **FCPXML 1.10 / CMX 3600 EDL export**, **optical-flow slow-mo (`minterpolate`)**, **bilingual B-roll matcher**, **multi-aspect batch export**, **thumbnail poster studio**, **canonical link dedup library**, **compliant 4-layer provider registry**, dual-mode **Tauri v2 desktop + `--web` cinema workstation**, and a license-aware CC0 asset hub.
 
-> **中文简介**：`kumocut` 是一款用 Rust 编写、专为 AI Agent 原生设计的开源视频剪辑与导演引擎。在 `v2.0.8` 中，它提供 **79 个 MCP 工具**、**10 大 AI 导演预设品类**（新增 `explore_vlog` 探索纪实）、**15 种矢量包装组件**（新增 `CalloutPointer`、`HighlightBox`、`ProgressTracker`、`HookTitleCard`、`LocationStamp`）、**6 套原创 CC0 17×17×17 `.cube` 3D LUT**、纯 Rust `tract-onnx` + MIT YuNet 神经人脸追踪与活跃说话人切镜、Descript 风格词级文字剪辑（口癖/气口修剪与 Paper Edit）、广播级人声精修（`PodcastStudio` / `VoiceIsolation` / `BroadcastWarm`）+ `rubberband` 保调变速 + 小节级 BGM 自动重混、**DocuStudio 纪录片引擎**（原片保留模式、无环反向闪避、单段 SHA-256 哈希缓存配音、证据核查锁、6 文件成片包导出）、跨平台链接去重库（Douyin / Bilibili / YouTube），以及合规的 **4 层 Provider 注册表** 和 6 标签影院级 **`kumocut-ui --web`** 工作台。
+> **中文简介**：`kumocut` 是一款用 Rust 编写、专为 AI Agent 原生设计的开源视频剪辑与导演引擎。在 `v2.0.12` 中，它提供 **84 个 MCP 工具**、**10 大 AI 导演预设品类**（含 `explore_vlog` 探索纪实）、**15 种矢量包装组件**、**6 套原创 CC0 17×17×17 `.cube` 3D LUT**、纯 Rust `tract-onnx` + MIT YuNet 神经人脸追踪、Descript 风格词级文字剪辑、广播级人声精修 + 小节级 BGM 自动重混、**DocuStudio 纪录片引擎**、**FCPXML 1.10 / CMX 3600 EDL 专业 NLE 互导**、**光流慢放**、**中英双语 B-roll 语义匹配**、**多画幅批量导出**、**高点击封面海报生成**、源素材超长自动钳制、亮底字幕描边加固，以及并发有界缩略图/波形工作池的 6 标签影院级 **`kumocut-ui --web`** 工作台。
 
 ---
 
@@ -20,21 +20,22 @@
 - **`kumocut-ui`**: Dual-mode **Tauri v2 desktop app + `--web` / `--headless` browser AI Studio** (`tiny_http` serving bundled `ui/{index.html, app.js, styles.css}` with zero `/api` prefix): 4-tab workspace featuring **AI 导演** (9 genre cards + smart assistants), live **Health Badge** popover with jump-to-warning, **LUFS** target selector, **`A0 配音/环境`** track with `VP` pill, and full clip **Inspector**.
 - **`kumocut-cli`**: `kumocut` binary with `--json` output across all commands and an 8 MB main-thread stack runner on Windows.
 
-## Capabilities Snapshot (`v2.0.8`)
+## Capabilities Snapshot (`v2.0.12`)
 
 | Layer | Built-in Support |
 | --- | --- |
 | **AI Director Genres (10 Presets)** | `explainer`, `tvc`, `short-drama`, `vlog`, `compare`, `hype-montage`, `podcast-clip`, `documentary`, `knowledge-talk`, `explore-vlog` |
-| **MCP Tools** | **79** JSON-RPC 2.0 tools over stdio |
+| **MCP Tools** | **84** JSON-RPC 2.0 tools over stdio |
 | **Transitions / VFX / LUTs** | **18** GPU transitions · **18** effects · **6** procedural CC0 `17x17x17` `.cube` 3D LUTs (`kodak_2383_warm`, `fuji_eterna_soft`, `teal_orange_blockbuster`, `tokyo_cyber_night`, `apple_clean_tech`, `bleach_bypass_drama`) |
 | **Vector Graphics** | **15** `cosmic-text` + `tiny-skia` kinds (incl. `CalloutPointer`, `HighlightBox`, `ProgressTracker`, `HookTitleCard`, `LocationStamp`, `BarChart`, `QuoteCard`, `ChapterBar`, `CompareLabel`) |
 | **Neural & Text Editing** | Pure-Rust `tract-onnx` + MIT YuNet (`face_detection_yunet_2023mar.onnx`) active-speaker tracking · Descript-style word-timed filler/pause trimming & Paper Edit · `edge-tts` WordBoundary + FFmpeg 9.1 Whisper JSONL |
 | **Studio Audio** | `VoicePolishPreset::{Standard, PodcastStudio, VoiceIsolation, BroadcastWarm}` · `rubberband` pitch-safe speed · pink-filtered `room_tone_db` · bar-aligned `remix-bgm` · acyclic reverse ducking (`original_duck_db`) |
-| **DocuStudio Core** | `PreserveOriginal` / `HighlightRecut` modes · `ProtectedZone` · dual-track ivory/champagne-amber ASS subtitles · SHA-256 hash-cached single-segment narration · lock & fact-check audit · 6-file bundle (`final.mp4`, dual/combined SRT, `script.txt`, `narration_stem.wav`) |
+| **DocuStudio Core** | `PreserveOriginal` / `HighlightRecut` modes · `ProtectedZone` · dual-track ivory/champagne-amber ASS subtitles (`Outline=2, Shadow=3`) · SHA-256 hash-cached single-segment narration · lock & fact-check audit · 6-file bundle |
+| **Pro NLE & Delivery (`v2.0.9`–`v2.0.12`)** | Source-duration overshoot audit & `xfade`-safe render clamping · **FCPXML 1.10** & **CMX 3600 EDL** export · motion-compensated **optical-flow slow-mo (`minterpolate`)** · bilingual CJK+ASCII B-roll matcher · **multi-aspect batch export** (`16:9`/`9:16`/`1:1` w/ auto-reframe) · **thumbnail poster studio** (`HookTitleCard` + Laplacian sharpness/contrast/YuNet face scorer) |
 | **Library & Providers** | Canonical Work ID (Douyin/Bilibili/YouTube) + SHA-256 link dedup · 9-state lifecycle · CSV/JSON export · compliant 4-layer Provider/Account registry (env/keychain refs & `CODEX_HOME` only — zero secret copying/rotation) |
-| **Cinema Studio UI** | Native Tauri v2 desktop & `kumocut-ui --web` 6-tab workstation (`AI 导演`, `纪录片`, `文字剪辑`, `素材库`, `包装`, `协作`) with A-B preview toggle, protected-zone bands, narration editor & Provider status pill |
+| **Cinema Studio UI** | Native Tauri v2 desktop & `kumocut-ui --web` 6-tab workstation (`AI 导演`, `纪录片`, `文字剪辑`, `素材库`, `包装`, `协作`) with A-B preview toggle, protected-zone bands, narration editor, Provider status pill & bounded concurrent media worker pool (max `4` FFmpeg workers) |
 
-## Verified Release Evolution (`v1.1` → `v2.0.8`)
+## Verified Release Evolution (`v1.1` → `v2.0.12`)
 
 - **`v1.1`–`v2.0` (`5a3f1da`)** — 9-genre AI Director, 18 transitions/VFX, 10 vector overlays, 60 MCP tools, live `--web` Studio.
 - **`v2.0.1` (`bff00c5`)** — Word-timed `TimedWord` IR, `edge-tts` `WordBoundary`, FFmpeg 9.1 Whisper JSONL, real `KaraokePop`.
@@ -44,7 +45,11 @@
 - **`v2.0.5` (`9409b6e`)** — 5 retention/docu vector components, safe card edge clamping, 6 CC0 `.cube` LUTs, DocuStudio cinema palette, `文字剪辑` UI tab, MCP `70`.
 - **`v2.0.6` (`bdbfa71`)** — DocuStudio IR, dual-track ivory/amber ASS, acyclic reverse ducking, `docu.rs` hash-cached narration & 6-file bundle, `ExploreVlog` 10th genre (`video=audio=23.70s`, `0 err / 0 warn`, `45.2%` breathing room), MCP `75`.
 - **`v2.0.7` (`fb854fe`)** — Canonical Work ID + SHA-256 link dedup library & compliant 4-layer provider/account registry, MCP `79`.
-- **`v2.0.8`** — 6-tab DocuStudio cinema workstation UI (`纪录片` tab, A-B preview toggle, protected-zone bands, narration editor, Provider pill) & updated docs.
+- **`v2.0.8` (`8d9f68e`)** — 6-tab DocuStudio cinema workstation UI (`纪录片` tab, A-B preview toggle, protected-zone bands, narration editor, Provider pill) & updated docs.
+- **`v2.0.9` (`8730ebb`)** — Source-duration overshoot audit warning & `xfade`-safe render clamping, hardened daylight `Cinema` ASS outline (`Outline=2, Shadow=3`), bounded concurrent UI media worker pool (max `4`).
+- **`v2.0.10` (`93a9651`)** — Pure-Rust **FCPXML 1.10** & **CMX 3600 EDL** pro NLE interoperability (`export fcpxml` / `export edl`), MCP `81`.
+- **`v2.0.11` (`3d186f6`)** — Motion-compensated **optical-flow slow-mo** (`minterpolate`), bilingual CJK+ASCII semantic **B-roll matcher**, and **multi-aspect batch export** (`render-batch`), MCP `83`.
+- **`v2.0.12`** — High-retention **thumbnail poster studio** (`media thumbnail`: Laplacian sharpness + contrast + midtone balance + optional YuNet face bonus + `HookTitleCard`), Wave 3 `ExploreVlog` showcase dogfood & updated docs, MCP `84`.
 
 ## Quickstart
 
@@ -111,7 +116,7 @@ kumocut preview ui ./project.json
 kumocut-ui --web --project ./project.json
 ```
 
-### 3. Launch MCP Server (79 Tools)
+### 3. Launch MCP Server (84 Tools)
 
 ```bash
 kumocut mcp
@@ -141,11 +146,11 @@ All routes are served directly at `http://127.0.0.1:<port>/` (**no `/api` prefix
 - **AI Director**: `POST /director/auto-edit`, `/director/auto-reframe`, `/director/auto-grade`, `/director/snap-beats`, `/director/polish`
 - **Timeline / Session**: `POST /notify`, `/seek`, `/marker`, `/undo`, `/redo`, `/split`, `/clip/update`, `/subtitle/add`, `/effect/add`, `/transition/add`, `/demo-clip`, `/remove`, `/export`
 
-## Honest Scope & Known Limitations (`v2.0.8`)
+## Honest Scope & Known Limitations (`v2.0.12`)
 
 - **Local Whisper model size**: Default `ggml-base.bin` (148 MB) can produce occasional homophones on dramatic ancient-Chinese dialogue or footsteps hallucinations; supply `--asr-model small` for higher accuracy.
-- **Source-duration bounds check**: `timeline add-clip` does not yet automatically reject `--out` past source duration (Wave 3 hardening).
-- **Single-threaded HTTP bridge**: `tiny_http` queues requests sequentially, so initial thumbnail extraction can momentarily delay tab data loads on cold start.
+- **CPU `minterpolate` cost**: Motion-compensated optical-flow slow-mo runs after scaling to canvas size, but long 1080p clips still encode significantly slower than frame-duplicated slow-mo on CPU-only hosts.
+- **FCPXML/EDL round-trip scope**: Export covers primary spine, dissolves, markers/protected zones, subtitles, and audio lanes; custom WGSL shader effects, procedural vector cards, and keyframe speed ramps are rendered into MP4 rather than mapped to proprietary NLE plugins.
 - **Local-first & strictly compliant**: No cloud stock marketplace, no CLI token copying or quota-evasion rotation, and no login/CAPTCHA/DRM/CORS bypass.
 
 ## Asset Policy

@@ -33,8 +33,8 @@ use kumocut_render::{
     export_documentary_bundle, export_multi_aspect, generate_contact_sheet, ingest_media,
     match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
     probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover,
-    transcribe_media, whisper_model_path,
+    render_thumbnail_poster, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1775,6 +1775,28 @@ enum MediaCommands {
         sample_fps: f64,
         #[arg(long)]
         model_path: Option<PathBuf>,
+    },
+    /// Score candidate frames (sharpness, contrast, optional YuNet face bonus) and render a HookTitleCard thumbnail poster.
+    Thumbnail {
+        media: PathBuf,
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+        #[arg(long)]
+        headline: String,
+        #[arg(long, default_value = "")]
+        subheadline: String,
+        #[arg(long, default_value = "")]
+        badge: String,
+        #[arg(long, default_value = "#F59E0B")]
+        accent: String,
+        #[arg(long)]
+        time: Option<f64>,
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+        #[arg(long, default_value_t = 720)]
+        height: u32,
+        #[arg(long, default_value_t = 8)]
+        samples: usize,
     },
 }
 
@@ -4135,6 +4157,43 @@ fn handle_media(json_mode: bool, action: MediaCommands) -> Result<()> {
                 &format!(
                     "Detected {total_faces} face instance(s) across {} sampled frames",
                     frames.len()
+                ),
+            )
+        }
+        MediaCommands::Thumbnail {
+            media,
+            out,
+            headline,
+            subheadline,
+            badge,
+            accent,
+            time,
+            width,
+            height,
+            samples,
+        } => {
+            let report = render_thumbnail_poster(
+                &media,
+                &out,
+                &headline,
+                &subheadline,
+                &badge,
+                &accent,
+                time,
+                width,
+                height,
+                samples,
+            )?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Generated {}x{} thumbnail poster (t={:.2}s, score={:.3}) -> {}",
+                    report.width,
+                    report.height,
+                    report.selected_time_sec,
+                    report.best_candidate.total_score,
+                    report.output_path
                 ),
             )
         }

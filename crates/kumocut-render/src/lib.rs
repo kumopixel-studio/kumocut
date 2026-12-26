@@ -16,6 +16,7 @@ pub mod reframe;
 pub mod render;
 pub mod storyboard;
 pub mod text_edit;
+pub mod thumbnail;
 pub mod voice;
 
 pub use asr::{
@@ -81,6 +82,10 @@ pub use text_edit::{
     EditableTranscript, TextEditOptions, TextEditReport, TokenKind, TranscriptToken,
     apply_text_edits, build_editable_transcript, build_editable_transcript_from_subtitles,
     is_filler_word,
+};
+pub use thumbnail::{
+    ThumbnailCandidate, ThumbnailPosterReport, extract_best_thumbnail_candidates,
+    render_thumbnail_poster,
 };
 pub use voice::{
     VoiceSegment, VoiceSynthOptions, VoiceSynthResult, group_words_into_segments,

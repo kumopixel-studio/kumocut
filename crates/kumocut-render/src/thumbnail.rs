@@ -1,0 +1,354 @@
+use std::fs;
+use std::path::Path;
+
+use image::RgbaImage;
+use serde::{Deserialize, Serialize};
+use tempfile::TempDir;
+
+use kumocut_text::TextRenderer;
+use kumocut_timeline::{VectorOverlayItem, VectorOverlayKind};
+
+use crate::face::{YuNetDetector, default_face_model_path};
+use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
+use crate::probe::probe_media;
+
+const SAMPLE_W: usize = 320;
+const SAMPLE_H: usize = 180;
+const YUNET_DIM: usize = 640;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThumbnailCandidate {
+    pub time_sec: f64,
+    pub sharpness: f64,
+    pub contrast: f64,
+    pub luma_mean: f64,
+    pub face_count: usize,
+    pub face_score: f64,
+    pub total_score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThumbnailPosterReport {
+    pub source: String,
+    pub selected_time_sec: f64,
+    pub output_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub candidates_evaluated: usize,
+    pub best_candidate: ThumbnailCandidate,
+}
+
+fn round3(v: f64) -> f64 {
+    (v * 1000.0).round() / 1000.0
+}
+
+fn score_rgb_frame(rgb: &[u8], w: usize, h: usize) -> (f64, f64, f64, f64) {
+    let n = w * h;
+    let mut luma = Vec::with_capacity(n);
+    let mut sum = 0.0_f64;
+    for i in 0..n {
+        let r = rgb[i * 3] as f64;
+        let g = rgb[i * 3 + 1] as f64;
+        let b = rgb[i * 3 + 2] as f64;
+        let y = 0.299 * r + 0.587 * g + 0.114 * b;
+        luma.push(y);
+        sum += y;
+    }
+    let luma_mean = sum / n.max(1) as f64;
+    let mut var_sum = 0.0_f64;
+    for &y in &luma {
+        let d = y - luma_mean;
+        var_sum += d * d;
+    }
+    let contrast = (var_sum / n.max(1) as f64).sqrt();
+
+    let mut lap_sum = 0.0_f64;
+    let mut lap_sq_sum = 0.0_f64;
+    let mut lap_cnt = 0_usize;
+    for y in 1..h.saturating_sub(1) {
+        let row = y * w;
+        for x in 1..w.saturating_sub(1) {
+            let idx = row + x;
+            let lap =
+                4.0 * luma[idx] - luma[idx - 1] - luma[idx + 1] - luma[idx - w] - luma[idx + w];
+            lap_sum += lap;
+            lap_sq_sum += lap * lap;
+            lap_cnt += 1;
+        }
+    }
+    let lap_mean = lap_sum / lap_cnt.max(1) as f64;
+    let sharpness = ((lap_sq_sum / lap_cnt.max(1) as f64) - lap_mean * lap_mean).max(0.0);
+
+    let exposure_factor = if luma_mean < 35.0 {
+        (luma_mean / 35.0).max(0.10)
+    } else if luma_mean > 225.0 {
+        ((255.0 - luma_mean) / 30.0).max(0.15)
+    } else {
+        1.0
+    };
+    let sharp_norm = (sharpness / 4000.0).min(1.0);
+    let contrast_norm = (contrast / 85.0).min(1.0);
+    let base_score = (sharp_norm * 0.55 + contrast_norm * 0.45) * exposure_factor;
+    (sharpness, contrast, luma_mean, base_score)
+}
+
+fn letterbox_top_left_rgb640(src: &[u8], sw: usize, sh: usize) -> Vec<u8> {
+    let mut dst = vec![0_u8; YUNET_DIM * YUNET_DIM * 3];
+    let scale = (YUNET_DIM as f32 / sw as f32).min(YUNET_DIM as f32 / sh as f32);
+    let nw = ((sw as f32 * scale).round() as usize).clamp(1, YUNET_DIM);
+    let nh = ((sh as f32 * scale).round() as usize).clamp(1, YUNET_DIM);
+    for dy in 0..nh {
+        let sy = ((dy as f32 / nh as f32) * sh as f32).min((sh - 1) as f32) as usize;
+        for dx in 0..nw {
+            let sx = ((dx as f32 / nw as f32) * sw as f32).min((sw - 1) as f32) as usize;
+            let si = (sy * sw + sx) * 3;
+            let di = (dy * YUNET_DIM + dx) * 3;
+            dst[di] = src[si];
+            dst[di + 1] = src[si + 1];
+            dst[di + 2] = src[si + 2];
+        }
+    }
+    dst
+}
+
+/// Samples candidate frames across a video and scores them by Laplacian sharpness, contrast, midtone balance, and optional YuNet face bonus.
+pub fn extract_best_thumbnail_candidates(
+    media: &Path,
+    count: usize,
+    use_face_bonus: bool,
+) -> Result<Vec<ThumbnailCandidate>, RenderError> {
+    ensure_ffmpeg()?;
+    if !media.exists() {
+        return Err(RenderError::Probe(format!(
+            "media file does not exist: {}",
+            media.display()
+        )));
+    }
+    let info = probe_media(media)?;
+    let dur = info.duration_sec.max(0.05);
+    let n = count.clamp(3, 16);
+    let frame_bytes = SAMPLE_W * SAMPLE_H * 3;
+
+    let (start_t, sample_dur, sample_fps, expected_frames) = if dur <= 0.2 {
+        (0.0, dur, 1.0, 1_usize)
+    } else {
+        let start = dur * 0.05;
+        let span = (dur * 0.90).max(0.05);
+        let fps = (n as f64 / span).clamp(0.2, 30.0);
+        (start, span, fps, n)
+    };
+
+    let output = run_command(
+        "ffmpeg",
+        &[
+            "-v".to_string(),
+            "error".to_string(),
+            "-ss".to_string(),
+            format!("{start_t:.3}"),
+            "-t".to_string(),
+            format!("{sample_dur:.3}"),
+            "-i".to_string(),
+            media.to_string_lossy().to_string(),
+            "-vf".to_string(),
+            format!("fps={sample_fps:.4},scale={SAMPLE_W}:{SAMPLE_H}"),
+            "-frames:v".to_string(),
+            expected_frames.to_string(),
+            "-f".to_string(),
+            "rawvideo".to_string(),
+            "-pix_fmt".to_string(),
+            "rgb24".to_string(),
+            "-".to_string(),
+        ],
+    )?;
+
+    let raw = output.stdout;
+    let decoded_count = raw.len() / frame_bytes;
+    if decoded_count == 0 {
+        return Err(RenderError::Probe(format!(
+            "no video frames decoded from {}",
+            media.display()
+        )));
+    }
+
+    let mut entries: Vec<(ThumbnailCandidate, &[u8])> = Vec::with_capacity(decoded_count);
+    for i in 0..decoded_count {
+        let slice = &raw[i * frame_bytes..(i + 1) * frame_bytes];
+        let (sharpness, contrast, luma_mean, base_score) =
+            score_rgb_frame(slice, SAMPLE_W, SAMPLE_H);
+        let t = (start_t + (i as f64 + 0.5) / sample_fps).min((dur - 0.02).max(0.0));
+        entries.push((
+            ThumbnailCandidate {
+                time_sec: round3(t),
+                sharpness: round3(sharpness),
+                contrast: round3(contrast),
+                luma_mean: round3(luma_mean),
+                face_count: 0,
+                face_score: 0.0,
+                total_score: round3(base_score),
+            },
+            slice,
+        ));
+    }
+
+    entries.sort_by(|a, b| b.0.total_score.total_cmp(&a.0.total_score));
+
+    // Optional YuNet face bonus evaluated on the top-3 sharpest frames only (fast).
+    let model_path = default_face_model_path();
+    if use_face_bonus
+        && model_path.exists()
+        && let Ok(detector) = YuNetDetector::load(&model_path)
+    {
+        for (cand, rgb) in entries.iter_mut().take(3) {
+            let buf640 = letterbox_top_left_rgb640(rgb, SAMPLE_W, SAMPLE_H);
+            if let Ok(faces) = detector.detect_rgb(&buf640, 0.55)
+                && !faces.is_empty()
+            {
+                let max_score = faces.iter().map(|f| f.score as f64).fold(0.0_f64, f64::max);
+                cand.face_count = faces.len();
+                cand.face_score = round3(max_score);
+                cand.total_score = round3(cand.total_score + 0.35 * max_score);
+            }
+        }
+        entries.sort_by(|a, b| b.0.total_score.total_cmp(&a.0.total_score));
+    }
+
+    Ok(entries.into_iter().map(|(c, _)| c).collect())
+}
+
+fn composite_overlay_rgba(dst: &mut RgbaImage, ov_rgba: &[u8], ow: u32, oh: u32, ox: i32, oy: i32) {
+    let dw = dst.width() as i32;
+    let dh = dst.height() as i32;
+    for y in 0..oh as i32 {
+        let dy = oy + y;
+        if dy < 0 || dy >= dh {
+            continue;
+        }
+        for x in 0..ow as i32 {
+            let dx = ox + x;
+            if dx < 0 || dx >= dw {
+                continue;
+            }
+            let si = ((y as u32 * ow + x as u32) * 4) as usize;
+            let sa = ov_rgba[si + 3] as f32 / 255.0;
+            if sa <= 1e-4 {
+                continue;
+            }
+            let sr = ov_rgba[si] as f32 / 255.0;
+            let sg = ov_rgba[si + 1] as f32 / 255.0;
+            let sb = ov_rgba[si + 2] as f32 / 255.0;
+
+            let p = dst.get_pixel_mut(dx as u32, dy as u32);
+            let dr = p[0] as f32 / 255.0;
+            let dg = p[1] as f32 / 255.0;
+            let db = p[2] as f32 / 255.0;
+            let da = p[3] as f32 / 255.0;
+
+            let out_a = sa + da * (1.0 - sa);
+            if out_a > 1e-5 {
+                let r = (sr * sa + dr * da * (1.0 - sa)) / out_a;
+                let g = (sg * sa + dg * da * (1.0 - sa)) / out_a;
+                let b = (sb * sa + db * da * (1.0 - sa)) / out_a;
+                p[0] = (r * 255.0).round().clamp(0.0, 255.0) as u8;
+                p[1] = (g * 255.0).round().clamp(0.0, 255.0) as u8;
+                p[2] = (b * 255.0).round().clamp(0.0, 255.0) as u8;
+                p[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Renders a high-retention thumbnail poster (`1280x720` default) with subtle vignette/scrim and a `HookTitleCard` overlay.
+#[allow(clippy::too_many_arguments)]
+pub fn render_thumbnail_poster(
+    media: &Path,
+    out_path: &Path,
+    headline: &str,
+    subheadline: &str,
+    badge: &str,
+    accent_color: &str,
+    time_sec: Option<f64>,
+    width: u32,
+    height: u32,
+    samples: usize,
+) -> Result<ThumbnailPosterReport, RenderError> {
+    ensure_ffmpeg()?;
+    let w = width.max(320);
+    let h = height.max(180);
+
+    let candidates = extract_best_thumbnail_candidates(media, samples, true)?;
+    let candidates_evaluated = candidates.len();
+    let best_candidate = candidates.first().cloned().ok_or_else(|| {
+        RenderError::Probe(format!(
+            "no thumbnail candidates found in {}",
+            media.display()
+        ))
+    })?;
+    let selected_time_sec = time_sec.unwrap_or(best_candidate.time_sec).max(0.0);
+
+    let tmp = TempDir::new()?;
+    let bg_png = tmp.path().join("bg.png");
+    let vf = format!(
+        "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},vignette=PI/5,drawbox=x=0:y=ih*0.52:w=iw:h=ih*0.48:color=black@0.42:t=fill"
+    );
+    let _ = run_command(
+        "ffmpeg",
+        &[
+            "-v".to_string(),
+            "error".to_string(),
+            "-ss".to_string(),
+            format!("{selected_time_sec:.3}"),
+            "-i".to_string(),
+            media.to_string_lossy().to_string(),
+            "-frames:v".to_string(),
+            "1".to_string(),
+            "-vf".to_string(),
+            vf,
+            "-y".to_string(),
+            bg_png.to_string_lossy().to_string(),
+        ],
+    )?;
+
+    let mut base = image::open(&bg_png)
+        .map_err(|e| RenderError::Probe(format!("open extracted thumbnail PNG: {e}")))?
+        .to_rgba8();
+
+    let card_item = VectorOverlayItem {
+        id: "thumb_hook".to_string(),
+        start_sec: 0.0,
+        end_sec: 2.0,
+        x: 0.5,
+        y: 0.72,
+        kind: VectorOverlayKind::HookTitleCard {
+            headline: headline.to_string(),
+            subheadline: subheadline.to_string(),
+            badge: badge.to_string(),
+            accent_color: if accent_color.trim().is_empty() {
+                "#F59E0B".to_string()
+            } else {
+                accent_color.to_string()
+            },
+        },
+        keyframes: Vec::new(),
+    };
+    let mut renderer = TextRenderer::new();
+    let ov = renderer.rasterize_vector_overlay(&card_item, w, h, 1.0)?;
+    composite_overlay_rgba(&mut base, &ov.rgba, ov.width, ov.height, ov.x_px, ov.y_px);
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    base.save(out_path)
+        .map_err(|e| RenderError::Probe(format!("save thumbnail poster PNG: {e}")))?;
+
+    Ok(ThumbnailPosterReport {
+        source: media.to_string_lossy().to_string(),
+        selected_time_sec: round3(selected_time_sec),
+        output_path: out_path.to_string_lossy().to_string(),
+        width: w,
+        height: h,
+        candidates_evaluated,
+        best_candidate,
+    })
+}

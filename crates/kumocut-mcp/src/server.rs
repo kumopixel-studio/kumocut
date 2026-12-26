@@ -28,8 +28,8 @@ use kumocut_render::{
     export_documentary_bundle, export_multi_aspect, generate_contact_sheet, ingest_media,
     match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
     probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover,
-    transcribe_media, whisper_model_path,
+    render_thumbnail_poster, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -2300,6 +2300,30 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 account_id,
             ))?)
         }
+        "media_generate_thumbnail" => {
+            let media = Path::new(req_str(args, "media")?);
+            let out = Path::new(req_str(args, "out")?);
+            let headline = req_str(args, "headline")?;
+            let subheadline = opt_str(args, "subheadline").unwrap_or("");
+            let badge = opt_str(args, "badge").unwrap_or("");
+            let accent = opt_str(args, "accent").unwrap_or("#F59E0B");
+            let time_sec = opt_f64(args, "time_sec");
+            let width = opt_f64(args, "width").unwrap_or(1280.0).max(320.0) as u32;
+            let height = opt_f64(args, "height").unwrap_or(720.0).max(180.0) as u32;
+            let samples = opt_f64(args, "samples").unwrap_or(8.0).clamp(3.0, 16.0) as usize;
+            Ok(serde_json::to_value(render_thumbnail_poster(
+                media,
+                out,
+                headline,
+                subheadline,
+                badge,
+                accent,
+                time_sec,
+                width,
+                height,
+                samples,
+            )?)?)
+        }
         "director_match_broll" => {
             let beats: Vec<BrollBeatQuery> = if let Some(val) = args.get("beats") {
                 serde_json::from_value(val.clone())?
@@ -3720,6 +3744,26 @@ fn tool_definitions() -> Value {
                     "registry": { "type": "string" }
                 },
                 "required": ["provider_id"]
+            }
+        }),
+        json!({
+            "name": "media_generate_thumbnail",
+            "description": "Score candidate frames by sharpness, contrast, midtone balance, and optional YuNet face bonus, then composite a HookTitleCard thumbnail poster.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "string" },
+                    "out": { "type": "string" },
+                    "headline": { "type": "string" },
+                    "subheadline": { "type": "string" },
+                    "badge": { "type": "string" },
+                    "accent": { "type": "string" },
+                    "time_sec": { "type": "number" },
+                    "width": { "type": "integer" },
+                    "height": { "type": "integer" },
+                    "samples": { "type": "integer" }
+                },
+                "required": ["media", "out", "headline"]
             }
         }),
         json!({

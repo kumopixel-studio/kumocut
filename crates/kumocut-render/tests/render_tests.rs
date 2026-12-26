@@ -4586,3 +4586,67 @@ fn v2011_optical_flow_broll_matcher_and_multi_aspect_batch() {
     assert_eq!((info_9.width, info_9.height), (Some(1080), Some(1920)));
     assert!(report.exports[1].reframed);
 }
+
+#[test]
+fn v2012_thumbnail_scorer_and_poster_renderer() {
+    use kumocut_render::{extract_best_thumbnail_candidates, render_thumbnail_poster};
+
+    let dir = TempDir::new().unwrap();
+    let mixed = dir.path().join("mixed.mp4");
+    // 0..1.0s flat dark frame, 1.0..2.0s crisp high-contrast testsrc2
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x101010:duration=1.0:size=320x180:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=1.0:size=320x180:rate=24",
+        "-filter_complex",
+        "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        mixed.to_str().unwrap(),
+    ]);
+
+    let cands = extract_best_thumbnail_candidates(&mixed, 8, false).unwrap();
+    assert!(
+        cands.len() >= 4,
+        "expected >=4 scored frames, got {}",
+        cands.len()
+    );
+    assert!(
+        cands[0].time_sec >= 0.95,
+        "expected crisp high-contrast testsrc2 (>=0.95s) ranked first, got {:?}",
+        cands
+    );
+    assert!(cands[0].total_score > cands.last().unwrap().total_score + 0.3);
+
+    let poster_png = dir.path().join("poster.png");
+    let rep = render_thumbnail_poster(
+        &mixed,
+        &poster_png,
+        "探索 **2026** 城市",
+        "实拍纪实短片",
+        "4K DOCU",
+        "#F59E0B",
+        None,
+        1280,
+        720,
+        8,
+    )
+    .unwrap();
+    assert!(poster_png.is_file());
+    let img = image::open(&poster_png).unwrap();
+    assert_eq!((img.width(), img.height()), (1280, 720));
+    assert_eq!(rep.width, 1280);
+    assert_eq!(rep.height, 720);
+}

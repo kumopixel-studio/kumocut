@@ -1,9 +1,9 @@
 ---
 name: kumocut
-description: Use kumocut v2.0.8 (CLI, 79-tool MCP server, or 6-tab kumocut-ui --web cinema workstation) as a native-multimodal-first AI video director across 10 genre presets (including explore_vlog): DocuStudio PreserveOriginal documentary core (protected zones, reverse ducking, hash-cached narration, 6-file delivery bundle), YuNet neural face/landmark auto-reframe, Descript-style text-based editing, broadcast vocal DSP & bar-aligned BGM auto-remix, 15 vector overlay kinds, 6 CC0 procedural 3D LUTs, canonical link dedup library, and compliant 4-layer provider registry.
+description: Use kumocut v2.0.12 (CLI, 84-tool MCP server, or 6-tab kumocut-ui --web cinema workstation) as a native-multimodal-first AI video director across 10 genre presets (including explore_vlog): DocuStudio PreserveOriginal documentary core, FCPXML 1.10 / CMX 3600 EDL export, optical-flow slow-mo, bilingual B-roll matcher, multi-aspect batch export, thumbnail poster studio, YuNet neural face/landmark auto-reframe, Descript-style text-based editing, broadcast vocal DSP & bar-aligned BGM auto-remix, 15 vector overlay kinds, 6 CC0 procedural 3D LUTs, canonical link dedup library, and compliant 4-layer provider registry.
 ---
 
-# kumocut v2.0.8 AI Director & Editor Playbook
+# kumocut v2.0.12 AI Director & Editor Playbook
 
 Editing is **emotion, story progression, audio-visual continuity, and restraint** — never pasting static stickers, mismatched music, or cluttered captions onto footage. Use `kumocut` CLI/MCP end-to-end instead of shelling out to raw `ffmpeg`.
 
@@ -30,7 +30,7 @@ Editing is **emotion, story progression, audio-visual continuity, and restraint*
 | `documentary` (人文纪录片) | 5s natural ambience cold-open + L-cut (`audio_lag=1.0–1.6s`) | `FilmHalation` + `QuoteCard` + minimal bottom captions | Restrained piano bloom after natural sound |
 | `explore_vlog` (探索纪实) | 5-act quest spine (`抵达→初印象→探寻→困境→落点`), `PreserveOriginal` | `LocationStamp` + `ProgressTracker` + dual-track ivory/amber ASS | Reverse ducking (`-11 dB`) preserving live ambience (`>=28%` breathing room) |
 
-*(Added in `v2.0.1`–`v2.0.8`: word-timed `KaraokePop`, Descript `transcript` edit, YuNet `auto-reframe --mode neural`, `audio remix-bgm` / `enhance-speech`, `asset synth-luts`, `docu` suite, `library` dedup, and compliant `provider` registry — **79 MCP tools**, **15 vector overlays**, **6 CC0 `.cube` LUTs**.)*
+*(Added in `v2.0.1`–`v2.0.12`: word-timed `KaraokePop`, Descript `transcript` edit, YuNet `auto-reframe --mode neural`, `audio remix-bgm` / `enhance-speech`, `asset synth-luts`, `docu` suite, `library` dedup, compliant `provider` registry, source-duration clamp & bounded UI media workers, `export fcpxml|edl`, `--optical-flow` slow-mo, `director match-broll`, `render-batch`, and `media thumbnail` — **84 MCP tools**, **15 vector overlays**, **6 CC0 `.cube` LUTs**.)*
 
 *(Annual recap and standalone 16:9→9:16 smart-reframe pipelines are also verified using combinations of these primitives.)*
 
@@ -98,4 +98,4 @@ Editing is **emotion, story progression, audio-visual continuity, and restraint*
 - Never commit or redistribute non-CC0 assets (`redistribute_allowed: false`); keep all scratch/rendered media outside the Git repository.
 - On FFmpeg 9.1, always route `blend` filters through planar **`format=gbrp`** (never packed `rgb24`).
 - `kumocut-render` automatically externalizes long graphs via `-/filter_complex <file>` to avoid Windows 32 KB command-line limits, and `kumocut-cli` runs on an 8 MB main-thread stack on Windows.
-- Be honest about limits: `auto-reframe` is heuristic (not neural face/pose tracking), and there is no word-level transcript timeline deletion or built-in stock marketplace.
+- Be honest about limits: `auto-reframe` combines YuNet neural face tracking (when `face_detection_yunet_2023mar.onnx` is cached) with heuristic fallback, CPU `minterpolate` optical flow is slower on long 1080p clips, FCPXML/EDL exports structure/dissolves/markers/lanes rather than proprietary GPU shader plugins, and there is no built-in stock marketplace.
