@@ -10,6 +10,7 @@ pub mod probe;
 pub mod reframe;
 pub mod render;
 pub mod storyboard;
+pub mod text_edit;
 pub mod voice;
 
 pub use asr::{
@@ -48,6 +49,11 @@ pub use reframe::{
 };
 pub use render::{RenderBackend, RenderOptions, RenderResult, render_frame_rgba, render_project};
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};
+pub use text_edit::{
+    EditableTranscript, TextEditOptions, TextEditReport, TokenKind, TranscriptToken,
+    apply_text_edits, build_editable_transcript, build_editable_transcript_from_subtitles,
+    is_filler_word,
+};
 pub use voice::{
     VoiceSegment, VoiceSynthOptions, VoiceSynthResult, group_words_into_segments,
     parse_vtt_segments, synthesize_voiceover,

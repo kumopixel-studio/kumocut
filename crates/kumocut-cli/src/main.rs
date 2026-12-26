@@ -19,15 +19,16 @@ use kumocut_mcp::run_stdio_server;
 use kumocut_render::{
     AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions,
     DirectorAutoEditOptions, DirectorGenre, FfmpegWhisperBackend, IngestOptions, MockAsrBackend,
-    OpenAiWhisperHttpBackend, RenderBackend, RenderOptions, TranscriptImportBackend,
-    VoiceSynthOptions, WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_media_library,
-    analyze_video, apply_transcript_to_project, audit_audio, audit_cut_continuity,
-    auto_cut_into_project, auto_grade_project, auto_reframe_project, detect_scene_cuts,
-    detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
-    download_whisper_model, ensure_ffmpeg, generate_contact_sheet, ingest_media,
-    probe_clip_color_stats, probe_media, probe_subject_trajectory, render_project,
-    snap_range_to_cuts, snap_timeline_to_beats, synthesize_voiceover, transcribe_media,
-    whisper_model_path,
+    OpenAiWhisperHttpBackend, RenderBackend, RenderOptions, TextEditOptions,
+    TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
+    analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
+    apply_transcript_to_project, audit_audio, audit_cut_continuity, auto_cut_into_project,
+    auto_grade_project, auto_reframe_project, build_editable_transcript,
+    build_editable_transcript_from_subtitles, detect_scene_cuts, detect_silence_gaps,
+    director_auto_edit, director_polish, director_review_pack, download_whisper_model,
+    ensure_ffmpeg, generate_contact_sheet, ingest_media, probe_clip_color_stats, probe_media,
+    probe_subject_trajectory, render_project, snap_range_to_cuts, snap_timeline_to_beats,
+    synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -650,6 +651,11 @@ enum Commands {
     Director {
         #[command(subcommand)]
         action: Box<DirectorCommands>,
+    },
+    /// Descript/Premiere-style text-based editing (inspect tokens, trim fillers/pauses, reorder).
+    Transcript {
+        #[command(subcommand)]
+        action: Box<TranscriptCommands>,
     },
     /// Render a timeline project into an MP4 video via FFmpeg or GPU shader pipeline.
     Render(Box<RenderArgs>),
@@ -1799,6 +1805,7 @@ fn real_main() -> Result<()> {
         Commands::Media { action } => handle_media(json_mode, *action),
         Commands::Voice { action } => handle_voice(json_mode, *action),
         Commands::Director { action } => handle_director(json_mode, *action),
+        Commands::Transcript { action } => handle_transcript(json_mode, *action),
         Commands::Render(args) => handle_render(json_mode, *args),
         Commands::Mcp => run_stdio_server(),
     }
@@ -3937,6 +3944,225 @@ fn handle_director(json_mode: bool, action: DirectorCommands) -> Result<()> {
                 &format!(
                     "Review pack ready: {} ({:.2}s, {} warnings)",
                     report.proxy_path, report.total_duration_sec, report.warning_count
+                ),
+            )
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum TranscriptCommands {
+    /// Inspect editable word & pause tokens mapped to video_track source timestamps.
+    Inspect {
+        project: PathBuf,
+        #[arg(long)]
+        asr_json: Option<PathBuf>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        language: Option<String>,
+        #[arg(long, default_value_t = 0.35)]
+        min_pause: f64,
+    },
+    /// Remove Chinese/English filler words and compress long pauses to natural breath padding.
+    TrimFillers {
+        project: PathBuf,
+        #[arg(long)]
+        asr_json: Option<PathBuf>,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        language: Option<String>,
+        #[arg(long, default_value_t = 0.35)]
+        min_pause: f64,
+        #[arg(long, default_value_t = 0.40)]
+        max_pause: f64,
+        #[arg(long, default_value_t = 0.14)]
+        breath_pad: f64,
+        #[arg(long)]
+        keep_fillers: bool,
+        #[arg(long)]
+        extra_fillers: Option<String>,
+    },
+    /// Apply explicit delete/keep/reorder Paper Edit token IDs onto the timeline.
+    Edit {
+        project: PathBuf,
+        #[arg(long)]
+        asr_json: Option<PathBuf>,
+        #[arg(long)]
+        delete_ids: Option<String>,
+        #[arg(long)]
+        keep_ids: Option<String>,
+        #[arg(long)]
+        reorder_ids: Option<String>,
+        #[arg(long)]
+        max_pause: Option<f64>,
+        #[arg(long, default_value_t = 0.14)]
+        breath_pad: f64,
+        #[arg(long)]
+        remove_fillers: bool,
+    },
+}
+
+fn load_or_build_transcript(
+    project: &TimelineProject,
+    asr_json: Option<&Path>,
+    model: Option<&str>,
+    language: Option<&str>,
+    min_pause: f64,
+) -> Result<kumocut_render::EditableTranscript> {
+    if let Some(ap) = asr_json {
+        let raw = fs::read_to_string(ap)?;
+        let asr: kumocut_render::AsrTranscript =
+            serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
+        return Ok(build_editable_transcript(project, &asr, min_pause));
+    }
+    if (model.is_some() || project.subtitle_track.is_empty())
+        && let Some(first) = project.video_track.first()
+    {
+        let model_ref = model.unwrap_or("base");
+        let mp = {
+            let p = PathBuf::from(model_ref);
+            if p.exists() {
+                p
+            } else {
+                whisper_model_path(model_ref)
+            }
+        };
+        if mp.exists() {
+            let backend = FfmpegWhisperBackend::new(mp, true);
+            let opts = AsrOptions {
+                language: language.map(ToString::to_string),
+                word_timestamps: true,
+                ..Default::default()
+            };
+            if let Ok(asr) = transcribe_media(Path::new(&first.source), &backend, &opts) {
+                return Ok(build_editable_transcript(project, &asr, min_pause));
+            }
+        }
+    }
+    Ok(build_editable_transcript_from_subtitles(project, min_pause))
+}
+
+fn parse_usize_csv(raw: Option<String>) -> Vec<usize> {
+    raw.unwrap_or_default()
+        .split(',')
+        .filter_map(|s| s.trim().parse::<usize>().ok())
+        .collect()
+}
+
+#[inline(never)]
+fn handle_transcript(json_mode: bool, action: TranscriptCommands) -> Result<()> {
+    match action {
+        TranscriptCommands::Inspect {
+            project,
+            asr_json,
+            model,
+            language,
+            min_pause,
+        } => {
+            let p = load_project(&project)?;
+            let tx = load_or_build_transcript(
+                &p,
+                asr_json.as_deref(),
+                model.as_deref(),
+                language.as_deref(),
+                min_pause,
+            )?;
+            emit(
+                json_mode,
+                &tx,
+                &format!(
+                    "Transcript: {} tokens (fillers={}, long_pauses={}, dur={:.2}s)",
+                    tx.tokens.len(),
+                    tx.filler_count,
+                    tx.long_pause_count,
+                    tx.total_duration_sec
+                ),
+            )
+        }
+        TranscriptCommands::TrimFillers {
+            project,
+            asr_json,
+            model,
+            language,
+            min_pause,
+            max_pause,
+            breath_pad,
+            keep_fillers,
+            extra_fillers,
+        } => {
+            let extras: Vec<String> = extra_fillers
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let opts = TextEditOptions {
+                remove_fillers: !keep_fillers,
+                max_pause_sec: Some(max_pause),
+                breath_pad_sec: breath_pad,
+                extra_fillers: extras,
+                ..Default::default()
+            };
+            let (report, _) = mutate_and_save(&project, |p| {
+                let tx = load_or_build_transcript(
+                    p,
+                    asr_json.as_deref(),
+                    model.as_deref(),
+                    language.as_deref(),
+                    min_pause,
+                )?;
+                Ok(apply_text_edits(p, &tx, &opts)?)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Trimmed {:.2}s -> {:.2}s (saved {:.2}s, fillers={}, pauses={}, clips={}, subs={})",
+                    report.original_duration_sec,
+                    report.edited_duration_sec,
+                    report.saved_sec,
+                    report.fillers_removed,
+                    report.pauses_trimmed,
+                    report.clips_created,
+                    report.subtitles_rebuilt
+                ),
+            )
+        }
+        TranscriptCommands::Edit {
+            project,
+            asr_json,
+            delete_ids,
+            keep_ids,
+            reorder_ids,
+            max_pause,
+            breath_pad,
+            remove_fillers,
+        } => {
+            let opts = TextEditOptions {
+                remove_fillers,
+                max_pause_sec: max_pause,
+                breath_pad_sec: breath_pad,
+                delete_ids: parse_usize_csv(delete_ids),
+                keep_ids: parse_usize_csv(keep_ids),
+                reorder_ids: parse_usize_csv(reorder_ids),
+                ..Default::default()
+            };
+            let (report, _) = mutate_and_save(&project, |p| {
+                let tx = load_or_build_transcript(p, asr_json.as_deref(), None, None, 0.35)?;
+                Ok(apply_text_edits(p, &tx, &opts)?)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Text edit applied: {:.2}s -> {:.2}s (saved {:.2}s, clips={}, subs={})",
+                    report.original_duration_sec,
+                    report.edited_duration_sec,
+                    report.saved_sec,
+                    report.clips_created,
+                    report.subtitles_rebuilt
                 ),
             )
         }

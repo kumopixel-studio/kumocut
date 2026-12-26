@@ -16,15 +16,16 @@ use kumocut_assets::{
 use kumocut_render::{
     AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions,
     DirectorAutoEditOptions, DirectorGenre, FfmpegWhisperBackend, IngestOptions, MockAsrBackend,
-    OpenAiWhisperHttpBackend, RenderBackend, RenderOptions, TranscriptImportBackend,
-    VoiceSynthOptions, WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_media_library,
-    analyze_video, apply_transcript_to_project, audit_audio, audit_cut_continuity,
-    auto_cut_into_project, auto_grade_project, auto_reframe_project, detect_scene_cuts,
-    detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
-    download_whisper_model, ensure_ffmpeg, generate_contact_sheet, ingest_media,
-    probe_clip_color_stats, probe_media, probe_subject_trajectory, render_project,
-    snap_range_to_cuts, snap_timeline_to_beats, synthesize_voiceover, transcribe_media,
-    whisper_model_path,
+    OpenAiWhisperHttpBackend, RenderBackend, RenderOptions, TextEditOptions,
+    TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
+    analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
+    apply_transcript_to_project, audit_audio, audit_cut_continuity, auto_cut_into_project,
+    auto_grade_project, auto_reframe_project, build_editable_transcript,
+    build_editable_transcript_from_subtitles, detect_scene_cuts, detect_silence_gaps,
+    director_auto_edit, director_polish, director_review_pack, download_whisper_model,
+    ensure_ffmpeg, generate_contact_sheet, ingest_media, probe_clip_color_stats, probe_media,
+    probe_subject_trajectory, render_project, snap_range_to_cuts, snap_timeline_to_beats,
+    synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1972,6 +1973,90 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let p = load_project(proj_path)?;
             Ok(serde_json::to_value(director_review_pack(&p, out_dir)?)?)
         }
+        "transcript_inspect" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let p = load_project(proj_path)?;
+            let min_pause = opt_f64(args, "min_pause_sec").unwrap_or(0.35);
+            let tx = if let Some(asr_path) = opt_str(args, "asr_json") {
+                let raw = std::fs::read_to_string(asr_path)?;
+                let asr: kumocut_render::AsrTranscript =
+                    serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
+                build_editable_transcript(&p, &asr, min_pause)
+            } else {
+                build_editable_transcript_from_subtitles(&p, min_pause)
+            };
+            Ok(serde_json::to_value(tx)?)
+        }
+        "transcript_trim_fillers" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let min_pause = opt_f64(args, "min_pause_sec").unwrap_or(0.35);
+            let asr_json_path = opt_str(args, "asr_json").map(PathBuf::from);
+            let opts = TextEditOptions {
+                remove_fillers: !opt_bool(args, "keep_fillers", false),
+                max_pause_sec: Some(opt_f64(args, "max_pause_sec").unwrap_or(0.40)),
+                breath_pad_sec: opt_f64(args, "breath_pad_sec").unwrap_or(0.14),
+                extra_fillers: args
+                    .get("extra_fillers")
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_str)
+                            .map(ToString::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                ..Default::default()
+            };
+            let (report, _) = mutate_project(proj_path, |p| {
+                let tx = if let Some(ref ap) = asr_json_path {
+                    let raw = std::fs::read_to_string(ap)?;
+                    let asr: kumocut_render::AsrTranscript =
+                        serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
+                    build_editable_transcript(p, &asr, min_pause)
+                } else {
+                    build_editable_transcript_from_subtitles(p, min_pause)
+                };
+                Ok(apply_text_edits(p, &tx, &opts)?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "transcript_apply_edits" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let min_pause = opt_f64(args, "min_pause_sec").unwrap_or(0.35);
+            let asr_json_path = opt_str(args, "asr_json").map(PathBuf::from);
+            let parse_ids = |key: &str| -> Vec<usize> {
+                args.get(key)
+                    .and_then(Value::as_array)
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(Value::as_u64)
+                            .map(|v| v as usize)
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            let opts = TextEditOptions {
+                remove_fillers: opt_bool(args, "remove_fillers", false),
+                max_pause_sec: args.get("max_pause_sec").and_then(Value::as_f64),
+                breath_pad_sec: opt_f64(args, "breath_pad_sec").unwrap_or(0.14),
+                delete_ids: parse_ids("delete_ids"),
+                keep_ids: parse_ids("keep_ids"),
+                reorder_ids: parse_ids("reorder_ids"),
+                ..Default::default()
+            };
+            let (report, _) = mutate_project(proj_path, |p| {
+                let tx = if let Some(ref ap) = asr_json_path {
+                    let raw = std::fs::read_to_string(ap)?;
+                    let asr: kumocut_render::AsrTranscript =
+                        serde_json::from_str(raw.trim_start_matches('\u{feff}'))?;
+                    build_editable_transcript(p, &asr, min_pause)
+                } else {
+                    build_editable_transcript_from_subtitles(p, min_pause)
+                };
+                Ok(apply_text_edits(p, &tx, &opts)?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
         "asset_fetch_cc0_starter" => {
             let out_dir = Path::new(req_str(args, "dir")?);
             let catalog = opt_str(args, "catalog").map(PathBuf::from);
@@ -3013,6 +3098,55 @@ fn tool_definitions() -> Value {
                     "out_dir": { "type": "string" }
                 },
                 "required": ["project", "out_dir"]
+            }
+        }),
+        json!({
+            "name": "transcript_inspect",
+            "description": "Build a Descript-style editable word+pause transcript mapped to video_track source timestamps (detects Chinese/English fillers and long pauses).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "asr_json": { "type": "string" },
+                    "min_pause_sec": { "type": "number" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "transcript_trim_fillers",
+            "description": "Remove Chinese/English filler words and compress long pauses down to natural breath padding while remapping word-synced subtitles (with undo).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "asr_json": { "type": "string" },
+                    "min_pause_sec": { "type": "number" },
+                    "max_pause_sec": { "type": "number" },
+                    "breath_pad_sec": { "type": "number" },
+                    "keep_fillers": { "type": "boolean" },
+                    "extra_fillers": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "transcript_apply_edits",
+            "description": "Apply text-based video edits (delete_ids, keep_ids, Paper Edit reorder_ids) to video_track and rebuild remapped word-synced subtitles (with undo).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "asr_json": { "type": "string" },
+                    "min_pause_sec": { "type": "number" },
+                    "remove_fillers": { "type": "boolean" },
+                    "max_pause_sec": { "type": "number" },
+                    "breath_pad_sec": { "type": "number" },
+                    "delete_ids": { "type": "array", "items": { "type": "integer" } },
+                    "keep_ids": { "type": "array", "items": { "type": "integer" } },
+                    "reorder_ids": { "type": "array", "items": { "type": "integer" } }
+                },
+                "required": ["project"]
             }
         }),
         json!({

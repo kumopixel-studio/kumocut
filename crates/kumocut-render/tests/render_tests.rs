@@ -3747,3 +3747,176 @@ fn v14_director_auto_edit_and_polish_zero_warnings() {
     .unwrap();
     assert!(r.duration_sec > 3.5);
 }
+
+#[test]
+fn v202_text_based_editing_fillers_pauses_and_reorder() {
+    use kumocut_render::{
+        AsrSegment, AsrTranscript, AsrWord, TextEditOptions, TokenKind, apply_text_edits,
+        build_editable_transcript, is_filler_word,
+    };
+
+    assert!(is_filler_word("嗯，", &[]));
+    assert!(is_filler_word("那个", &[]));
+    assert!(is_filler_word("Um", &[]));
+    assert!(is_filler_word("basically", &[]));
+    assert!(!is_filler_word("未来", &[]));
+
+    let dir = TempDir::new().unwrap();
+    let src_mp4 = dir.path().join("talk.mp4");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=navy:s=320x180:d=6.0:r=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=6.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-shortest",
+            src_mp4.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let mut proj = TimelineProject::new_with_preset("v202_tx", ProjectPreset::Landscape16x9);
+    proj.canvas.width = 320;
+    proj.canvas.height = 180;
+    proj.add_video_clip(
+        src_mp4.to_string_lossy().as_ref(),
+        0.0,
+        6.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+
+    // Leading 0.8s pause, filler "嗯", word "核心", 1.5s interior pause, filler "um", word "方案", trailing 0.9s pause
+    let asr = AsrTranscript {
+        backend: "mock".to_string(),
+        language: Some("zh".to_string()),
+        duration_sec: 6.0,
+        segments: vec![AsrSegment {
+            id: 0,
+            start_sec: 0.8,
+            end_sec: 5.1,
+            text: "嗯 核心 um 方案".to_string(),
+            words: vec![
+                AsrWord {
+                    word: "嗯".into(),
+                    start_sec: 0.8,
+                    end_sec: 1.2,
+                    probability: Some(0.99),
+                },
+                AsrWord {
+                    word: "核心".into(),
+                    start_sec: 1.2,
+                    end_sec: 2.0,
+                    probability: Some(0.99),
+                },
+                AsrWord {
+                    word: "um".into(),
+                    start_sec: 3.5,
+                    end_sec: 3.9,
+                    probability: Some(0.99),
+                },
+                AsrWord {
+                    word: "方案".into(),
+                    start_sec: 4.1,
+                    end_sec: 5.1,
+                    probability: Some(0.99),
+                },
+            ],
+        }],
+    };
+
+    let tx = build_editable_transcript(&proj, &asr, 0.35);
+    assert_eq!(tx.filler_count, 2);
+    assert!(tx.long_pause_count >= 3);
+    assert!(tx.tokens.iter().any(|t| t.kind == TokenKind::Pause));
+
+    let mut trimmed = proj.clone();
+    let rep = apply_text_edits(
+        &mut trimmed,
+        &tx,
+        &TextEditOptions {
+            remove_fillers: true,
+            max_pause_sec: Some(0.40),
+            breath_pad_sec: 0.14,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(rep.fillers_removed, 2);
+    assert!(rep.pauses_trimmed >= 3);
+    assert!(rep.saved_sec > 2.5);
+    assert!(trimmed.total_duration_sec() < 3.0);
+    assert!(!trimmed.subtitle_track.is_empty());
+    assert!(
+        trimmed
+            .subtitle_track
+            .iter()
+            .all(|s| !s.text.contains('嗯') && !s.text.contains("um"))
+    );
+    // Verify next_id_counters synced cleanly (no collision on future add)
+    let next_id = trimmed
+        .add_video_clip(
+            src_mp4.to_string_lossy().as_ref(),
+            0.0,
+            0.5,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    assert!(
+        !trimmed.video_track[..trimmed.video_track.len() - 1]
+            .iter()
+            .any(|c| c.id == next_id)
+    );
+    trimmed.video_track.pop();
+
+    // Render trimmed timeline cleanly
+    let out_mp4 = dir.path().join("v202_trimmed.mp4");
+    render_project(
+        &trimmed,
+        &RenderOptions {
+            output_path: out_mp4.clone(),
+            backend: RenderBackend::Ffmpeg,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(out_mp4.exists());
+
+    // Paper Edit reordering test: put "方案" before "核心"
+    let core_id = tx.tokens.iter().find(|t| t.text == "核心").unwrap().id;
+    let plan_id = tx.tokens.iter().find(|t| t.text == "方案").unwrap().id;
+    let mut reordered = proj.clone();
+    apply_text_edits(
+        &mut reordered,
+        &tx,
+        &TextEditOptions {
+            remove_fillers: false,
+            max_pause_sec: None,
+            reorder_ids: vec![plan_id, core_id],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let joined: String = reordered
+        .subtitle_track
+        .iter()
+        .map(|s| s.text.as_str())
+        .collect();
+    assert!(joined.find("方案").unwrap() < joined.find("核心").unwrap());
+}
