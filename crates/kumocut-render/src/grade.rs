@@ -3,14 +3,15 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use kumocut_timeline::{
-    CinemaLook, CinemaStyleConfig, DocuEditMode, IssueSeverity, LutConfig, TimelineProject,
-    TransitionKind, validate_project,
+    CinemaLook, CinemaStyleConfig, ClipMotion, DocuEditMode, IssueSeverity, LutConfig,
+    TimelineProject, TransitionKind, normalize_subtitles, validate_project,
 };
 
 use crate::audit::{audit_cut_continuity, probe_clip_color_stats};
 use crate::director::DirectorGenre;
 use crate::docu::audit_documentary;
 use crate::ffmpeg::RenderError;
+use crate::probe::probe_media;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoGradeClipResult {
@@ -323,5 +324,84 @@ pub fn evaluate_quality_gate(
         blocking_errors,
         warnings,
         suggestions,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AutoFixReport {
+    pub before_score: u32,
+    pub after_score: u32,
+    pub before_warnings: usize,
+    pub after_warnings: usize,
+    pub passed_after: bool,
+    pub fixes_applied: Vec<String>,
+}
+
+/// Self-healing quality gate pass: normalizes subtitles, clamps source-duration overshoots,
+/// adds subtle motion to static long clips (`>8.5s`), and optionally softens harsh luminance cuts.
+pub fn auto_fix_quality_gate(
+    project: &mut TimelineProject,
+    apply_grade: bool,
+) -> Result<AutoFixReport, RenderError> {
+    let before = evaluate_quality_gate(project, None, 0)?;
+    let mut fixes_applied = Vec::new();
+
+    let norm = normalize_subtitles(project, 0.02, 0.0);
+    if norm.overlaps_fixed > 0 || norm.empty_removed > 0 || norm.out_of_bounds_clamped > 0 {
+        fixes_applied.push(format!(
+            "normalized subtitles (overlaps={}, empty={}, clamped={})",
+            norm.overlaps_fixed, norm.empty_removed, norm.out_of_bounds_clamped
+        ));
+    }
+
+    let mut overshoot_fixed = 0_usize;
+    for clip in &mut project.video_track {
+        if let Ok(info) = probe_media(Path::new(&clip.source))
+            && info.duration_sec > 0.1
+            && clip.out_sec > info.duration_sec + 0.01
+        {
+            clip.out_sec =
+                ((info.duration_sec - 0.02).max(clip.in_sec + 0.10) * 100.0).round() / 100.0;
+            overshoot_fixed += 1;
+        }
+    }
+    if overshoot_fixed > 0 {
+        fixes_applied.push(format!(
+            "clamped {overshoot_fixed} source-duration overshoot clip(s)"
+        ));
+    }
+
+    let mut static_fixed = 0_usize;
+    for clip in &mut project.video_track {
+        if clip.motion == ClipMotion::None && clip.duration_sec() > 8.5 {
+            clip.motion = ClipMotion::SlowZoomIn;
+            static_fixed += 1;
+        }
+    }
+    if static_fixed > 0 {
+        fixes_applied.push(format!(
+            "added SlowZoomIn to {static_fixed} static long clip(s)"
+        ));
+    }
+
+    if apply_grade {
+        let cut_check = audit_cut_continuity(project, None)?;
+        if cut_check.cut_jumps.iter().any(|j| j.warning) {
+            let g_rep = auto_grade_project(project, None, true)?;
+            fixes_applied.push(format!(
+                "auto-graded {} clip(s) (seams_softened={})",
+                g_rep.clips_graded, g_rep.seams_softened
+            ));
+        }
+    }
+
+    let after = evaluate_quality_gate(project, None, 0)?;
+    Ok(AutoFixReport {
+        before_score: before.score_0_100,
+        after_score: after.score_0_100,
+        before_warnings: before.warning_count,
+        after_warnings: after.warning_count,
+        passed_after: after.passed,
+        fixes_applied,
     })
 }

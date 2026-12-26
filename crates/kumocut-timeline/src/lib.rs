@@ -9,8 +9,8 @@ pub mod validate;
 
 pub use history::{HistoryStore, history_path, push_undo_snapshot, redo, undo};
 pub use interop::{
-    apply_bilingual_translations, export_chapters_text, export_edl, export_fcpxml, export_srt,
-    export_vtt, import_bilingual_srt,
+    SubtitleNormalizeReport, apply_bilingual_translations, export_chapters_text, export_edl,
+    export_fcpxml, export_srt, export_vtt, import_bilingual_srt, normalize_subtitles,
 };
 pub use macros::{MacroParams, MacroResult, apply_macro};
 pub use model::{

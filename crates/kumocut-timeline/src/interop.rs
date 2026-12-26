@@ -2,6 +2,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::path::Path;
 
+use serde::{Deserialize, Serialize};
+
 use crate::model::{
     AudioBedKind, ProtectedZoneKind, SubtitlePosition, SubtitleSource, SubtitleStyle,
     TimelineProject, effective_transition_overlap_sec,
@@ -730,4 +732,115 @@ pub fn import_bilingual_srt(
         ids.push(id);
     }
     Ok(ids)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleNormalizeReport {
+    pub subtitles_scanned: usize,
+    pub empty_removed: usize,
+    pub overlaps_fixed: usize,
+    pub out_of_bounds_clamped: usize,
+    pub long_holds_trimmed: usize,
+}
+
+fn round2_t(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+/// Normalizes subtitle text/timing: removes empties, sorts chronologically, clamps to video bounds,
+/// optionally trims long holds, enforces `min_gap_sec` between same-position lines, and clamps `TimedWord`s.
+pub fn normalize_subtitles(
+    project: &mut TimelineProject,
+    min_gap_sec: f64,
+    max_duration_sec: f64,
+) -> SubtitleNormalizeReport {
+    let gap = min_gap_sec.clamp(0.0, 0.25);
+    let subtitles_scanned = project.subtitle_track.len();
+    let mut empty_removed = 0_usize;
+    let mut overlaps_fixed = 0_usize;
+    let mut out_of_bounds_clamped = 0_usize;
+    let mut long_holds_trimmed = 0_usize;
+
+    project.subtitle_track.retain_mut(|sub| {
+        sub.text = sub.text.trim().to_string();
+        if let Some(ref sec) = sub.secondary_text {
+            let trimmed = sec.trim().to_string();
+            sub.secondary_text = (!trimmed.is_empty()).then_some(trimmed);
+        }
+        if sub.text.is_empty() {
+            empty_removed += 1;
+            false
+        } else {
+            true
+        }
+    });
+
+    project.subtitle_track.sort_by(|a, b| {
+        a.start_sec
+            .total_cmp(&b.start_sec)
+            .then_with(|| a.end_sec.total_cmp(&b.end_sec))
+    });
+
+    let video_dur = project.total_duration_sec();
+    for sub in &mut project.subtitle_track {
+        if video_dur > 0.25 {
+            let mut clamped = false;
+            if sub.end_sec > video_dur {
+                sub.end_sec = round2_t(video_dur);
+                clamped = true;
+            }
+            if sub.start_sec < 0.0 {
+                sub.start_sec = 0.0;
+                clamped = true;
+            }
+            if sub.start_sec >= sub.end_sec - 0.10 {
+                sub.start_sec = round2_t((sub.end_sec - 0.15).max(0.0));
+                clamped = true;
+            }
+            if clamped {
+                out_of_bounds_clamped += 1;
+            }
+        }
+        if max_duration_sec > 0.5 && sub.end_sec - sub.start_sec > max_duration_sec {
+            sub.end_sec = round2_t(sub.start_sec + max_duration_sec);
+            long_holds_trimmed += 1;
+        }
+    }
+
+    for i in 1..project.subtitle_track.len() {
+        let same_pos = project.subtitle_track[i - 1].position == project.subtitle_track[i].position;
+        if !same_pos {
+            continue;
+        }
+        let prev_start = project.subtitle_track[i - 1].start_sec;
+        let prev_end = project.subtitle_track[i - 1].end_sec;
+        let cur_start = project.subtitle_track[i].start_sec;
+        if prev_end + gap > cur_start {
+            let new_prev_end = round2_t((cur_start - gap).max(prev_start + 0.15));
+            project.subtitle_track[i - 1].end_sec = new_prev_end;
+            if project.subtitle_track[i - 1].end_sec + gap > project.subtitle_track[i].start_sec {
+                let new_cur_start = round2_t(project.subtitle_track[i - 1].end_sec + gap);
+                project.subtitle_track[i].start_sec = new_cur_start;
+                if project.subtitle_track[i].end_sec < new_cur_start + 0.20 {
+                    project.subtitle_track[i].end_sec = round2_t(new_cur_start + 0.20);
+                }
+            }
+            overlaps_fixed += 1;
+        }
+    }
+
+    for sub in &mut project.subtitle_track {
+        for w in &mut sub.words {
+            w.start_sec = w.start_sec.clamp(sub.start_sec, sub.end_sec);
+            w.end_sec = w.end_sec.clamp(w.start_sec, sub.end_sec);
+        }
+    }
+
+    SubtitleNormalizeReport {
+        subtitles_scanned,
+        empty_removed,
+        overlaps_fixed,
+        out_of_bounds_clamped,
+        long_holds_trimmed,
+    }
 }

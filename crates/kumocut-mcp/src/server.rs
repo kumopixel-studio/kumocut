@@ -22,8 +22,8 @@ use kumocut_render::{
     TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
     apply_genre_cinema_look, apply_text_edits, apply_transcript_to_project, audit_audio,
-    audit_cut_continuity, audit_documentary, auto_cut_into_project, auto_grade_project,
-    auto_punch_in_project, auto_reframe_project, build_editable_transcript,
+    audit_cut_continuity, audit_documentary, auto_cut_into_project, auto_fix_quality_gate,
+    auto_grade_project, auto_punch_in_project, auto_reframe_project, build_editable_transcript,
     build_editable_transcript_from_subtitles, build_short_project_from_candidate,
     detect_available_hw_encoders, detect_faces_in_clip, detect_scene_cuts, detect_silence_gaps,
     director_auto_edit, director_polish, director_review_pack, download_face_model,
@@ -45,8 +45,8 @@ use kumocut_timeline::{
     TimelineBatchOp, TimelineError, TimelineProject, TransitionKind, VectorOverlayKind,
     VoicePolishPreset, WeChatTheme, apply_bilingual_translations, apply_macro,
     export_chapters_text, export_edl, export_fcpxml, export_srt, export_vtt, import_bilingual_srt,
-    load_or_init_preview_state, load_project, mutate_preview_state_locked, push_undo_snapshot,
-    redo, save_project, touch_preview_state, undo, with_project_lock,
+    load_or_init_preview_state, load_project, mutate_preview_state_locked, normalize_subtitles,
+    push_undo_snapshot, redo, save_project, touch_preview_state, undo, with_project_lock,
 };
 
 pub fn run_stdio_server() -> Result<()> {
@@ -1742,6 +1742,22 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 video,
                 max_warnings,
             )?)?)
+        }
+        "audit_auto_fix" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let apply_grade = opt_bool(args, "apply_grade", true);
+            let (report, _) = mutate_project(proj_path, |p| {
+                auto_fix_quality_gate(p, apply_grade).map_err(|e| anyhow!(e))
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_normalize_subtitles" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let min_gap = opt_f64(args, "min_gap_sec").unwrap_or(0.02);
+            let max_dur = opt_f64(args, "max_duration_sec").unwrap_or(0.0);
+            let (report, _) =
+                mutate_project(proj_path, |p| Ok(normalize_subtitles(p, min_gap, max_dur)))?;
+            Ok(serde_json::to_value(report)?)
         }
         "timeline_apply_look" => {
             let proj_path = Path::new(req_str(args, "project")?);
@@ -3475,6 +3491,31 @@ fn tool_definitions() -> Value {
                     "project": { "type": "string" },
                     "video": { "type": "string" },
                     "max_warnings": { "type": "integer" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "audit_auto_fix",
+            "description": "Self-heal Quality Gate warnings (normalize subtitles, clamp source overshoots, add SlowZoomIn to static >8.5s clips, and optionally auto-grade).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "apply_grade": { "type": "boolean" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_normalize_subtitles",
+            "description": "Remove empty subtitles, sort chronologically, clamp bounds, enforce min_gap_sec between same-position lines, and clamp TimedWords.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "min_gap_sec": { "type": "number" },
+                    "max_duration_sec": { "type": "number" }
                 },
                 "required": ["project"]
             }

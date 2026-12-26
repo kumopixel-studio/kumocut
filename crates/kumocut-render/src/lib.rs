@@ -64,8 +64,8 @@ pub use ffmpeg::{
     RenderError, ensure_ffmpeg, ensure_ffprobe, escape_ffmpeg_filter_path, find_default_font,
 };
 pub use grade::{
-    AutoGradeClipResult, AutoGradeReport, CinemaLookReport, QualityGateReport,
-    apply_genre_cinema_look, auto_grade_project, evaluate_quality_gate,
+    AutoFixReport, AutoGradeClipResult, AutoGradeReport, CinemaLookReport, QualityGateReport,
+    apply_genre_cinema_look, auto_fix_quality_gate, auto_grade_project, evaluate_quality_gate,
 };
 pub use highlight::{HighlightSelectionReport, HighlightWindow, select_best_clip_segment};
 pub use hw::{

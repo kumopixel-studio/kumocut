@@ -967,6 +967,7 @@ pub fn director_auto_edit(
                 cursor += piece_dur;
             }
         }
+        kumocut_timeline::normalize_subtitles(&mut project, 0.02, 0.0);
     }
 
     // 6. Background Music + automatic MainDialogue sidechain ducking

@@ -1568,3 +1568,55 @@ fn v2026_bilingual_srt_and_batch_translation_import() {
         Some("Updated EN 1")
     );
 }
+
+#[test]
+fn v2034_normalize_subtitles_clamps_overlap_and_words() {
+    use kumocut_timeline::{SubtitleAnimation, TimedWord, normalize_subtitles};
+
+    let mut p = TimelineProject::new_with_preset("norm_test", ProjectPreset::Landscape16x9);
+    let _ = p.add_subtitle_with_words(
+        0.5,
+        2.69,
+        " 第一句 ",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+        SubtitleAnimation::None,
+        vec![TimedWord {
+            text: "第一句".into(),
+            start_sec: 0.4,
+            end_sec: 2.8,
+            confidence: Some(0.9),
+            is_filler: false,
+        }],
+    );
+    let _ = p.add_subtitle(
+        2.68,
+        4.0,
+        "第二句",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+    );
+    p.subtitle_track.push(kumocut_timeline::SubtitleItem {
+        id: "sub_blank".into(),
+        start_sec: 4.2,
+        end_sec: 4.8,
+        text: "   ".into(),
+        style: SubtitleStyle::Cinema,
+        position: SubtitlePosition::Bottom,
+        animation: SubtitleAnimation::None,
+        fade_in_ms: None,
+        fade_out_ms: None,
+        words: vec![],
+        source: kumocut_timeline::SubtitleSource::Standard,
+        secondary_text: None,
+    });
+
+    let rep = normalize_subtitles(&mut p, 0.02, 0.0);
+    assert_eq!(rep.empty_removed, 1);
+    assert_eq!(rep.overlaps_fixed, 1);
+    assert_eq!(p.subtitle_track.len(), 2);
+    assert_eq!(p.subtitle_track[0].text, "第一句");
+    assert!(p.subtitle_track[0].end_sec <= p.subtitle_track[1].start_sec - 0.02 + 1e-6);
+    assert!(p.subtitle_track[0].words[0].start_sec >= p.subtitle_track[0].start_sec);
+    assert!(p.subtitle_track[0].words[0].end_sec <= p.subtitle_track[0].end_sec);
+}

@@ -485,6 +485,7 @@ pub fn build_short_project_from_candidate(
         }
     }
 
+    kumocut_timeline::normalize_subtitles(&mut proj, 0.02, 0.0);
     let _ = auto_reframe_project(&mut proj, 3.0, true);
     Ok(proj)
 }
