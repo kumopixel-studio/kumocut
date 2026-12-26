@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -1877,4 +1877,155 @@ pub fn audit_audio_mix_balance(
         warnings,
         suggestions,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoryCoherenceMismatch {
+    pub time_sec: f64,
+    pub clause_text: String,
+    pub expected_concepts: Vec<String>,
+    pub actual_source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoryCoherenceReport {
+    pub clauses_total: usize,
+    pub clauses_with_visual_cue: usize,
+    pub matched_clauses: usize,
+    pub semantic_alignment_ratio: f64,
+    pub distinct_sources_used: usize,
+    pub unused_candidate_sources: Vec<String>,
+    pub story_score_0_100: u32,
+    pub mismatches: Vec<StoryCoherenceMismatch>,
+}
+
+/// Audits whether video clips match the visual concepts mentioned in overlapping VO/subtitle clauses
+/// (or markers when no subtitles exist) and detects unused candidate media files.
+pub fn audit_story_coherence(
+    project: &TimelineProject,
+    candidate_paths: &[PathBuf],
+) -> StoryCoherenceReport {
+    let mut clauses: Vec<(f64, f64, String)> = Vec::new();
+    if !project.subtitle_track.is_empty() {
+        for sub in &project.subtitle_track {
+            clauses.extend(crate::broll::split_text_into_semantic_clauses(
+                &sub.text,
+                sub.start_sec,
+                sub.end_sec,
+            ));
+        }
+    } else if !project.markers.is_empty() {
+        let total = project.total_duration_sec().max(0.5);
+        for (i, mk) in project.markers.iter().enumerate() {
+            let st = mk.time_sec;
+            let en = project
+                .markers
+                .get(i + 1)
+                .map(|m| m.time_sec)
+                .unwrap_or(total)
+                .max(st + 0.25);
+            clauses.extend(crate::broll::split_text_into_semantic_clauses(
+                &mk.label, st, en,
+            ));
+        }
+    }
+
+    let clips = project.inspect().video_clips;
+    let used_sources_full: HashSet<String> = clips.iter().map(|c| c.source.clone()).collect();
+    let used_stems: HashSet<String> = clips
+        .iter()
+        .map(|c| {
+            Path::new(&c.source)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&c.source)
+                .to_lowercase()
+        })
+        .collect();
+    let mut unused_candidate_sources = Vec::new();
+    for cp in candidate_paths {
+        let fname = cp
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        if !fname.is_empty() && !used_stems.contains(&fname.to_lowercase()) {
+            unused_candidate_sources.push(fname);
+        }
+    }
+
+    let mut clauses_with_visual_cue = 0_usize;
+    let mut matched_clauses = 0_usize;
+    let mut mismatches = Vec::new();
+    for (s, e, text) in &clauses {
+        let expected: Vec<String> = crate::broll::extract_bilingual_terms(text)
+            .into_iter()
+            .filter(|t| t.starts_with("concept_"))
+            .collect();
+        if expected.is_empty() {
+            continue;
+        }
+        clauses_with_visual_cue += 1;
+        let mid_t = (s + e) * 0.5;
+        let active_clip = clips
+            .iter()
+            .find(|c| mid_t >= c.timeline_start_sec && mid_t <= c.timeline_end_sec)
+            .or_else(|| {
+                clips.iter().min_by(|a, b| {
+                    let da = ((a.timeline_start_sec + a.timeline_end_sec) * 0.5 - mid_t).abs();
+                    let db = ((b.timeline_start_sec + b.timeline_end_sec) * 0.5 - mid_t).abs();
+                    da.total_cmp(&db)
+                })
+            });
+        let (actual_name, clip_concepts): (String, HashSet<String>) = if let Some(c) = active_clip {
+            let stem = Path::new(&c.source)
+                .file_stem()
+                .and_then(|st| st.to_str())
+                .unwrap_or("");
+            let fname = Path::new(&c.source)
+                .file_name()
+                .and_then(|st| st.to_str())
+                .unwrap_or(&c.source)
+                .to_string();
+            let cs = crate::broll::extract_bilingual_terms(stem)
+                .into_iter()
+                .filter(|t| t.starts_with("concept_"))
+                .collect();
+            (fname, cs)
+        } else {
+            ("none".to_string(), HashSet::new())
+        };
+        if expected.iter().any(|ex| clip_concepts.contains(ex)) {
+            matched_clauses += 1;
+        } else {
+            mismatches.push(StoryCoherenceMismatch {
+                time_sec: round2(*s),
+                clause_text: text.clone(),
+                expected_concepts: expected,
+                actual_source: actual_name,
+            });
+        }
+    }
+
+    let semantic_alignment_ratio = if clauses_with_visual_cue == 0 {
+        1.0
+    } else {
+        matched_clauses as f64 / clauses_with_visual_cue as f64
+    };
+    let penalty = (unused_candidate_sources.len() as i32 * 8).min(20);
+    let base_score = if clauses_with_visual_cue == 0 {
+        100
+    } else {
+        (semantic_alignment_ratio * 100.0).round() as i32
+    };
+    StoryCoherenceReport {
+        clauses_total: clauses.len(),
+        clauses_with_visual_cue,
+        matched_clauses,
+        semantic_alignment_ratio: round2(semantic_alignment_ratio),
+        distinct_sources_used: used_sources_full.len(),
+        unused_candidate_sources,
+        story_score_0_100: (base_score - penalty).clamp(0, 100) as u32,
+        mismatches,
+    }
 }

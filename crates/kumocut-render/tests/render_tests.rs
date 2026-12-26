@@ -9888,3 +9888,181 @@ fn v2109_clause_broll_chapter_cards_podcast_restraint_and_docu_grade_s() {
         clamped_p.total_duration_sec()
     );
 }
+
+#[test]
+fn v2113_semantic_cut_switches_story_coherence_end_card_and_podcast_grade_s() {
+    use kumocut_render::{
+        DirectorAutoEditOptions, DirectorGenre, apply_breathing_end_card, audit_story_coherence,
+        director_auto_edit, director_master_finish, sync_broll_to_vo,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let train_mp4 = tmp.path().join("tokyo_yamanote.mp4");
+    let ocean_mp4 = tmp.path().join("ocean_waves.mp4");
+    let art2_mp4 = tmp.path().join("art2_rollout.mp4");
+    let crowd_mp4 = tmp.path().join("carnival_crowd.mp4");
+    for (p, col) in [
+        (&train_mp4, "0x336699"),
+        (&ocean_mp4, "0x114466"),
+        (&art2_mp4, "0x334455"),
+        (&crowd_mp4, "0x993333"),
+    ] {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={col}:size=320x180:rate=24:duration=6.0"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    }
+    let cands = vec![
+        train_mp4.clone(),
+        ocean_mp4.clone(),
+        art2_mp4.clone(),
+        crowd_mp4.clone(),
+    ];
+
+    // 1. Multi-clause CJK VO auto-edit switches shots cleanly and includes all 4 candidate sources
+    let (ev_p, _) = director_auto_edit(&DirectorAutoEditOptions {
+        project_name: "v2113_evlog".to_string(),
+        genre: DirectorGenre::ExploreVlog,
+        media_paths: cands.clone(),
+        media_descriptions: Vec::new(),
+        voice_text: Some(
+            "早上抵达东京山手线，午后听着海岸线涨潮，接着赶往火箭发射场，最后在人群与鼓点里收尾。"
+                .to_string(),
+        ),
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: Some("24H 漫游".to_string()),
+        subtitle_author: None,
+        chapters: vec!["抵达东京\n海岸停留\n发射场落幕".to_string()],
+        quote_highlight: None,
+        target_duration_sec: Some(22.0),
+        work_dir: tmp.path().join("ev_w"),
+        allow_offline_tts: true,
+    })
+    .unwrap();
+    let sc_ev = audit_story_coherence(&ev_p, &cands);
+    assert!(
+        sc_ev.unused_candidate_sources.is_empty(),
+        "expected all 4 sources used: {sc_ev:?}, clips={:?}",
+        ev_p.video_track
+    );
+    assert!(
+        sc_ev.story_score_0_100 >= 75,
+        "expected high story coherence: {sc_ev:?}"
+    );
+
+    // 2. audit_story_coherence flags scrambled clips then climbs to 100 after sync_broll_to_vo
+    let mut sp = TimelineProject::new_with_preset("v2113_story", ProjectPreset::Landscape16x9);
+    for p in [&ocean_mp4, &crowd_mp4, &train_mp4] {
+        sp.add_video_clip(
+            p.to_string_lossy().to_string(),
+            0.0,
+            3.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    }
+    sp.add_subtitle(
+        0.0,
+        3.0,
+        "清晨抵达东京山手线",
+        kumocut_timeline::SubtitleStyle::Cinema,
+        kumocut_timeline::SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    sp.add_subtitle(
+        3.0,
+        6.0,
+        "午后听着海岸线涨潮",
+        kumocut_timeline::SubtitleStyle::Cinema,
+        kumocut_timeline::SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    sp.add_subtitle(
+        6.0,
+        9.0,
+        "最后在人群与鼓点里收尾",
+        kumocut_timeline::SubtitleStyle::Cinema,
+        kumocut_timeline::SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    let bad = audit_story_coherence(&sp, &[]);
+    assert!(bad.mismatches.len() >= 2, "{bad:?}");
+    let _ = sync_broll_to_vo(&mut sp, &[], &[]).unwrap();
+    let good = audit_story_coherence(&sp, &[]);
+    assert_eq!(good.story_score_0_100, 100, "{good:?}");
+    assert!(good.mismatches.is_empty(), "{good:?}");
+
+    // 3. apply_breathing_end_card adds HookTitleCard + FadeOut + smooth BGM fade (idempotent)
+    let bgm_wav = tmp.path().join("bgm.wav");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=220:sample_rate=48000:duration=10.0",
+        "-c:a",
+        "pcm_s16le",
+        "-y",
+        bgm_wav.to_str().unwrap(),
+    ]);
+    sp.add_bgm(
+        bgm_wav.to_string_lossy().to_string(),
+        0.0,
+        Some(9.0),
+        -14.0,
+        false,
+        0.2,
+        0.2,
+        None,
+    )
+    .unwrap();
+    let ec1 = apply_breathing_end_card(
+        &mut sp,
+        "记录每一次出发",
+        Some("2026 尾声"),
+        None,
+        2.5,
+        None,
+    )
+    .unwrap();
+    assert!(ec1.fade_out_added, "{ec1:?}");
+    assert!(ec1.bgm_fade_smoothed, "{ec1:?}");
+    assert!(!ec1.replaced_existing, "{ec1:?}");
+    assert!(sp.bgm_track[0].fade_out_sec >= 0.85);
+    let ec2 =
+        apply_breathing_end_card(&mut sp, "新的片尾落版", None, Some("END"), 2.2, None).unwrap();
+    assert!(ec2.replaced_existing, "{ec2:?}");
+    assert_eq!(
+        sp.vector_overlays
+            .iter()
+            .filter(|v| matches!(
+                v.kind,
+                kumocut_timeline::VectorOverlayKind::HookTitleCard { .. }
+            ))
+            .count(),
+        1
+    );
+
+    // 4. PodcastClip director_master_finish keeps stings=0 AND hits pacing=100
+    let sfx_dir = tmp.path().join("sfx");
+    let mut pod_p = sp.clone();
+    pod_p.vector_overlays.clear();
+    pod_p.sfx_track.clear();
+    let pod_mf = director_master_finish(&mut pod_p, DirectorGenre::PodcastClip, &sfx_dir).unwrap();
+    assert_eq!(pod_mf.climax_stings_added, 0, "{pod_mf:?}");
+    assert_eq!(pod_mf.after_pacing_score, 100, "{pod_mf:?}");
+}

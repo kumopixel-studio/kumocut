@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use image::{Rgba, RgbaImage};
 use kumocut_assets::{analyze_wav, synthesize_cinema_sfx, synthesize_starter_sfx};
 use kumocut_timeline::{
-    AudioBedKind, ClipMotion, EasingKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty,
-    SubtitlePosition, TimelineProject, TransitionKind, VectorOverlayKind, VideoClip, WeChatTheme,
+    AudioBedKind, ClipMotion, EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe,
+    KeyframeProperty, SubtitlePosition, TimelineProject, TransitionKind, VectorOverlayKind,
+    VideoClip, WeChatTheme,
 };
 
 use crate::director::DirectorGenre;
@@ -4903,5 +4904,140 @@ pub fn build_chapter_cards(
         chapter_bars_written,
         markers_synced,
         progress_bar_added,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EndCardReport {
+    pub headline: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub fade_out_added: bool,
+    pub bgm_fade_smoothed: bool,
+    pub replaced_existing: bool,
+}
+
+/// Idempotently appends a breathing closing `HookTitleCard` with smooth fade-in/out keyframes,
+/// ensures a closing `EffectKind::FadeOut`, and smooths trailing BGM fade-out (>= 0.85s).
+pub fn apply_breathing_end_card(
+    project: &mut TimelineProject,
+    headline: &str,
+    subheadline: Option<&str>,
+    badge: Option<&str>,
+    duration_sec: f64,
+    accent_color: Option<&str>,
+) -> Result<EndCardReport, RenderError> {
+    let total_dur = project.total_duration_sec();
+    if total_dur < 3.0 {
+        return Err(RenderError::Timeline(format!(
+            "apply_breathing_end_card requires timeline >= 3.0s (got {total_dur:.2}s)"
+        )));
+    }
+    let trimmed = headline.trim();
+    if trimmed.is_empty() {
+        return Err(RenderError::Timeline(
+            "end card headline cannot be empty".to_string(),
+        ));
+    }
+
+    let d = duration_sec.clamp(1.6, 4.0).min(total_dur * 0.40);
+    let end_sec = ((total_dur - 0.15).max(d + 0.1) * 100.0).round() / 100.0;
+    let start_sec = ((end_sec - d).max(0.0) * 100.0).round() / 100.0;
+    let is_portrait = project.canvas.height > project.canvas.width;
+    let y = if is_portrait { 0.42 } else { 0.44 };
+    let accent = accent_color
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("#F59E0B")
+        .to_string();
+
+    let prev_len = project.vector_overlays.len();
+    project.vector_overlays.retain(|v| {
+        !(matches!(v.kind, VectorOverlayKind::HookTitleCard { .. })
+            && v.start_sec >= total_dur * 0.55)
+    });
+    let replaced_existing = project.vector_overlays.len() < prev_len;
+
+    let card_id = project
+        .add_vector_overlay(
+            start_sec,
+            end_sec,
+            0.5,
+            y,
+            VectorOverlayKind::HookTitleCard {
+                headline: trimmed.to_string(),
+                subheadline: subheadline.unwrap_or_default().trim().to_string(),
+                badge: badge.unwrap_or("KUMOCUT").trim().to_string(),
+                accent_color: accent,
+            },
+        )
+        .map_err(|e| RenderError::Timeline(e.to_string()))?;
+    if let Some(item) = project.vector_overlays.iter_mut().find(|v| v.id == card_id) {
+        let local_dur = (end_sec - start_sec).max(0.6);
+        let fi = 0.35_f64.min(local_dur * 0.30);
+        let fo_start = (local_dur - 0.45).max(fi + 0.1);
+        item.keyframes = vec![
+            Keyframe {
+                property: KeyframeProperty::Opacity,
+                time_sec: 0.0,
+                value: 0.0,
+                easing: EasingKind::EaseOut,
+            },
+            Keyframe {
+                property: KeyframeProperty::Opacity,
+                time_sec: fi,
+                value: 1.0,
+                easing: EasingKind::Linear,
+            },
+            Keyframe {
+                property: KeyframeProperty::Opacity,
+                time_sec: fo_start,
+                value: 1.0,
+                easing: EasingKind::EaseIn,
+            },
+            Keyframe {
+                property: KeyframeProperty::Opacity,
+                time_sec: local_dur,
+                value: 0.0,
+                easing: EasingKind::Linear,
+            },
+        ];
+    }
+
+    let has_fade_out = project
+        .effects
+        .iter()
+        .any(|fx| matches!(fx.kind, EffectKind::FadeOut { .. }) && fx.start_sec >= total_dur - 1.2);
+    let mut fade_out_added = false;
+    if !has_fade_out {
+        let fo_dur = 0.70_f64.min(total_dur * 0.25);
+        if project
+            .add_effect(
+                EffectKind::FadeOut {
+                    duration_sec: fo_dur,
+                },
+                (total_dur - fo_dur).max(0.0),
+            )
+            .is_ok()
+        {
+            fade_out_added = true;
+        }
+    }
+
+    let mut bgm_fade_smoothed = false;
+    for bgm in &mut project.bgm_track {
+        let bgm_end = bgm.end_sec.unwrap_or(total_dur);
+        if bgm_end >= total_dur - 1.5 && bgm.fade_out_sec < 0.85 {
+            bgm.fade_out_sec = 0.85;
+            bgm_fade_smoothed = true;
+        }
+    }
+
+    Ok(EndCardReport {
+        headline: trimmed.to_string(),
+        start_sec,
+        end_sec,
+        fade_out_added,
+        bgm_fade_smoothed,
+        replaced_existing,
     })
 }

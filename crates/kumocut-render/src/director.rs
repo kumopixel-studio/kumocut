@@ -523,7 +523,40 @@ pub fn director_auto_edit(
             })
             .collect();
         let mut beats = Vec::new();
-        if !sentence_spans.is_empty() {
+        if vo_segments.len() >= 2 {
+            // Use exact acoustic segment timestamps from VTT/WordBoundary (edge-tts strips
+            // punctuation and uses 0.2-0.35s breath pauses shorter than sentence_spans' 0.42s).
+            for (si, seg) in vo_segments.iter().enumerate() {
+                let ss = if si == 0 {
+                    0.0
+                } else {
+                    vo_start + seg.start_sec
+                };
+                let se = vo_segments
+                    .get(si + 1)
+                    .map(|n| vo_start + n.start_sec)
+                    .unwrap_or(vo_start + seg.end_sec + 0.08)
+                    .max(ss + 0.25);
+                let clauses = crate::broll::split_text_into_semantic_clauses(&seg.text, ss, se);
+                if clauses.len() >= 2 {
+                    for (ci, (cs, ce, ctxt)) in clauses.into_iter().enumerate() {
+                        beats.push(crate::broll::BrollBeatQuery {
+                            beat_id: format!("s{si}_c{ci}"),
+                            text: ctxt,
+                            start_sec: cs,
+                            end_sec: ce,
+                        });
+                    }
+                } else {
+                    beats.push(crate::broll::BrollBeatQuery {
+                        beat_id: format!("s{si}"),
+                        text: seg.text.clone(),
+                        start_sec: ss,
+                        end_sec: se,
+                    });
+                }
+            }
+        } else if !sentence_spans.is_empty() {
             let split_thresh = (base_shot_len * 2.2).max(5.0);
             for (si, (ss, se, txt)) in sentence_spans.iter().enumerate() {
                 let clauses = crate::broll::split_text_into_semantic_clauses(txt, *ss, *se);
@@ -614,6 +647,12 @@ pub fn director_auto_edit(
     } else {
         Vec::new()
     };
+    let mut semantic_switch_times: Vec<f64> = Vec::new();
+    for pair in semantic_spans.windows(2) {
+        if pair[0].2 != pair[1].2 {
+            semantic_switch_times.push(pair[1].0);
+        }
+    }
 
     let mut cur_t = 0.0_f64;
     let mut idx = 0_usize;
@@ -721,8 +760,18 @@ pub fn director_auto_edit(
         if opts.genre == DirectorGenre::ShortDrama && vo_dur_opt.is_none() && idx == 0 {
             tentative_len = tentative_len.min(2.60);
         }
+        let next_sem_switch = if !semantic_switch_times.is_empty() {
+            semantic_switch_times.iter().copied().find(|&sw| {
+                sw >= cur_t + 1.25 && sw <= cur_t + tentative_len + 1.20 && sw <= target_dur - 1.20
+            })
+        } else {
+            None
+        };
+        if let Some(sw) = next_sem_switch {
+            tentative_len = (sw - cur_t).max(1.25).min(slot_rem);
+        }
         let semantic_hit = if !semantic_spans.is_empty() {
-            let probe_t = cur_t + tentative_len * 0.45;
+            let probe_t = (cur_t + 0.65).min((target_dur - 0.1).max(0.0));
             semantic_spans
                 .iter()
                 .find(|&&(s, e, _)| probe_t >= s && probe_t < e)
@@ -1176,8 +1225,12 @@ pub fn director_auto_edit(
         if opts.genre == DirectorGenre::ShortDrama && vo_dur_opt.is_none() && idx == 0 {
             varied_len = varied_len.min(2.60);
         }
-        let mut shot_len = varied_len.min(slot_rem);
-        if !vo_segments.is_empty() && slot_rem > 2.2 {
+        let mut shot_len = if let Some(sw) = next_sem_switch {
+            (sw - cur_t).max(1.25).min(slot_rem)
+        } else {
+            varied_len.min(slot_rem)
+        };
+        if next_sem_switch.is_none() && !vo_segments.is_empty() && slot_rem > 2.2 {
             let remaining_distinct = probed.len().saturating_sub(idx + 1);
             let min_reserve = remaining_distinct as f64 * 2.1;
             let max_allowed_len = (slot_rem - min_reserve).max(1.80);
@@ -2648,6 +2701,25 @@ pub fn director_master_finish(
                 steps_applied.push(format!(
                     "shaped wave curve ({pacing_clips_adjusted} clip(s))"
                 ));
+            }
+            let pr_check = crate::audit::audit_retention_pacing(project, 4.5);
+            if pr_check.sfx_coverage_ratio == 0.0
+                && pr_check.jl_cut_ratio == 0.0
+                && project.video_track.len() >= 3
+            {
+                let before_sfx = project.sfx_track.len();
+                if let Ok(sfx_r) =
+                    crate::social::auto_sfx_project(project, sfx_dir, DirectorGenre::Documentary, 1)
+                    && sfx_r.added_count > 0
+                {
+                    for sfx in project.sfx_track.iter_mut().skip(before_sfx) {
+                        sfx.volume_db = sfx.volume_db.min(-19.0);
+                    }
+                    steps_applied.push(format!(
+                        "added {} calm podcast cut cue (-19 dB)",
+                        sfx_r.added_count
+                    ));
+                }
             }
         }
         DirectorGenre::Explainer | DirectorGenre::KnowledgeTalk | DirectorGenre::Compare => {
