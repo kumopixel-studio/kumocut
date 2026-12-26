@@ -1967,3 +1967,144 @@ fn v2114_cli_story_coherence_and_end_card() {
     ]);
     assert_eq!(ec2["replaced_existing"], true, "{ec2}");
 }
+
+#[test]
+fn v2118_cli_balance_ambience_and_audit_overlays() {
+    let dir = TempDir::new().unwrap();
+    let train = dir.path().join("tokyo_yamanote.mp4");
+    let crowd = dir.path().join("carnival_crowd.mp4");
+    let vo_wav = dir.path().join("vo.wav");
+    for (p, col, amp, dur) in [
+        (&train, "0x1e293b", 0.45_f64, 3.0_f64),
+        (&crowd, "0x7c2d12", 3.20_f64, 3.2_f64),
+    ] {
+        let st = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=320x180:r=24:d={dur:.2}"),
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency=440:sample_rate=48000:d={dur:.2}"),
+                "-af",
+                &format!("volume={amp:.2}"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                &p.to_string_lossy(),
+            ])
+            .output()
+            .expect("ffmpeg synth");
+        assert!(st.status.success());
+    }
+    let vo_st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=520:sample_rate=48000:d=5.8",
+            "-af",
+            "volume=0.25",
+            "-c:a",
+            "pcm_s16le",
+            &vo_wav.to_string_lossy(),
+        ])
+        .output()
+        .expect("vo synth");
+    assert!(vo_st.status.success());
+
+    let proj_path = dir.path().join("v2118_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2118_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    for (p, d) in [(&train, "3.0"), (&crowd, "3.2")] {
+        run_cli_json(&[
+            "timeline",
+            "add-clip",
+            &proj,
+            "--source",
+            &p.to_string_lossy(),
+            "--in",
+            "0.0",
+            "--out",
+            d,
+            "--volume",
+            "1.0",
+        ]);
+    }
+    run_cli_json(&[
+        "timeline",
+        "add-audio-bed",
+        &proj,
+        "--source",
+        &vo_wav.to_string_lossy(),
+        "--kind",
+        "voiceover",
+        "--start",
+        "0.0",
+        "--end",
+        "5.8",
+    ]);
+
+    let bal1 = run_cli_json(&[
+        "timeline",
+        "balance-ambience",
+        &proj,
+        "--target-db",
+        "-24.0",
+    ]);
+    assert_eq!(bal1["clips_analyzed"], 2, "{bal1}");
+    assert!(bal1["clips_leveled"].as_u64().unwrap() >= 1, "{bal1}");
+    assert!(
+        bal1["recommended_original_duck_db"].as_f64().unwrap() <= -13.5,
+        "{bal1}"
+    );
+    let bal2 = run_cli_json(&[
+        "timeline",
+        "balance-ambience",
+        &proj,
+        "--target-db",
+        "-24.0",
+    ]);
+    assert_eq!(bal2["clips_leveled"], 0, "{bal2}");
+
+    run_cli_json(&[
+        "timeline",
+        "add-location-stamp",
+        &proj,
+        "--start",
+        "1.0",
+        "--end",
+        "5.5",
+        "--location",
+        "Tokyo",
+    ]);
+    let ov_bad = run_cli_json(&["audit", "overlays", &proj]);
+    assert_eq!(ov_bad["cross_cut_cards"], 1, "{ov_bad}");
+    assert!(
+        ov_bad["overlay_score_0_100"].as_u64().unwrap() < 100,
+        "{ov_bad}"
+    );
+
+    run_cli_json(&["timeline", "snap-overlays", &proj]);
+    let ov_ok = run_cli_json(&["audit", "overlays", &proj]);
+    assert_eq!(ov_ok["cross_cut_cards"], 0, "{ov_ok}");
+    assert_eq!(ov_ok["overlay_score_0_100"], 100, "{ov_ok}");
+}

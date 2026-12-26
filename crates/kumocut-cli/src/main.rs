@@ -29,28 +29,29 @@ use kumocut_render::{
     apply_genre_cinema_look, apply_smart_transitions_with_l_cut, apply_text_edits,
     apply_transcript_to_project, audit_audio, audit_audio_mix_balance, audit_cut_continuity,
     audit_documentary, audit_publish_readiness, audit_retention_pacing, audit_story_coherence,
-    audit_subtitle_readability, auto_balance_audio_mix, auto_cut_into_project,
-    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project, build_chapter_cards,
-    build_cold_open_hook, build_editable_transcript, build_editable_transcript_from_subtitles,
-    build_short_project_from_candidate, build_social_delivery_pack, compare_media_shots,
-    detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
-    detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
-    director_master_finish, director_polish, director_review_pack, download_face_model,
-    download_whisper_model, duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords,
-    enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate, export_animated_preview,
-    export_documentary_bundle, export_multi_aspect, export_project_storyboard,
-    extract_viral_shorts, fix_vertical_safe_zones, generate_contact_sheet,
-    generate_project_proxies, ingest_media, inject_climax_stings, inject_music_breath_dropouts,
-    inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
-    parse_chapter_list, plan_documentary_gaps, polish_subtitles, probe_clip_color_stats,
-    probe_media, probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
-    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
-    render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
-    select_best_clip_segment, shape_pacing_curve, smooth_cut_luminance_seams,
-    snap_dialogue_cuts_to_silence, snap_overlays_to_cuts, snap_range_to_cuts,
-    snap_timeline_to_beats, spot_vector_sfx, sync_broll_to_vo, synth_narration_segment,
-    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
+    audit_subtitle_readability, audit_visual_overlays, auto_balance_audio_mix,
+    auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters, auto_grade_project,
+    auto_punch_in_project, auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project,
+    balance_live_ambience, build_chapter_cards, build_cold_open_hook, build_editable_transcript,
+    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
+    build_social_delivery_pack, compare_media_shots, detect_available_hw_encoders,
+    detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
+    detect_silence_gaps, director_auto_edit, director_master_finish, director_polish,
+    director_review_pack, download_face_model, download_whisper_model,
+    duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords, enhance_speech_file,
+    ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
+    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
+    generate_contact_sheet, generate_project_proxies, ingest_media, inject_climax_stings,
+    inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
+    match_broll_to_script, parse_chapter_list, plan_documentary_gaps, polish_subtitles,
+    probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
+    probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
+    resolve_vector_overlay_collisions, select_best_clip_segment, shape_pacing_curve,
+    smooth_cut_luminance_seams, snap_dialogue_cuts_to_silence, snap_overlays_to_cuts,
+    snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx, sync_broll_to_vo,
+    synth_narration_segment, synthesize_voiceover, transcribe_media,
+    try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1110,6 +1111,12 @@ enum TimelineCommands {
         duration: f64,
         #[arg(long)]
         accent: Option<String>,
+    },
+    /// Measure live camera audio RMS and idempotently balance loud clips + deepen original_duck_db under VO.
+    BalanceAmbience {
+        project: PathBuf,
+        #[arg(long, default_value_t = -24.0, allow_hyphen_values = true)]
+        target_db: f64,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -2251,6 +2258,8 @@ enum AuditCommands {
         #[arg(long)]
         media: Vec<PathBuf>,
     },
+    /// Audit visual overlay timing hygiene (cross-cut cards, ChapterBar cut drift, bounds, density).
+    Overlays { project: PathBuf },
 }
 
 fn emit<T: serde::Serialize>(json_mode: bool, value: &T, human: &str) -> Result<()> {
@@ -4000,6 +4009,21 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                 ),
             )
         }
+        TimelineCommands::BalanceAmbience { project, target_db } => {
+            let (report, _) =
+                mutate_and_save(&project, |p| Ok(balance_live_ambience(p, target_db)?))?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Live ambience balance: analyzed={} leveled={} loudest={:?} duck={:?}",
+                    report.clips_analyzed,
+                    report.clips_leveled,
+                    report.loudest_source_mean_db,
+                    report.recommended_original_duck_db
+                ),
+            )
+        }
         TimelineCommands::AddSplitScreen {
             project,
             left_source,
@@ -5389,6 +5413,23 @@ fn handle_audit(json_mode: bool, action: AuditCommands) -> Result<()> {
                     report.clauses_with_visual_cue,
                     report.unused_candidate_sources.len(),
                     report.mismatches.len()
+                ),
+            )
+        }
+        AuditCommands::Overlays { project } => {
+            let proj = load_project(&project)?;
+            let report = audit_visual_overlays(&proj);
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Visual overlays audit: score={}/100 total={} cross_cut={} chapter_drift={} oob={} max_simul={}",
+                    report.overlay_score_0_100,
+                    report.overlays_total,
+                    report.cross_cut_cards,
+                    report.chapter_cut_drifts,
+                    report.out_of_bounds_count,
+                    report.max_simultaneous_editorial_cards
                 ),
             )
         }

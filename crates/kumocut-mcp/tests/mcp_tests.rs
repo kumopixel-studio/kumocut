@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 136);
+    assert_eq!(tools.len(), 138);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"timeline_balance_live_ambience"));
+    assert!(tool_names.contains(&"audit_visual_overlays"));
     assert!(tool_names.contains(&"timeline_smooth_cut_seams"));
     assert!(tool_names.contains(&"director_build_delivery_pack"));
     assert!(tool_names.contains(&"timeline_snap_overlays_to_cuts"));
@@ -1377,4 +1379,101 @@ fn v2114_mcp_story_coherence_and_end_card() {
     assert_eq!(ec1["fade_out_added"], true, "{ec1}");
     let ec2 = parse_tool_payload(&resps[9]);
     assert_eq!(ec2["replaced_existing"], true, "{ec2}");
+}
+
+#[test]
+fn v2118_mcp_balance_ambience_and_visual_overlay_audit() {
+    let dir = TempDir::new().unwrap();
+    let train = dir.path().join("tokyo_yamanote.mp4");
+    let crowd = dir.path().join("carnival_crowd.mp4");
+    let vo_wav = dir.path().join("vo.wav");
+    for (p, col, amp, dur) in [
+        (&train, "0x1e293b", 0.45_f64, 3.0_f64),
+        (&crowd, "0x7c2d12", 3.20_f64, 3.2_f64),
+    ] {
+        let st = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=320x180:r=24:d={dur:.2}"),
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("sine=frequency=440:sample_rate=48000:d={dur:.2}"),
+                "-af",
+                &format!("volume={amp:.2}"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "96k",
+                &p.to_string_lossy(),
+            ])
+            .output()
+            .expect("ffmpeg synth");
+        assert!(st.status.success());
+    }
+    let vo_st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=520:sample_rate=48000:d=5.8",
+            "-af",
+            "volume=0.25",
+            "-c:a",
+            "pcm_s16le",
+            &vo_wav.to_string_lossy(),
+        ])
+        .output()
+        .expect("vo synth");
+    assert!(vo_st.status.success());
+
+    let project_path = dir.path().join("v2118.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2118","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":train.to_string_lossy(),"in_sec":0.0,"out_sec":3.0,"volume":1.0,"mute":false}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":crowd.to_string_lossy(),"in_sec":0.0,"out_sec":3.2,"volume":1.0,"mute":false}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_add_audio_bed","arguments":{"project":proj,"source":vo_wav.to_string_lossy(),"kind":"voiceover","start_sec":0.0,"end_sec":5.8}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_balance_live_ambience","arguments":{"project":proj,"target_ambience_db":-24.0}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_balance_live_ambience","arguments":{"project":proj,"target_ambience_db":-24.0}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"timeline_add_vector","arguments":{"project":proj,"kind":"quote_card","start_sec":1.0,"end_sec":5.5,"x":0.5,"y":0.5,"quote":"克制留白","author":"KumoCut"}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"audit_visual_overlays","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"timeline_snap_overlays_to_cuts","arguments":{"project":proj,"max_snap_sec":3.2}}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"audit_visual_overlays","arguments":{"project":proj}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(4) {
+        parse_tool_payload(r);
+    }
+    let bal1 = parse_tool_payload(&resps[4]);
+    assert_eq!(bal1["clips_analyzed"], 2, "{bal1}");
+    assert!(bal1["clips_leveled"].as_u64().unwrap() >= 1, "{bal1}");
+    assert!(
+        bal1["recommended_original_duck_db"].as_f64().unwrap() <= -13.5,
+        "{bal1}"
+    );
+    let bal2 = parse_tool_payload(&resps[5]);
+    assert_eq!(bal2["clips_leveled"], 0, "{bal2}");
+    parse_tool_payload(&resps[6]);
+    let ov_bad = parse_tool_payload(&resps[7]);
+    assert_eq!(ov_bad["cross_cut_cards"], 1, "{ov_bad}");
+    assert!(
+        ov_bad["overlay_score_0_100"].as_u64().unwrap() < 100,
+        "{ov_bad}"
+    );
+    parse_tool_payload(&resps[8]);
+    let ov_ok = parse_tool_payload(&resps[9]);
+    assert_eq!(ov_ok["cross_cut_cards"], 0, "{ov_ok}");
+    assert_eq!(ov_ok["overlay_score_0_100"], 100, "{ov_ok}");
 }

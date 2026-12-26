@@ -26,28 +26,28 @@ use kumocut_render::{
     apply_smart_transitions_with_l_cut, apply_text_edits, apply_transcript_to_project, audit_audio,
     audit_audio_mix_balance, audit_cut_continuity, audit_documentary, audit_publish_readiness,
     audit_retention_pacing, audit_story_coherence, audit_subtitle_readability,
-    auto_balance_audio_mix, auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters,
-    auto_grade_project, auto_punch_in_project, auto_reframe_project, auto_sfx_project,
-    build_chapter_cards, build_cold_open_hook, build_editable_transcript,
-    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    build_social_delivery_pack, compare_media_shots, detect_available_hw_encoders,
-    detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
-    detect_silence_gaps, director_auto_edit, director_master_finish, director_polish,
-    director_review_pack, download_face_model, download_whisper_model,
-    duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords, enhance_speech_file,
-    ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
-    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
-    generate_contact_sheet, generate_project_proxies, ingest_media, inject_climax_stings,
-    inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
-    match_broll_to_script, parse_chapter_list, plan_documentary_gaps, polish_subtitles,
-    probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
-    probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
-    resolve_vector_overlay_collisions, select_best_clip_segment, shape_pacing_curve,
-    smooth_cut_luminance_seams, snap_dialogue_cuts_to_silence, snap_overlays_to_cuts,
-    snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx, sync_broll_to_vo,
-    synth_narration_segment, synthesize_voiceover, transcribe_media,
-    try_auto_transcribe_for_shorts, whisper_model_path,
+    audit_visual_overlays, auto_balance_audio_mix, auto_cut_into_project, auto_fix_quality_gate,
+    auto_generate_chapters, auto_grade_project, auto_punch_in_project, auto_reframe_project,
+    auto_sfx_project, balance_live_ambience, build_chapter_cards, build_cold_open_hook,
+    build_editable_transcript, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, build_social_delivery_pack, compare_media_shots,
+    detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
+    detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
+    director_master_finish, director_polish, director_review_pack, download_face_model,
+    download_whisper_model, duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords,
+    enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate, export_animated_preview,
+    export_documentary_bundle, export_multi_aspect, export_project_storyboard,
+    extract_viral_shorts, fix_vertical_safe_zones, generate_contact_sheet,
+    generate_project_proxies, ingest_media, inject_climax_stings, inject_music_breath_dropouts,
+    inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
+    parse_chapter_list, plan_documentary_gaps, polish_subtitles, probe_clip_color_stats,
+    probe_media, probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
+    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
+    render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
+    select_best_clip_segment, shape_pacing_curve, smooth_cut_luminance_seams,
+    snap_dialogue_cuts_to_silence, snap_overlays_to_cuts, snap_range_to_cuts,
+    snap_timeline_to_beats, spot_vector_sfx, sync_broll_to_vo, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -2238,6 +2238,19 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 )?)
             })?;
             Ok(serde_json::to_value(report)?)
+        }
+        "timeline_balance_live_ambience" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let target_ambience_db = opt_f64(args, "target_ambience_db").unwrap_or(-24.0);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(balance_live_ambience(p, target_ambience_db)?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "audit_visual_overlays" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let proj = load_project(proj_path)?;
+            Ok(serde_json::to_value(audit_visual_overlays(&proj))?)
         }
         "timeline_apply_look" => {
             let proj_path = Path::new(req_str(args, "project")?);
@@ -4500,6 +4513,29 @@ fn tool_definitions() -> Value {
                     "accent_color": { "type": "string" }
                 },
                 "required": ["project", "headline"]
+            }
+        }),
+        json!({
+            "name": "timeline_balance_live_ambience",
+            "description": "Measure unmuted video clip RMS via FFmpeg volumedetect, idempotently level overly loud live ambience clips toward target_ambience_db, and deepen original_duck_db under voiceover.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "target_ambience_db": { "type": "number" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "audit_visual_overlays",
+            "description": "Audit visual overlay timing hygiene: out-of-bounds spans, cross-cut editorial cards, ChapterBar cut drift, and simultaneous card density.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" }
+                },
+                "required": ["project"]
             }
         }),
         json!({
