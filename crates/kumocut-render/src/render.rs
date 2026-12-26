@@ -1234,15 +1234,53 @@ fn render_project_ffmpeg(
                 )
             }
         };
+        let speech_present = project
+            .audio_beds
+            .iter()
+            .any(|b| b.kind == AudioBedKind::Voiceover)
+            || !project.subtitle_track.is_empty();
+        let mut speech_end = 0.0_f64;
+        for bed in &project.audio_beds {
+            if bed.kind == AudioBedKind::Voiceover {
+                let end = bed.end_sec.unwrap_or_else(|| {
+                    probe_media(Path::new(&bed.source))
+                        .map(|info| {
+                            bed.start_sec + (info.duration_sec - bed.source_in_sec).max(0.0)
+                        })
+                        .unwrap_or(bed.start_sec)
+                });
+                speech_end = speech_end.max(end);
+            }
+        }
+        for sub in &project.subtitle_track {
+            speech_end = speech_end.max(sub.end_sec);
+        }
+        let viz_fade_st = if speech_present && speech_end >= 0.8 && total_dur - speech_end >= 1.2 {
+            Some((speech_end + 0.25).min((total_dur - 0.55).max(0.1)))
+        } else {
+            None
+        };
         if let Some(pill_idx) = viz_pill_input {
-            filter_parts.push(format!("[{pill_idx}:v]format=rgba[aviz_bg]"));
-            filter_parts.push(format!(
-                "[{v_cur}][aviz_bg]overlay=x={vx}:y={vy}:eof_action=repeat:shortest=0[vviz_bg]"
-            ));
+            if let Some(st) = viz_fade_st {
+                filter_parts.push(format!(
+                    "[{pill_idx}:v]loop=loop=-1:size=1:start=0,fps={fps:.4},trim=0:{total_dur:.4},setpts=PTS-STARTPTS,format=rgba,fade=t=out:st={st:.4}:d=0.45:alpha=1[aviz_bg]"
+                ));
+                filter_parts.push(format!(
+                    "[{v_cur}][aviz_bg]overlay=x={vx}:y={vy}:eof_action=pass:shortest=0[vviz_bg]"
+                ));
+            } else {
+                filter_parts.push(format!("[{pill_idx}:v]format=rgba[aviz_bg]"));
+                filter_parts.push(format!(
+                    "[{v_cur}][aviz_bg]overlay=x={vx}:y={vy}:eof_action=repeat:shortest=0[vviz_bg]"
+                ));
+            }
             v_cur = "vviz_bg".to_string();
         }
+        let viz_fade_tail = viz_fade_st
+            .map(|st| format!(",fade=t=out:st={st:.4}:d=0.45:alpha=1"))
+            .unwrap_or_default();
         filter_parts.push(format!(
-            "[aviz_in]{viz_gen},format=rgba,colorkey=0x000000:0.06:0.12,colorchannelmixer=aa={aa:.3},trim=0:{total_dur:.4},setpts=PTS-STARTPTS[aviz_bars]"
+            "[aviz_in]{viz_gen},format=rgba,colorkey=0x000000:0.06:0.12,colorchannelmixer=aa={aa:.3},trim=0:{total_dur:.4},setpts=PTS-STARTPTS{viz_fade_tail}[aviz_bars]"
         ));
         let next_v = "vviz".to_string();
         filter_parts.push(format!(
@@ -1978,7 +2016,7 @@ fn effective_video_total_dur(
     cur
 }
 
-fn is_still_image_path(path: &str) -> bool {
+pub(crate) fn is_still_image_path(path: &str) -> bool {
     Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
@@ -2284,8 +2322,32 @@ fn build_main_audio_graph(
                 } else {
                     format!("{atempo},")
                 };
+                let prev_burn = i > 0
+                    && project.transitions.iter().any(|t| {
+                        t.after_clip_index == i - 1 && t.kind == TransitionKind::BurnBlack
+                    });
+                let next_burn = i + 1 < n
+                    && project
+                        .transitions
+                        .iter()
+                        .any(|t| t.after_clip_index == i && t.kind == TransitionKind::BurnBlack);
+                let mut burn_afade = String::new();
+                if prev_burn {
+                    let d_in = 0.35_f64.min(clip_dur * 0.25);
+                    if d_in > 0.01 {
+                        burn_afade.push_str(&format!(",afade=t=in:st=0:d={d_in:.4}:curve=qsin"));
+                    }
+                }
+                if next_burn {
+                    let d_out = 0.65_f64.min(clip_dur * 0.35);
+                    if d_out > 0.01 {
+                        let st = (clip_dur - d_out).max(0.0);
+                        burn_afade
+                            .push_str(&format!(",afade=t=out:st={st:.4}:d={d_out:.4}:curve=qsin"));
+                    }
+                }
                 filter_parts.push(format!(
-                    "[{idx}:a]atrim=start={eff_in:.4}:end={eff_out:.4},asetpts=PTS-STARTPTS,{atempo_seg}{vol_filter},aformat=sample_rates=48000:channel_layouts=stereo[{a_lbl}]"
+                    "[{idx}:a]atrim=start={eff_in:.4}:end={eff_out:.4},asetpts=PTS-STARTPTS,{atempo_seg}{vol_filter},aformat=sample_rates=48000:channel_layouts=stereo{burn_afade}[{a_lbl}]"
                 ));
             } else {
                 filter_parts.push(format!(
@@ -2417,10 +2479,25 @@ fn build_main_audio_graph(
             0.0
         };
 
+        let prev_is_burn = i > 0
+            && project
+                .transitions
+                .iter()
+                .any(|t| t.after_clip_index == i - 1 && t.kind == TransitionKind::BurnBlack);
+        let next_is_burn = i + 1 < n
+            && project
+                .transitions
+                .iter()
+                .any(|t| t.after_clip_index == i && t.kind == TransitionKind::BurnBlack);
+        let mut fade_in_qsin = false;
+        let mut fade_out_qsin = false;
         let mut fade_in_d = if i == 0 {
             0.0
         } else if lead > 0.001 {
             (lead * 0.30).clamp(0.02, 0.08)
+        } else if prev_is_burn {
+            fade_in_qsin = true;
+            prev_tr_ov.max(0.35).min(a_dur * 0.25)
         } else if prev_tr_ov > 0.001 {
             prev_tr_ov
         } else {
@@ -2430,6 +2507,9 @@ fn build_main_audio_graph(
             0.015
         } else if lag > 0.001 {
             (lag * 0.65).clamp(0.06, 0.55)
+        } else if next_is_burn {
+            fade_out_qsin = true;
+            next_tr_ov.max(0.65).min(a_dur * 0.35)
         } else if next_tr_ov > 0.001 {
             next_tr_ov
         } else {
@@ -2461,11 +2541,13 @@ fn build_main_audio_graph(
         chain.push(vol_filter);
         chain.push("aformat=sample_rates=48000:channel_layouts=stereo".to_string());
         if fade_in_d > 0.001 {
-            chain.push(format!("afade=t=in:st=0:d={fade_in_d:.4}"));
+            let curve = if fade_in_qsin { ":curve=qsin" } else { "" };
+            chain.push(format!("afade=t=in:st=0:d={fade_in_d:.4}{curve}"));
         }
         if fade_out_d > 0.001 {
             let st = (a_dur - fade_out_d).max(0.0);
-            chain.push(format!("afade=t=out:st={st:.4}:d={fade_out_d:.4}"));
+            let curve = if fade_out_qsin { ":curve=qsin" } else { "" };
+            chain.push(format!("afade=t=out:st={st:.4}:d={fade_out_d:.4}{curve}"));
         }
         chain.push(delay_pad_trim_suffix(delay_ms, total_dur));
 

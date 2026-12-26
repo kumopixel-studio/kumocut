@@ -6356,32 +6356,7 @@ pub fn upgrade_closing_hero_shot(
             last.motion = ClipMotion::SlowZoomIn;
         }
         if is_portrait && last.fit_mode == FitMode::Cover && src_changed {
-            last.keyframes
-                .retain(|k| k.property != KeyframeProperty::CropX);
-            let p_best = Path::new(&best_src);
-            if let Ok(info) = probe_media(p_best) {
-                let t_mid = new_in + clip_dur * 0.40;
-                let t_late = new_in + clip_dur * 0.78;
-                let fx_mid = crate::storyboard::extract_scaled_rgba_frame(p_best, t_mid, 160, 90)
-                    .ok()
-                    .map(|rgba| estimate_focal_center(&rgba, 160, 90).0);
-                let fx_late = crate::storyboard::extract_scaled_rgba_frame(p_best, t_late, 160, 90)
-                    .ok()
-                    .map(|rgba| estimate_focal_center(&rgba, 160, 90).0);
-                let fx_opt = match (fx_mid, fx_late) {
-                    (Some(m), Some(l)) => Some(m * 0.35 + l * 0.65),
-                    (Some(m), None) => Some(m),
-                    (None, Some(l)) => Some(l),
-                    (None, None) => None,
-                };
-                if let Some(fx) = fx_opt {
-                    let src_ar = (info.width.unwrap_or(16).max(1) as f64)
-                        / (info.height.unwrap_or(9).max(1) as f64);
-                    let vis_frac = (can_ar / src_ar).clamp(0.10, 1.0);
-                    let half_pan = ((1.0 - vis_frac) * 0.5).max(0.18);
-                    last.crop_x = ((fx - 0.5) / half_pan).clamp(-0.85, 0.85) as f32;
-                }
-            }
+            recenter_portrait_cover_clip(last, can_ar);
         }
     }
 
@@ -6665,5 +6640,259 @@ pub fn apply_outro_breathing_hold(
         fade_out_sec: eff_fade,
         bgm_extended,
         reason: "applied_breathing_hold".to_string(),
+    })
+}
+
+fn recenter_portrait_cover_clip(clip: &mut kumocut_timeline::VideoClip, can_ar: f64) -> bool {
+    if can_ar >= 0.95 || clip.fit_mode != FitMode::Cover {
+        return false;
+    }
+    let sp = Path::new(&clip.source);
+    let Ok(info) = probe_media(sp) else {
+        return false;
+    };
+    let Ok(traj) = crate::reframe::probe_subject_trajectory(sp, clip.in_sec, clip.out_sec, 4.0)
+    else {
+        return false;
+    };
+    if traj.samples.is_empty() {
+        return false;
+    }
+    let r3 = |v: f64| (v * 1000.0).round() / 1000.0;
+    let src_ar =
+        (info.width.unwrap_or(16).max(1) as f64) / (info.height.unwrap_or(9).max(1) as f64);
+    let vis_frac = (can_ar / src_ar).clamp(0.10, 1.0);
+    let half_pan = ((1.0 - vis_frac) * 0.5).max(0.18);
+
+    let exact_vals: Vec<(f64, f64)> = traj
+        .samples
+        .iter()
+        .map(|s| {
+            let fx = (s.crop_x as f64 + 1.0) * 0.5;
+            let exact_cx = ((fx - 0.5) / half_pan).clamp(-0.88, 0.88);
+            (s.time_sec, r3(exact_cx))
+        })
+        .collect();
+    let mean = exact_vals.iter().map(|&(_, v)| v).sum::<f64>() / exact_vals.len() as f64;
+    let min_v = exact_vals
+        .iter()
+        .map(|&(_, v)| v)
+        .fold(f64::INFINITY, f64::min);
+    let max_v = exact_vals
+        .iter()
+        .map(|&(_, v)| v)
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    clip.crop_x = r3(mean) as f32;
+    clip.keyframes
+        .retain(|k| k.property != KeyframeProperty::CropX);
+
+    if (max_v - min_v) >= 0.14 && exact_vals.len() >= 2 {
+        let mut last_emitted_v = exact_vals[0].1;
+        let mut last_emitted_t = exact_vals[0].0;
+        clip.keyframes.push(kumocut_timeline::Keyframe {
+            time_sec: r3(exact_vals[0].0),
+            property: KeyframeProperty::CropX,
+            value: exact_vals[0].1,
+            easing: kumocut_timeline::EasingKind::EaseInOut,
+        });
+        for &(t, v) in exact_vals.iter().skip(1) {
+            let delta = (v - last_emitted_v).abs();
+            if delta > 0.40 {
+                let hold_t = r3((t - 0.033).max(last_emitted_t + 0.001));
+                if hold_t > last_emitted_t + 0.002 && hold_t < t {
+                    clip.keyframes.push(kumocut_timeline::Keyframe {
+                        time_sec: hold_t,
+                        property: KeyframeProperty::CropX,
+                        value: last_emitted_v,
+                        easing: kumocut_timeline::EasingKind::Linear,
+                    });
+                }
+                clip.keyframes.push(kumocut_timeline::Keyframe {
+                    time_sec: r3(t),
+                    property: KeyframeProperty::CropX,
+                    value: v,
+                    easing: kumocut_timeline::EasingKind::Linear,
+                });
+                last_emitted_v = v;
+                last_emitted_t = t;
+            } else if delta > 0.06 {
+                clip.keyframes.push(kumocut_timeline::Keyframe {
+                    time_sec: r3(t),
+                    property: KeyframeProperty::CropX,
+                    value: v,
+                    easing: kumocut_timeline::EasingKind::EaseInOut,
+                });
+                last_emitted_v = v;
+                last_emitted_t = t;
+            }
+        }
+        if let Some(&(last_t, last_v)) = exact_vals.last()
+            && (last_t - last_emitted_t).abs() > 0.02
+        {
+            clip.keyframes.push(kumocut_timeline::Keyframe {
+                time_sec: r3(last_t),
+                property: KeyframeProperty::CropX,
+                value: last_v,
+                easing: kumocut_timeline::EasingKind::EaseInOut,
+            });
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShotBoundaryCleanItem {
+    pub clip_id: String,
+    pub kind: String,
+    pub old_in_sec: f64,
+    pub old_out_sec: f64,
+    pub new_in_sec: f64,
+    pub new_out_sec: f64,
+    pub portrait_recentered: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShotBoundaryCleanReport {
+    pub clips_scanned: usize,
+    pub clips_slipped: usize,
+    pub portrait_recentered: usize,
+    pub before_score_0_100: u32,
+    pub after_score_0_100: u32,
+    pub items: Vec<ShotBoundaryCleanItem>,
+}
+
+/// Zero-drift idempotent cleaner that slips clip handles cleanly past internal flash heads or
+/// tails (`0.18..=1.35s`) while preserving exact clip duration and avoiding same-source overlaps.
+/// On portrait timelines, re-runs dynamic exact-aspect `CropX` recentering on slipped clips.
+pub fn clean_shot_boundaries(
+    project: &mut TimelineProject,
+    scene_threshold: f64,
+) -> Result<ShotBoundaryCleanReport, RenderError> {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let thr = scene_threshold.clamp(0.10, 0.70);
+    let before_score_0_100 =
+        crate::audit::audit_shot_boundaries(project, thr)?.boundary_score_0_100;
+    let can_ar = (project.canvas.width.max(1) as f64) / (project.canvas.height.max(1) as f64);
+
+    let mut clips_scanned = 0_usize;
+    let mut clips_slipped = 0_usize;
+    let mut portrait_recentered = 0_usize;
+    let mut items = Vec::new();
+
+    for idx in 0..project.video_track.len() {
+        let clip_id = project.video_track[idx].id.clone();
+        let src = project.video_track[idx].source.clone();
+        let old_in = project.video_track[idx].in_sec;
+        let old_out = project.video_track[idx].out_sec;
+        let dur = old_out - old_in;
+        let sp = Path::new(&src);
+        if crate::render::is_still_image_path(&src) || !sp.exists() || dur < 1.0 {
+            continue;
+        }
+        clips_scanned += 1;
+        let Ok(info) = probe_media(sp) else {
+            continue;
+        };
+        let media_dur = info.duration_sec;
+        let cuts =
+            crate::autocut::detect_scene_cuts_in_range_with_margin(sp, old_in, old_out, thr, 0.18)?;
+        if cuts.is_empty() {
+            continue;
+        }
+
+        let other_windows: Vec<(f64, f64)> = project
+            .video_track
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| *i != idx && c.source == src)
+            .map(|(_, c)| (c.in_sec, c.out_sec))
+            .collect();
+
+        let window_ok = |cand_in: f64, cand_out: f64| -> bool {
+            if cand_in < 0.0 || cand_out > media_dur - 0.05 || (cand_out - cand_in) < dur - 0.05 {
+                return false;
+            }
+            if other_windows
+                .iter()
+                .any(|&(os, oe)| !(cand_out + 0.25 <= os || cand_in >= oe + 0.25))
+            {
+                return false;
+            }
+            let Ok(cand_cuts) = crate::autocut::detect_scene_cuts_in_range_with_margin(
+                sp, cand_in, cand_out, thr, 0.18,
+            ) else {
+                return false;
+            };
+            let bad_head = cand_cuts.first().is_some_and(|&f| {
+                let ho = f - cand_in;
+                (0.18..=1.35).contains(&ho) && (cand_out - f) >= 0.75
+            });
+            let bad_tail = cand_cuts.last().is_some_and(|&l| {
+                let to = cand_out - l;
+                (0.18..=1.35).contains(&to) && (l - cand_in) >= 0.75
+            });
+            !bad_head && !bad_tail
+        };
+
+        let mut slipped: Option<(f64, f64, &str)> = None;
+        if let Some(&first) = cuts.first() {
+            let head_off = first - old_in;
+            if (0.18..=1.35).contains(&head_off) && (old_out - first) >= 0.75 {
+                let fwd_in = r2(first + 0.08);
+                let fwd_out = r2(fwd_in + dur);
+                if window_ok(fwd_in, fwd_out) {
+                    slipped = Some((fwd_in, fwd_out, "flash_head_forward"));
+                } else {
+                    let bwd_out = r2(first - 0.08);
+                    let bwd_in = r2(bwd_out - dur);
+                    if window_ok(bwd_in, bwd_out) {
+                        slipped = Some((bwd_in, bwd_out, "flash_head_backward"));
+                    }
+                }
+            }
+        }
+        if slipped.is_none()
+            && let Some(&last) = cuts.last()
+        {
+            let tail_off = old_out - last;
+            if (0.18..=1.35).contains(&tail_off) && (last - old_in) >= 0.75 {
+                let bwd_out = r2(last - 0.08);
+                let bwd_in = r2(bwd_out - dur);
+                if window_ok(bwd_in, bwd_out) {
+                    slipped = Some((bwd_in, bwd_out, "flash_tail_backward"));
+                }
+            }
+        }
+
+        if let Some((new_in, new_out, kind)) = slipped {
+            project.video_track[idx].in_sec = new_in;
+            project.video_track[idx].out_sec = new_out;
+            let recentered = recenter_portrait_cover_clip(&mut project.video_track[idx], can_ar);
+            if recentered {
+                portrait_recentered += 1;
+            }
+            clips_slipped += 1;
+            items.push(ShotBoundaryCleanItem {
+                clip_id,
+                kind: kind.to_string(),
+                old_in_sec: r2(old_in),
+                old_out_sec: r2(old_out),
+                new_in_sec: new_in,
+                new_out_sec: new_out,
+                portrait_recentered: recentered,
+            });
+        }
+    }
+
+    let after_score_0_100 = crate::audit::audit_shot_boundaries(project, thr)?.boundary_score_0_100;
+
+    Ok(ShotBoundaryCleanReport {
+        clips_scanned,
+        clips_slipped,
+        portrait_recentered,
+        before_score_0_100,
+        after_score_0_100,
+        items,
     })
 }

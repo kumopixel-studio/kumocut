@@ -244,10 +244,23 @@ pub fn detect_scene_cuts_in_range(
     end_sec: f64,
     threshold: f64,
 ) -> Result<Vec<f64>, RenderError> {
+    detect_scene_cuts_in_range_with_margin(media, start_sec, end_sec, threshold, 0.45)
+}
+
+/// Fast input-seeking scene cut detection inside `[start_sec, end_sec]` with configurable edge
+/// margin (`min_margin_sec`, clamped to `0.05..=2.0`), returning absolute timestamps.
+pub fn detect_scene_cuts_in_range_with_margin(
+    media: &Path,
+    start_sec: f64,
+    end_sec: f64,
+    threshold: f64,
+    min_margin_sec: f64,
+) -> Result<Vec<f64>, RenderError> {
     ensure_ffmpeg()?;
     let st = start_sec.max(0.0);
     let span = (end_sec - st).max(0.0);
-    if span < 0.90 {
+    let margin = min_margin_sec.clamp(0.05, 2.0);
+    if span < (margin * 2.0 + 0.05) {
         return Ok(Vec::new());
     }
     let thr = threshold.clamp(0.01, 0.99);
@@ -278,9 +291,9 @@ pub fn detect_scene_cuts_in_range(
             && let Some(local_t) = parse_first_float(val)
         {
             let abs_t = round3(st + local_t);
-            if abs_t > st + 0.45
-                && abs_t < end_sec - 0.45
-                && cuts.last().is_none_or(|&prev: &f64| abs_t - prev >= 0.45)
+            if abs_t > st + margin
+                && abs_t < end_sec - margin
+                && cuts.last().is_none_or(|&prev: &f64| abs_t - prev >= 0.35)
             {
                 cuts.push(abs_t);
             }

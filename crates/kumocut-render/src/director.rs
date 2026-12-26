@@ -2866,6 +2866,17 @@ pub fn director_master_finish(
         steps_applied.push("upgraded closing hero shot".to_string());
     }
 
+    // 3.30. Slip clip handles past internal flash heads/tails (zero drift, portrait dynamic recenter)
+    if !project.video_track.is_empty()
+        && let Ok(sb) = crate::social::clean_shot_boundaries(project, 0.24)
+        && sb.clips_slipped > 0
+    {
+        steps_applied.push(format!(
+            "cleaned {} shot-boundary flash head/tail(s) (portrait_recentered={})",
+            sb.clips_slipped, sb.portrait_recentered
+        ));
+    }
+
     // 3.35. Rebalance genre transitions (upgrade chromatic crossfade clashes to BurnBlack, enforce restraint)
     if !project.transitions.is_empty()
         && let Ok(tr_rep) = crate::social::rebalance_genre_transitions(project, genre)

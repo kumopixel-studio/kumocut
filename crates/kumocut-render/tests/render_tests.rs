@@ -11202,3 +11202,286 @@ fn v2137_visual_pacing_outro_hold_and_upper_tint_clash() {
     assert_eq!(good.visual_pacing_score_0_100, 100, "{good:?}");
     assert!(good.issues.is_empty(), "{good:?}");
 }
+
+#[test]
+fn v2141_shot_boundaries_clean_viz_tail_and_burn_black_audio() {
+    use kumocut_render::{
+        RenderOptions, audit_shot_boundaries, clean_shot_boundaries, render_project,
+    };
+    use kumocut_timeline::{
+        AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, FitMode,
+        ProjectPreset, TimelineProject, TransitionKind,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let split_mp4 = dir.path().join("split_scene.mp4");
+    let part_a = dir.path().join("part_a.mp4");
+    let part_b = dir.path().join("part_b.mp4");
+    let live_a = dir.path().join("live_a.mp4");
+    let live_b = dir.path().join("live_b.mp4");
+    let vo_wav = dir.path().join("vo.wav");
+
+    // 1. Create a 6.0s landscape clip with a sharp hard cut at 1.5s and a bright bar on the left side
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x1055D8:size=640x360:rate=24:duration=1.5",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&part_a)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x121418:size=640x360:rate=24:duration=4.5",
+                "-vf",
+                "drawbox=x=30:y=40:w=130:h=260:color=0xFF8800@1.0:t=fill",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&part_b)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let list_txt = dir.path().join("concat.txt");
+    std::fs::write(
+        &list_txt,
+        format!(
+            "file '{}'\nfile '{}'\n",
+            part_a.to_string_lossy().replace('\\', "/"),
+            part_b.to_string_lossy().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+    assert!(
+        Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "concat", "-safe", "0", "-i",])
+            .arg(&list_txt)
+            .args(["-c", "copy", "-y"])
+            .arg(&split_mp4)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut sp = TimelineProject::new_with_preset("sb_test", ProjectPreset::ShortDrama9x16);
+    sp.add_video_clip(
+        split_mp4.to_string_lossy().to_string(),
+        0.7,
+        3.2,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let bad = audit_shot_boundaries(&sp, 0.24).unwrap();
+    assert_eq!(bad.flash_head_count, 1, "{bad:?}");
+    assert_eq!(bad.boundary_score_0_100, 85, "{bad:?}");
+
+    let cleaned = clean_shot_boundaries(&mut sp, 0.24).unwrap();
+    assert_eq!(cleaned.clips_slipped, 1, "{cleaned:?}");
+    assert_eq!(cleaned.after_score_0_100, 100, "{cleaned:?}");
+    assert!(sp.video_track[0].in_sec >= 1.50, "{:?}", sp.video_track[0]);
+    let new_dur = sp.video_track[0].out_sec - sp.video_track[0].in_sec;
+    assert!((new_dur - 2.50).abs() < 0.05, "new_dur={new_dur}");
+    assert!(sp.video_track[0].crop_x < -0.1, "{:?}", sp.video_track[0]);
+    let cleaned2 = clean_shot_boundaries(&mut sp, 0.24).unwrap();
+    assert_eq!(cleaned2.clips_slipped, 0, "{cleaned2:?}");
+
+    // 2. AudioVisualizer fades out cleanly during silent outro tail
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:d=1.6",
+                "-c:a",
+                "pcm_s16le",
+                "-y",
+            ])
+            .arg(&vo_wav)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut vp = TimelineProject::new_with_preset("viz_fade", ProjectPreset::ShortDrama9x16);
+    vp.canvas.width = 360;
+    vp.canvas.height = 640;
+    vp.add_video_clip(
+        part_a.to_string_lossy().to_string(),
+        0.0,
+        1.5,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    vp.add_video_clip(
+        part_a.to_string_lossy().to_string(),
+        0.0,
+        1.5,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    vp.add_video_clip(
+        part_a.to_string_lossy().to_string(),
+        0.0,
+        1.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    vp.add_audio_bed(AudioBedParams {
+        source: vo_wav.to_string_lossy().to_string(),
+        kind: AudioBedKind::Voiceover,
+        start_sec: 0.0,
+        end_sec: Some(1.6),
+        ..AudioBedParams::default()
+    })
+    .unwrap();
+    vp.audio_visualizer = Some(AudioVisualizerConfig {
+        style: AudioVisualizerStyle::SpectrumBars,
+        x_ratio: 0.10,
+        y_ratio: 0.655,
+        width_ratio: 0.80,
+        height_ratio: 0.048,
+        color: "#F59E0B".to_string(),
+        opacity: 0.85,
+    });
+    let viz_mp4 = dir.path().join("viz_fade.mp4");
+    let viz_res = render_project(
+        &vp,
+        &RenderOptions {
+            output_path: viz_mp4.clone(),
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+    let viz_fg = viz_res.ffmpeg_args.join(" ");
+    assert!(
+        viz_fg.contains("loop=loop=-1:size=1:start=0") && viz_fg.contains("fade=t=out:st="),
+        "expected looped viz pill alpha fade-out in ffmpeg args"
+    );
+    let sample_rgba = |t: f64| -> Vec<u8> {
+        let out = Command::new("ffmpeg")
+            .args(["-v", "error", "-ss", &format!("{t:.2}"), "-i"])
+            .arg(&viz_mp4)
+            .args(["-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgba", "-"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        out.stdout
+    };
+    let f_early = sample_rgba(0.9);
+    let f_late = sample_rgba(3.6);
+    let px_luma = |buf: &[u8], x: usize, y: usize| -> f64 {
+        let i = (y * 360 + x) * 4;
+        0.2126 * buf[i] as f64 + 0.7152 * buf[i + 1] as f64 + 0.0722 * buf[i + 2] as f64
+    };
+    let pill_y = ((0.655 + 0.024) * 640.0) as usize;
+    let early_l = px_luma(&f_early, 60, pill_y);
+    let late_l = px_luma(&f_late, 60, pill_y);
+    assert!(
+        late_l > early_l + 6.0,
+        "expected silent outro pill to fade out: early={early_l:.1} late={late_l:.1}"
+    );
+
+    // 3. BurnBlack transition injects curve=qsin audio dip-and-bloom
+    for (p, color, freq) in [(&live_a, "0x1055D8", 330), (&live_b, "0x884422", 520)] {
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:size=320x180:rate=24:duration=2.5"),
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("sine=frequency={freq}:sample_rate=48000:d=2.5"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-y",
+                ])
+                .arg(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let mut bp = TimelineProject::new_with_preset("burn_audio", ProjectPreset::Landscape16x9);
+    bp.canvas.width = 320;
+    bp.canvas.height = 180;
+    bp.add_video_clip(
+        live_a.to_string_lossy().to_string(),
+        0.0,
+        2.4,
+        0.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    bp.add_video_clip(
+        live_b.to_string_lossy().to_string(),
+        0.0,
+        2.4,
+        0.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    bp.add_transition(0, TransitionKind::BurnBlack, 0.40)
+        .unwrap();
+    let burn_mp4 = dir.path().join("burn_audio.mp4");
+    let burn_res = render_project(
+        &bp,
+        &RenderOptions {
+            output_path: burn_mp4,
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        burn_res.ffmpeg_args.join(" ").contains("curve=qsin"),
+        "expected curve=qsin BurnBlack audio dip-and-bloom"
+    );
+}

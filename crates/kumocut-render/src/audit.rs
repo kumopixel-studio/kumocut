@@ -2927,3 +2927,109 @@ pub fn audit_visual_pacing(
         suggestions,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShotBoundaryIssue {
+    pub clip_id: String,
+    pub code: String,
+    pub cut_source_sec: f64,
+    pub offset_from_edge_sec: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShotBoundaryAuditReport {
+    pub clips_checked: usize,
+    pub internal_cuts_total: usize,
+    pub flash_head_count: usize,
+    pub flash_tail_count: usize,
+    pub boundary_score_0_100: u32,
+    pub issues: Vec<ShotBoundaryIssue>,
+    pub suggestions: Vec<String>,
+}
+
+/// Audits video clips for internal scene cuts straddled near clip heads or tails
+/// (`0.18..=1.35s` flash heads/tails) that cause jarring 1-second flashes inside a shot.
+pub fn audit_shot_boundaries(
+    project: &TimelineProject,
+    scene_threshold: f64,
+) -> Result<ShotBoundaryAuditReport, RenderError> {
+    let thr = scene_threshold.clamp(0.10, 0.70);
+    let mut clips_checked = 0_usize;
+    let mut internal_cuts_total = 0_usize;
+    let mut flash_head_count = 0_usize;
+    let mut flash_tail_count = 0_usize;
+    let mut issues = Vec::new();
+    let mut suggestions = Vec::new();
+
+    for clip in &project.video_track {
+        let dur = clip.out_sec - clip.in_sec;
+        let path = Path::new(&clip.source);
+        if crate::render::is_still_image_path(&clip.source) || !path.exists() || dur < 1.0 {
+            continue;
+        }
+        clips_checked += 1;
+        let cuts = crate::autocut::detect_scene_cuts_in_range_with_margin(
+            path,
+            clip.in_sec,
+            clip.out_sec,
+            thr,
+            0.18,
+        )?;
+        internal_cuts_total += cuts.len();
+        let mut head_cut: Option<f64> = None;
+        if let Some(&first) = cuts.first() {
+            let head_off = first - clip.in_sec;
+            if (0.18..=1.35).contains(&head_off) && (clip.out_sec - first) >= 0.75 {
+                flash_head_count += 1;
+                head_cut = Some(first);
+                issues.push(ShotBoundaryIssue {
+                    clip_id: clip.id.clone(),
+                    code: "flash_head".to_string(),
+                    cut_source_sec: round2(first),
+                    offset_from_edge_sec: round2(head_off),
+                    message: format!(
+                        "Clip '{}' straddles an internal cut at {first:.2}s ({head_off:.2}s flash head)",
+                        clip.id
+                    ),
+                });
+            }
+        }
+        if let Some(&last) = cuts.last() {
+            let tail_off = clip.out_sec - last;
+            let same_as_head = head_cut.is_some_and(|hc| (hc - last).abs() < 0.01);
+            if !same_as_head && (0.18..=1.35).contains(&tail_off) && (last - clip.in_sec) >= 0.75 {
+                flash_tail_count += 1;
+                issues.push(ShotBoundaryIssue {
+                    clip_id: clip.id.clone(),
+                    code: "flash_tail".to_string(),
+                    cut_source_sec: round2(last),
+                    offset_from_edge_sec: round2(tail_off),
+                    message: format!(
+                        "Clip '{}' straddles an internal cut at {last:.2}s ({tail_off:.2}s flash tail)",
+                        clip.id
+                    ),
+                });
+            }
+        }
+    }
+
+    if flash_head_count + flash_tail_count > 0 {
+        suggestions.push(
+            "Run `timeline clean-boundaries` to slip clip handles past internal flash heads/tails without changing timeline duration."
+                .to_string(),
+        );
+    }
+    let boundary_score_0_100 =
+        100u32.saturating_sub((flash_head_count as u32) * 15 + (flash_tail_count as u32) * 15);
+
+    Ok(ShotBoundaryAuditReport {
+        clips_checked,
+        internal_cuts_total,
+        flash_head_count,
+        flash_tail_count,
+        boundary_score_0_100,
+        issues,
+        suggestions,
+    })
+}
