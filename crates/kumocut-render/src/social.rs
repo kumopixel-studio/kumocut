@@ -5,7 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use image::{Rgba, RgbaImage};
 use kumocut_assets::{analyze_wav, synthesize_cinema_sfx};
-use kumocut_timeline::{TimelineProject, TransitionKind, VectorOverlayKind, WeChatTheme};
+use kumocut_timeline::{
+    AudioBedKind, EasingKind, Keyframe, KeyframeProperty, TimelineProject, TransitionKind,
+    VectorOverlayKind, WeChatTheme,
+};
 
 use crate::director::DirectorGenre;
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
@@ -199,6 +202,228 @@ fn humanize_stem(source: &str) -> String {
 fn fmt_mmss(sec: f64) -> String {
     let s = sec.max(0.0).floor() as u64;
     format!("{:02}:{:02}", s / 60, s % 60)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AmbienceDuckClipItem {
+    pub clip_id: String,
+    pub keyframes_written: usize,
+    pub preserved_tail_fade: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AmbienceDuckReport {
+    pub speech_spans_merged: usize,
+    pub clips_updated: usize,
+    pub skipped_existing: usize,
+    pub keyframes_written: usize,
+    pub speech_duck_db: f64,
+    pub min_breath_sec: f64,
+    pub items: Vec<AmbienceDuckClipItem>,
+}
+
+/// Writes smooth, idempotent clip-local `VolumeDb` ducking keyframes on unmuted video clips
+/// under active speech spans (from subtitles or `Voiceover` audio beds), letting native
+/// ambience breathe back up in pauses `>= min_breath_sec` while preserving closing tail fades.
+pub fn duck_clip_ambience_for_voiceover(
+    project: &mut TimelineProject,
+    speech_duck_db: f64,
+    min_breath_sec: f64,
+) -> AmbienceDuckReport {
+    let duck_db = speech_duck_db.clamp(-24.0, -1.0);
+    let min_breath = min_breath_sec.clamp(0.25, 3.0);
+    let ramp = 0.22_f64;
+    let total_dur = project.total_duration_sec();
+
+    let mut raw_spans: Vec<(f64, f64)> = project
+        .subtitle_track
+        .iter()
+        .filter(|s| s.end_sec > s.start_sec + 0.05)
+        .map(|s| (s.start_sec.max(0.0), s.end_sec))
+        .collect();
+    if raw_spans.is_empty() {
+        raw_spans = project
+            .audio_beds
+            .iter()
+            .filter(|b| b.kind == AudioBedKind::Voiceover)
+            .filter_map(|b| {
+                let end = b.end_sec.unwrap_or(total_dur);
+                (end > b.start_sec + 0.05).then_some((b.start_sec.max(0.0), end))
+            })
+            .collect();
+    }
+    raw_spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let mut merged: Vec<(f64, f64)> = Vec::new();
+    for (s, e) in raw_spans {
+        if let Some(last) = merged.last_mut()
+            && s - last.1 < min_breath
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
+        }
+    }
+
+    let insp = project.inspect();
+    let mut clips_updated = 0_usize;
+    let mut skipped_existing = 0_usize;
+    let mut keyframes_written = 0_usize;
+    let mut items = Vec::new();
+
+    for (i, insp_clip) in insp.video_clips.iter().enumerate() {
+        let Some(raw) = project.video_track.get_mut(i) else {
+            continue;
+        };
+        let dur = (insp_clip.timeline_end_sec - insp_clip.timeline_start_sec).max(0.0);
+        if raw.mute || raw.volume <= 0.01 || dur < 0.4 || merged.is_empty() {
+            continue;
+        }
+        let c_start = insp_clip.timeline_start_sec;
+        let c_end = insp_clip.timeline_end_sec;
+        let local_spans: Vec<(f64, f64)> = merged
+            .iter()
+            .filter_map(|&(s, e)| {
+                let ls = (s - c_start).max(0.0);
+                let le = (e - c_start).min(dur);
+                (e > c_start + 0.03 && s < c_end - 0.03 && le > ls + 0.05).then_some((ls, le))
+            })
+            .collect();
+        if local_spans.is_empty() {
+            continue;
+        }
+
+        let mut old_vol_kfs: Vec<Keyframe> = raw
+            .keyframes
+            .iter()
+            .filter(|k| k.property == KeyframeProperty::VolumeDb)
+            .cloned()
+            .collect();
+        old_vol_kfs.sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+
+        let tail_fade: Option<(f64, f64, f64)> = if old_vol_kfs.len() >= 2 {
+            let last = &old_vol_kfs[old_vol_kfs.len() - 1];
+            let prev = &old_vol_kfs[old_vol_kfs.len() - 2];
+            if last.value <= -3.0
+                && last.time_sec >= dur - 0.15
+                && prev.time_sec >= (dur - 2.2).max(0.0)
+                && prev.value > last.value + 2.0
+            {
+                Some((prev.time_sec, last.time_sec.min(dur), last.value))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let speech_env_db = |t: f64| -> f64 {
+            let mut db = 0.0_f64;
+            for &(ls, le) in &local_spans {
+                let span_db = if t >= ls && t <= le {
+                    duck_db
+                } else if t >= ls - ramp && t < ls {
+                    let u = ((t - (ls - ramp)) / ramp).clamp(0.0, 1.0);
+                    u * duck_db
+                } else if t > le && t <= le + ramp {
+                    let u = ((le + ramp - t) / ramp).clamp(0.0, 1.0);
+                    u * duck_db
+                } else {
+                    0.0
+                };
+                if span_db < db {
+                    db = span_db;
+                }
+            }
+            db
+        };
+
+        let tail_db = |t: f64| -> f64 {
+            if let Some((fs, fe, fdb)) = tail_fade
+                && t > fs
+            {
+                let u = ((t - fs) / (fe - fs).max(0.05)).clamp(0.0, 1.0);
+                u * fdb
+            } else {
+                0.0
+            }
+        };
+
+        let mut cand_ts: Vec<f64> = vec![0.0, dur];
+        for &(ls, le) in &local_spans {
+            cand_ts.push((ls - ramp).max(0.0));
+            cand_ts.push(ls);
+            cand_ts.push(le);
+            cand_ts.push((le + ramp).min(dur));
+        }
+        if let Some((fs, fe, _)) = tail_fade {
+            cand_ts.push(fs.clamp(0.0, dur));
+            cand_ts.push(fe.clamp(0.0, dur));
+        }
+        cand_ts.sort_by(|a, b| a.total_cmp(b));
+
+        let mut pts: Vec<(f64, f64)> = Vec::new();
+        for t in cand_ts {
+            let tc = ((t.clamp(0.0, dur)) * 1000.0).round() / 1000.0;
+            let val = ((speech_env_db(tc).min(tail_db(tc))) * 100.0).round() / 100.0;
+            if let Some(last) = pts.last_mut()
+                && (tc - last.0).abs() <= 0.03
+            {
+                last.1 = last.1.min(val);
+            } else {
+                pts.push((tc, val));
+            }
+        }
+
+        let last_idx = pts.len().saturating_sub(1);
+        let new_kfs: Vec<Keyframe> = pts
+            .into_iter()
+            .enumerate()
+            .map(|(ki, (t, v))| Keyframe {
+                time_sec: t,
+                property: KeyframeProperty::VolumeDb,
+                value: v,
+                easing: if tail_fade.is_some() && ki == last_idx {
+                    EasingKind::EaseOut
+                } else {
+                    EasingKind::Linear
+                },
+            })
+            .collect();
+
+        let is_same = old_vol_kfs.len() == new_kfs.len()
+            && old_vol_kfs.iter().zip(new_kfs.iter()).all(|(a, b)| {
+                (a.time_sec - b.time_sec).abs() <= 0.03 && (a.value - b.value).abs() <= 0.1
+            });
+        if is_same {
+            skipped_existing += 1;
+            continue;
+        }
+
+        raw.keyframes
+            .retain(|k| k.property != KeyframeProperty::VolumeDb);
+        let written = new_kfs.len();
+        raw.keyframes.extend(new_kfs);
+        raw.keyframes
+            .sort_by(|a, b| a.time_sec.total_cmp(&b.time_sec));
+        clips_updated += 1;
+        keyframes_written += written;
+        items.push(AmbienceDuckClipItem {
+            clip_id: raw.id.clone(),
+            keyframes_written: written,
+            preserved_tail_fade: tail_fade.is_some(),
+        });
+    }
+
+    AmbienceDuckReport {
+        speech_spans_merged: merged.len(),
+        clips_updated,
+        skipped_existing,
+        keyframes_written,
+        speech_duck_db: duck_db,
+        min_breath_sec: min_breath,
+        items,
+    }
 }
 
 /// Automatically derives logical act chapters from consecutive same-source runs,

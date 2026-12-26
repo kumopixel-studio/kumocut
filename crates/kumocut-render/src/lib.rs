@@ -102,10 +102,11 @@ pub use shorts::{
     try_auto_transcribe_for_shorts,
 };
 pub use social::{
-    AutoChapterItem, AutoChaptersReport, AutoSfxPlacement, AutoSfxReport, FramingBarsReport,
-    GifExportOptions, GifExportReport, SmartTransitionPlacement, SmartTransitionReport,
-    StoryboardSheetReport, StoryboardShot, VisualProfileReport, apply_smart_transitions,
-    auto_generate_chapters, auto_sfx_project, detect_framing_bars, export_animated_preview,
+    AmbienceDuckClipItem, AmbienceDuckReport, AutoChapterItem, AutoChaptersReport,
+    AutoSfxPlacement, AutoSfxReport, FramingBarsReport, GifExportOptions, GifExportReport,
+    SmartTransitionPlacement, SmartTransitionReport, StoryboardSheetReport, StoryboardShot,
+    VisualProfileReport, apply_smart_transitions, auto_generate_chapters, auto_sfx_project,
+    detect_framing_bars, duck_clip_ambience_for_voiceover, export_animated_preview,
     export_project_storyboard, export_project_storyboard_with_cover, probe_media_visual_profile,
 };
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};

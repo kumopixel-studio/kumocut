@@ -6790,3 +6790,116 @@ fn v2057_overlay_collision_audit_resolve_and_storyboard_parity() {
         "expected repetitive source run warning: {rep_audit:?}"
     );
 }
+
+#[test]
+fn v2058_ambience_ducking_keyframes_and_idempotency() {
+    use kumocut_render::{
+        RenderOptions, duck_clip_ambience_for_voiceover, evaluate_quality_gate, render_project,
+    };
+    use kumocut_timeline::{
+        ClipMotion, EasingKind, FitMode, Keyframe, KeyframeProperty, ProjectPreset,
+        SubtitlePosition, SubtitleStyle, TimelineProject,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let clip_path = tmp.path().join("surf_ambience.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x1e293b:size=640x360:rate=24:duration=10.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=220:sample_rate=48000:duration=10.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-y",
+        clip_path.to_str().unwrap(),
+    ]);
+
+    let mut proj = TimelineProject::new_with_preset("duck_test", ProjectPreset::Landscape16x9);
+    let cid = proj
+        .add_video_clip(
+            clip_path.to_string_lossy().to_string(),
+            0.0,
+            10.0,
+            0.45,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    // Seed closing tail fade-out and subtle motion on the 10s clip.
+    if let Some(c) = proj.video_track.iter_mut().find(|c| c.id == cid) {
+        c.motion = ClipMotion::SlowZoomIn;
+        c.keyframes.push(Keyframe {
+            time_sec: 8.6,
+            property: KeyframeProperty::VolumeDb,
+            value: 0.0,
+            easing: EasingKind::Linear,
+        });
+        c.keyframes.push(Keyframe {
+            time_sec: 10.0,
+            property: KeyframeProperty::VolumeDb,
+            value: -14.0,
+            easing: EasingKind::EaseOut,
+        });
+    }
+    proj.add_subtitle(
+        1.0,
+        3.0,
+        "First narration span",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    proj.add_subtitle(
+        5.0,
+        7.0,
+        "Second narration span",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+
+    let rep1 = duck_clip_ambience_for_voiceover(&mut proj, -7.5, 0.85);
+    assert_eq!(rep1.speech_spans_merged, 2, "{rep1:?}");
+    assert_eq!(rep1.clips_updated, 1, "{rep1:?}");
+    assert!(rep1.items[0].preserved_tail_fade, "{rep1:?}");
+
+    let kfs = &proj.video_track[0].keyframes;
+    assert!(
+        kfs.iter().any(|k| (k.value - (-7.5)).abs() < 0.05),
+        "expected duck keyframe: {kfs:?}"
+    );
+    assert!(
+        kfs.iter()
+            .any(|k| k.time_sec > 3.1 && k.time_sec < 4.9 && k.value.abs() < 0.05),
+        "expected breathing swell between spans: {kfs:?}"
+    );
+    assert!(
+        kfs.last().is_some_and(|k| (k.value - (-14.0)).abs() < 0.05),
+        "expected preserved tail fade: {kfs:?}"
+    );
+
+    // Strictly idempotent second pass.
+    let rep2 = duck_clip_ambience_for_voiceover(&mut proj, -7.5, 0.85);
+    assert_eq!(rep2.clips_updated, 0, "{rep2:?}");
+    assert_eq!(rep2.skipped_existing, 1, "{rep2:?}");
+
+    let gate = evaluate_quality_gate(&proj, None, 0).unwrap();
+    assert_eq!(gate.score_0_100, 100, "gate={gate:?}");
+
+    // Ensure FFmpeg renders the generated VolumeDb keyframe expression cleanly.
+    let out_mp4 = tmp.path().join("ducked_out.mp4");
+    let mut ropts = RenderOptions::new(&out_mp4);
+    ropts.target_lufs = Some(-16.0);
+    render_project(&proj, &ropts).unwrap();
+    assert!(out_mp4.exists());
+}

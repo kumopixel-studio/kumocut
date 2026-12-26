@@ -32,15 +32,17 @@ use kumocut_render::{
     build_editable_transcript_from_subtitles, build_short_project_from_candidate,
     compare_media_shots, detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
     detect_scene_cuts, detect_silence_gaps, director_auto_edit, director_polish,
-    director_review_pack, download_face_model, download_whisper_model, enhance_speech_file,
-    ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
-    export_multi_aspect, export_project_storyboard, extract_viral_shorts, generate_contact_sheet,
+    director_review_pack, download_face_model, download_whisper_model,
+    duck_clip_ambience_for_voiceover, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
+    export_animated_preview, export_documentary_bundle, export_multi_aspect,
+    export_project_storyboard, extract_viral_shorts, generate_contact_sheet,
     generate_project_proxies, ingest_media, match_broll_to_script, plan_documentary_gaps,
     probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
     probe_subject_trajectory, remix_bgm_to_duration, render_project,
     render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
-    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
-    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
+    resolve_vector_overlay_collisions, select_best_clip_segment, snap_range_to_cuts,
+    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
+    try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -914,6 +916,18 @@ enum TimelineCommands {
         chapter_bar: bool,
         #[arg(long, default_value_t = 6)]
         max_chapters: usize,
+    },
+    /// Automatically separate colliding movable vector overlays (e.g. Brand Kit badge vs ChapterBar).
+    ResolveOverlays {
+        project: PathBuf,
+    },
+    /// Add smooth breathing-room VolumeDb ducking keyframes on native clip ambience under active speech.
+    DuckAmbience {
+        project: PathBuf,
+        #[arg(long, default_value_t = -7.5)]
+        duck_db: f64,
+        #[arg(long, default_value_t = 0.85)]
+        min_breath_sec: f64,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -3253,6 +3267,38 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                 &format!(
                     "Auto-chapters: {} chapters, {} markers, {} ChapterBars",
                     report.chapters_added, report.markers_added, report.chapter_bars_added
+                ),
+            )
+        }
+        TimelineCommands::ResolveOverlays { project } => {
+            let (report, _) =
+                mutate_and_save(&project, |p| Ok(resolve_vector_overlay_collisions(p)))?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Resolve overlays: {} -> {} collisions ({} adjusted)",
+                    report.collisions_before, report.collisions_after, report.adjusted_count
+                ),
+            )
+        }
+        TimelineCommands::DuckAmbience {
+            project,
+            duck_db,
+            min_breath_sec,
+        } => {
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(duck_clip_ambience_for_voiceover(p, duck_db, min_breath_sec))
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Duck ambience: {} clip(s) updated, {} skipped, {} keyframes (duck={} dB)",
+                    report.clips_updated,
+                    report.skipped_existing,
+                    report.keyframes_written,
+                    report.speech_duck_db
                 ),
             )
         }

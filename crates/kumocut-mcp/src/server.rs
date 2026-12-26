@@ -28,15 +28,17 @@ use kumocut_render::{
     build_editable_transcript_from_subtitles, build_short_project_from_candidate,
     compare_media_shots, detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
     detect_scene_cuts, detect_silence_gaps, director_auto_edit, director_polish,
-    director_review_pack, download_face_model, download_whisper_model, enhance_speech_file,
-    ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
-    export_multi_aspect, export_project_storyboard, extract_viral_shorts, generate_contact_sheet,
+    director_review_pack, download_face_model, download_whisper_model,
+    duck_clip_ambience_for_voiceover, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
+    export_animated_preview, export_documentary_bundle, export_multi_aspect,
+    export_project_storyboard, extract_viral_shorts, generate_contact_sheet,
     generate_project_proxies, ingest_media, match_broll_to_script, plan_documentary_gaps,
     probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
     probe_subject_trajectory, remix_bgm_to_duration, render_project,
     render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
-    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
-    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
+    resolve_vector_overlay_collisions, select_best_clip_segment, snap_range_to_cuts,
+    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
+    try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1861,6 +1863,21 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 opt_f64(args, "max_chapters").unwrap_or(6.0).clamp(2.0, 8.0) as usize;
             let (report, _) = mutate_project(proj_path, |p| {
                 auto_generate_chapters(p, chapter_bar, max_chapters).map_err(Into::into)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_resolve_overlays" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let (report, _) =
+                mutate_project(proj_path, |p| Ok(resolve_vector_overlay_collisions(p)))?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_duck_ambience" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let duck_db = opt_f64(args, "duck_db").unwrap_or(-7.5);
+            let min_breath_sec = opt_f64(args, "min_breath_sec").unwrap_or(0.85);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(duck_clip_ambience_for_voiceover(p, duck_db, min_breath_sec))
             })?;
             Ok(serde_json::to_value(report)?)
         }
@@ -3739,6 +3756,30 @@ fn tool_definitions() -> Value {
                     "project": { "type": "string" },
                     "chapter_bar": { "type": "boolean" },
                     "max_chapters": { "type": "integer" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_resolve_overlays",
+            "description": "Automatically separate colliding movable vector overlays (such as a corner Brand Kit badge overlapping a full-width top ChapterBar).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_duck_ambience",
+            "description": "Idempotently apply smooth clip-local VolumeDb ducking keyframes on unmuted video clips under active speech spans while letting ambience breathe in pauses and preserving closing tail fades.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "duck_db": { "type": "number" },
+                    "min_breath_sec": { "type": "number" }
                 },
                 "required": ["project"]
             }
