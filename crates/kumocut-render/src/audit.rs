@@ -3278,6 +3278,39 @@ pub struct BakedTextAuditReport {
     pub suggestions: Vec<String>,
 }
 
+/// Checks interior clip frames for persistent (`>=2` hits, score `>=0.62`) or strong-peak
+/// (`>=0.75`) baked-in lower-third text while ignoring 1-frame diegetic signage flares.
+pub(crate) fn clip_has_baked_text(
+    path: &Path,
+    in_sec: f64,
+    out_sec: f64,
+    samples_per_clip: usize,
+) -> Option<(f32, &'static str, f64)> {
+    let n = samples_per_clip.clamp(1, 5);
+    let dur = out_sec - in_sec;
+    let sample_ts: Vec<f64> = if n == 1 {
+        vec![in_sec + 0.5 * dur]
+    } else {
+        (0..n)
+            .map(|k| in_sec + dur * (0.08 + 0.84 * (k as f64) / ((n - 1) as f64)))
+            .collect()
+    };
+    let mut hits = 0_usize;
+    let mut best_hit: Option<(f32, &'static str, f64)> = None;
+    for t in sample_ts {
+        if let Ok(rgba) = crate::storyboard::extract_scaled_rgba_frame(path, t, 480, 270) {
+            let (hit, score, zone) = crate::storyboard::detect_baked_text_zone(&rgba, 480, 270);
+            if hit && score >= 0.62 {
+                hits += 1;
+                if best_hit.is_none_or(|(bs, _, _)| score > bs) {
+                    best_hit = Some((score, zone, t));
+                }
+            }
+        }
+    }
+    best_hit.filter(|&(bs, _, _)| (hits >= 2 && bs >= 0.62) || bs >= 0.75)
+}
+
 /// Samples interior frames of every video clip for burned-in subtitles or lower-third chyrons
 /// and flags collisions with timeline subtitles or lower-half vector overlays (`y >= 0.55`).
 pub fn audit_baked_text_collisions(
@@ -3303,23 +3336,7 @@ pub fn audit_baked_text_collisions(
             .get(idx)
             .map(|c| (c.timeline_start_sec, c.timeline_end_sec))
             .unwrap_or((0.0, dur));
-        let sample_ts: Vec<f64> = if n == 1 {
-            vec![clip.in_sec + 0.5 * dur]
-        } else {
-            (0..n)
-                .map(|k| clip.in_sec + dur * (0.20 + 0.60 * (k as f64) / ((n - 1) as f64)))
-                .collect()
-        };
-
-        let mut best_hit: Option<(f32, &'static str, f64)> = None;
-        for t in sample_ts {
-            if let Ok(rgba) = crate::storyboard::extract_scaled_rgba_frame(path, t, 480, 270) {
-                let (hit, score, zone) = crate::storyboard::detect_baked_text_zone(&rgba, 480, 270);
-                if hit && best_hit.is_none_or(|(bs, _, _)| score > bs) {
-                    best_hit = Some((score, zone, t));
-                }
-            }
-        }
+        let best_hit = clip_has_baked_text(path, clip.in_sec, clip.out_sec, n);
 
         if let Some((score, zone, source_sec)) = best_hit {
             baked_text_clips += 1;

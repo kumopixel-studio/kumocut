@@ -7143,24 +7143,7 @@ pub fn clean_baked_text_windows(
     let can_ar = (project.canvas.width.max(1) as f64) / (project.canvas.height.max(1) as f64);
 
     let is_window_clean = |sp: &Path, cand_in: f64, cand_out: f64| -> bool {
-        let dur = cand_out - cand_in;
-        let ts: Vec<f64> = if n == 1 {
-            vec![cand_in + 0.5 * dur]
-        } else {
-            (0..n)
-                .map(|k| cand_in + dur * (0.20 + 0.60 * (k as f64) / ((n - 1) as f64)))
-                .collect()
-        };
-        for t in ts {
-            let Ok(rgba) = crate::storyboard::extract_scaled_rgba_frame(sp, t, 480, 270) else {
-                return false;
-            };
-            let (hit, _, _) = crate::storyboard::detect_baked_text_zone(&rgba, 480, 270);
-            if hit {
-                return false;
-            }
-        }
-        true
+        crate::audit::clip_has_baked_text(sp, cand_in, cand_out, n).is_none()
     };
 
     let mut clips_cleaned = 0_usize;
