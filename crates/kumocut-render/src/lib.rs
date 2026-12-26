@@ -2,6 +2,7 @@ pub mod asr;
 pub mod audit;
 pub mod autocut;
 pub mod director;
+pub mod face;
 pub mod ffmpeg;
 pub mod grade;
 pub mod ingest;
@@ -36,6 +37,11 @@ pub use director::{
     DirectorReviewPackReport, MediaLibraryEntry, MediaLibraryReport, analyze_media_library,
     director_auto_edit, director_polish, director_review_pack,
 };
+pub use face::{
+    DetectedFace, FaceLandmarks, FrameFaces, YUNET_MODEL_FILENAME, YUNET_MODEL_URL, YuNetDetector,
+    default_face_model_path, detect_faces_in_clip, download_face_model,
+    download_face_model_from_url,
+};
 pub use ffmpeg::{
     RenderError, ensure_ffmpeg, ensure_ffprobe, escape_ffmpeg_filter_path, find_default_font,
 };
@@ -44,8 +50,9 @@ pub use ingest::{IngestOptions, IngestResult, ingest_media};
 pub use preview::{ContactSheetOptions, ContactSheetResult, generate_contact_sheet};
 pub use probe::{MediaProbeInfo, probe_media};
 pub use reframe::{
-    AutoReframeClipReport, AutoReframeReport, SubjectSample, SubjectTrajectory,
-    auto_reframe_project, probe_subject_trajectory,
+    AutoReframeClipReport, AutoReframeReport, ReframeMode, SubjectSample, SubjectTrajectory,
+    auto_reframe_project, auto_reframe_project_with_mode, find_face_subtitle_overlaps,
+    probe_subject_trajectory, probe_subject_trajectory_with_mode,
 };
 pub use render::{RenderBackend, RenderOptions, RenderResult, render_frame_rgba, render_project};
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};

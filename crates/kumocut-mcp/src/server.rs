@@ -21,11 +21,12 @@ use kumocut_render::{
     analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
     apply_transcript_to_project, audit_audio, audit_cut_continuity, auto_cut_into_project,
     auto_grade_project, auto_reframe_project, build_editable_transcript,
-    build_editable_transcript_from_subtitles, detect_scene_cuts, detect_silence_gaps,
-    director_auto_edit, director_polish, director_review_pack, download_whisper_model,
-    ensure_ffmpeg, generate_contact_sheet, ingest_media, probe_clip_color_stats, probe_media,
-    probe_subject_trajectory, render_project, snap_range_to_cuts, snap_timeline_to_beats,
-    synthesize_voiceover, transcribe_media, whisper_model_path,
+    build_editable_transcript_from_subtitles, detect_faces_in_clip, detect_scene_cuts,
+    detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
+    download_face_model, download_whisper_model, ensure_ffmpeg, generate_contact_sheet,
+    ingest_media, probe_clip_color_stats, probe_media, probe_subject_trajectory, render_project,
+    snap_range_to_cuts, snap_timeline_to_beats, synthesize_voiceover, transcribe_media,
+    whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1747,6 +1748,21 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 media, in_sec, out_sec, sample_fps,
             )?)?)
         }
+        "media_download_face_model" => {
+            let dest = opt_str(args, "dest_dir").map(Path::new);
+            let p = download_face_model(dest)?;
+            Ok(json!({ "model_path": p.to_string_lossy() }))
+        }
+        "media_detect_faces" => {
+            let media = Path::new(req_str(args, "media")?);
+            let in_sec = opt_f64(args, "in_sec").unwrap_or(0.0);
+            let out_sec = opt_f64(args, "out_sec").unwrap_or(3.0);
+            let sample_fps = opt_f64(args, "sample_fps").unwrap_or(3.0);
+            let model_path = opt_str(args, "model_path").map(Path::new);
+            Ok(serde_json::to_value(detect_faces_in_clip(
+                media, in_sec, out_sec, sample_fps, model_path,
+            )?)?)
+        }
         "timeline_auto_reframe" => {
             let proj_path = Path::new(req_str(args, "project")?);
             let sample_fps = opt_f64(args, "sample_fps").unwrap_or(3.0);
@@ -2918,6 +2934,31 @@ fn tool_definitions() -> Value {
                     "in_sec": { "type": "number" },
                     "out_sec": { "type": "number" },
                     "sample_fps": { "type": "number" }
+                },
+                "required": ["media"]
+            }
+        }),
+        json!({
+            "name": "media_download_face_model",
+            "description": "Download the MIT-licensed OpenCV Zoo YuNet ONNX face & 5-landmark detection model (~233 KB).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dest_dir": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "media_detect_faces",
+            "description": "Detect faces, 5 facial landmarks, persistent track IDs, and mouth-ROI motion scores using pure-Rust YuNet (tract-onnx).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "string" },
+                    "in_sec": { "type": "number" },
+                    "out_sec": { "type": "number" },
+                    "sample_fps": { "type": "number" },
+                    "model_path": { "type": "string" }
                 },
                 "required": ["media"]
             }

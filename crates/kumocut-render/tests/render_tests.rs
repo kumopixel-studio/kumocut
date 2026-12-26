@@ -3920,3 +3920,39 @@ fn v202_text_based_editing_fillers_pauses_and_reorder() {
         .collect();
     assert!(joined.find("方案").unwrap() < joined.find("核心").unwrap());
 }
+
+#[test]
+fn v203_yunet_face_landmarks_and_active_speaker_reframe() {
+    let model_path = kumocut_render::default_face_model_path();
+    let sample_clip = Path::new(r"C:\Users\HavocZhang\Videos\11月9日.mp4");
+    if !model_path.exists() || !sample_clip.exists() {
+        eprintln!("skipping live YuNet test (model or sample clip absent)");
+        return;
+    }
+    let frames =
+        kumocut_render::detect_faces_in_clip(sample_clip, 4.0, 7.5, 2.0, Some(&model_path))
+            .unwrap();
+    assert!(!frames.is_empty());
+    let total_faces: usize = frames.iter().map(|f| f.faces.len()).sum();
+    assert!(
+        total_faces >= 1,
+        "expected YuNet to detect >=1 face in 11月9日.mp4 [4..7.5s], got 0"
+    );
+    let sample_face = frames
+        .iter()
+        .find_map(|f| f.faces.first())
+        .expect("at least one face");
+    assert!(sample_face.bbox_norm[2] > sample_face.bbox_norm[0]);
+    assert!(sample_face.landmarks.is_some());
+    assert!(sample_face.track_id >= 1);
+
+    let traj = kumocut_render::probe_subject_trajectory_with_mode(
+        sample_clip,
+        4.0,
+        7.5,
+        2.0,
+        kumocut_render::ReframeMode::Neural,
+    )
+    .unwrap();
+    assert!(!traj.samples.is_empty());
+}

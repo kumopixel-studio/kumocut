@@ -4,7 +4,32 @@ use serde::{Deserialize, Serialize};
 
 use kumocut_timeline::{EasingKind, FitMode, Keyframe, KeyframeProperty, TimelineProject};
 
+use crate::face::{DetectedFace, FrameFaces, default_face_model_path, detect_faces_in_clip};
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ReframeMode {
+    #[default]
+    Auto,
+    Neural,
+    Heuristic,
+}
+
+impl std::str::FromStr for ReframeMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "neural" | "yunet" | "face" => Ok(Self::Neural),
+            "heuristic" | "skin" | "fast" => Ok(Self::Heuristic),
+            other => Err(format!(
+                "unknown reframe mode '{other}' (expected auto, neural, or heuristic)"
+            )),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubjectSample {
@@ -297,6 +322,166 @@ fn simplify_keyframes(samples: &[SubjectSample], is_x: bool, tol: f32) -> Vec<Ke
     kfs
 }
 
+/// Tracks primary subject with optional pure-Rust YuNet neural face + 5-landmark active-speaker
+/// locking (`ReframeMode::Auto` / `Neural`) or fast heuristic fallback (`Heuristic`).
+pub fn probe_subject_trajectory_with_mode(
+    path: &Path,
+    in_sec: f64,
+    out_sec: f64,
+    sample_fps: f64,
+    mode: ReframeMode,
+) -> Result<SubjectTrajectory, RenderError> {
+    let try_neural = matches!(mode, ReframeMode::Auto | ReframeMode::Neural)
+        && default_face_model_path().exists();
+    if try_neural
+        && let Ok(frames) = detect_faces_in_clip(path, in_sec, out_sec, sample_fps, None)
+        && frames.iter().any(|fr| !fr.faces.is_empty())
+    {
+        return Ok(trajectory_from_faces(
+            path, in_sec, out_sec, sample_fps, &frames,
+        ));
+    }
+    if mode == ReframeMode::Neural {
+        // Still fall back gracefully if no human faces appear (e.g. rockets / scenery B-roll).
+        return probe_subject_trajectory(path, in_sec, out_sec, sample_fps);
+    }
+    probe_subject_trajectory(path, in_sec, out_sec, sample_fps)
+}
+
+fn face_eye_and_center(face: &DetectedFace) -> (f32, f32, f32) {
+    let [x1, y1, x2, y2] = face.bbox_norm;
+    let cx = (x1 + x2) * 0.5;
+    let ey = if let Some(ref lm) = face.landmarks {
+        (lm.right_eye[1] + lm.left_eye[1]) * 0.5
+    } else {
+        y1 + (y2 - y1) * 0.36
+    };
+    let area = (x2 - x1).max(0.0) * (y2 - y1).max(0.0);
+    (cx, ey, area)
+}
+
+fn trajectory_from_faces(
+    path: &Path,
+    in_sec: f64,
+    out_sec: f64,
+    sample_fps: f64,
+    frames: &[FrameFaces],
+) -> SubjectTrajectory {
+    let start = in_sec.max(0.0);
+    let dur = (out_sec - start).max(0.1);
+    let fps = sample_fps.clamp(1.0, 10.0);
+    let mut raw_samples = Vec::with_capacity(frames.len());
+    let mut active_track: Option<usize> = None;
+    let mut last_switch_t = -10.0_f64;
+    let mut candidate_track: Option<usize> = None;
+    let mut candidate_since_t = 0.0_f64;
+    let mut ema_x = 0.0_f32;
+    let mut ema_y = 0.0_f32;
+    let mut initialized = false;
+
+    for fr in frames {
+        if fr.faces.is_empty() {
+            raw_samples.push(SubjectSample {
+                time_sec: fr.time_sec,
+                crop_x: (ema_x * 1000.0).round() / 1000.0,
+                crop_y: (ema_y * 1000.0).round() / 1000.0,
+                confidence: 0.15,
+            });
+            continue;
+        }
+
+        // Score every face: active-speaker mouth motion dominates, with area and center priors.
+        let mut best_face = &fr.faces[0];
+        let mut best_score = f32::NEG_INFINITY;
+        for f in &fr.faces {
+            let (cx, _, area) = face_eye_and_center(f);
+            let center_prior = 1.0 - (cx - 0.5).abs() * 0.45;
+            let score =
+                f.mouth_motion * 2.2 + area.sqrt() * 1.4 + center_prior * 0.35 + f.score * 0.2;
+            if score > best_score {
+                best_score = score;
+                best_face = f;
+            }
+        }
+
+        let current_face = active_track.and_then(|tid| fr.faces.iter().find(|f| f.track_id == tid));
+        let chosen = if let Some(cur) = current_face {
+            if best_face.track_id == cur.track_id {
+                candidate_track = None;
+                cur
+            } else {
+                // Hysteresis: candidate must lead for >= 0.45s AND current shot held >= 1.2s.
+                if candidate_track != Some(best_face.track_id) {
+                    candidate_track = Some(best_face.track_id);
+                    candidate_since_t = fr.time_sec;
+                }
+                if fr.time_sec - candidate_since_t >= 0.45 && fr.time_sec - last_switch_t >= 1.2 {
+                    active_track = Some(best_face.track_id);
+                    last_switch_t = fr.time_sec;
+                    candidate_track = None;
+                    best_face
+                } else {
+                    cur
+                }
+            }
+        } else {
+            active_track = Some(best_face.track_id);
+            last_switch_t = fr.time_sec;
+            candidate_track = None;
+            best_face
+        };
+
+        let (cx, ey, _) = face_eye_and_center(chosen);
+        let raw_x = (cx * 2.0 - 1.0).clamp(-1.0, 1.0);
+        // Eye-line Rule-of-Thirds: nudge vertical crop so eye midpoint rests near y ≈ 0.34.
+        let raw_y = ((ey - 0.34) * 2.0).clamp(-0.6, 0.6);
+
+        if !initialized || (raw_x - ema_x).abs() > 0.30 {
+            // Instant virtual multi-cam cut when switching between distinct speakers!
+            ema_x = raw_x;
+            ema_y = raw_y;
+            initialized = true;
+        } else {
+            if (raw_x - ema_x).abs() > 0.04 {
+                ema_x += (raw_x - ema_x) * 0.38;
+            }
+            if (raw_y - ema_y).abs() > 0.04 {
+                ema_y += (raw_y - ema_y) * 0.28;
+            }
+        }
+
+        raw_samples.push(SubjectSample {
+            time_sec: fr.time_sec,
+            crop_x: (ema_x * 1000.0).round() / 1000.0,
+            crop_y: (ema_y * 1000.0).round() / 1000.0,
+            confidence: (chosen.score * 100.0).round() / 100.0,
+        });
+    }
+
+    let keyframes_x = simplify_keyframes(&raw_samples, true, 0.06);
+    let keyframes_y = simplify_keyframes(&raw_samples, false, 0.06);
+    SubjectTrajectory {
+        path: path.to_string_lossy().to_string(),
+        in_sec: (start * 1000.0).round() / 1000.0,
+        out_sec: ((start + dur) * 1000.0).round() / 1000.0,
+        sample_fps: fps,
+        samples: raw_samples,
+        keyframes_x,
+        keyframes_y,
+    }
+}
+
+/// Returns timestamps where a detected face overlaps the bottom subtitle safe band (`y2 > 0.78`).
+pub fn find_face_subtitle_overlaps(frames: &[FrameFaces]) -> Vec<f64> {
+    let mut hits = Vec::new();
+    for fr in frames {
+        if fr.faces.iter().any(|f| f.bbox_norm[3] > 0.78) {
+            hits.push(fr.time_sec);
+        }
+    }
+    hits
+}
+
 /// Automatically tracks and applies dynamic `CropX` / `CropY` keyframes to every `Cover` clip
 /// in the project (ideal for 16:9 -> 9:16 vertical smart reframing!).
 pub fn auto_reframe_project(
@@ -304,16 +489,26 @@ pub fn auto_reframe_project(
     sample_fps: f64,
     dynamic: bool,
 ) -> Result<AutoReframeReport, RenderError> {
+    auto_reframe_project_with_mode(project, sample_fps, dynamic, ReframeMode::Auto)
+}
+
+pub fn auto_reframe_project_with_mode(
+    project: &mut TimelineProject,
+    sample_fps: f64,
+    dynamic: bool,
+    mode: ReframeMode,
+) -> Result<AutoReframeReport, RenderError> {
     let mut clips_rep = Vec::new();
     for clip in &mut project.video_track {
         if clip.fit_mode != FitMode::Cover {
             continue;
         }
-        let Ok(traj) = probe_subject_trajectory(
+        let Ok(traj) = probe_subject_trajectory_with_mode(
             Path::new(&clip.source),
             clip.in_sec,
             clip.out_sec,
             sample_fps,
+            mode,
         ) else {
             // Gracefully skip still images or unreadable clips without aborting the whole batch.
             continue;

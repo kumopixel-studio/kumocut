@@ -20,6 +20,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "json", "multipart", "gzip"] }
 rustls-rustcrypto = "0.1.0-pre.0"
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+tract-onnx = "0.21"
 
 [dev-dependencies]
 kumocut-assets.workspace = true
