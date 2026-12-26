@@ -2469,6 +2469,7 @@ pub fn audit_clip_framing(
     let mut issues = Vec::new();
     let mut suggestions = Vec::new();
     let mut clip_energies: Vec<(usize, f64)> = Vec::new();
+    let mut clip_motions: Vec<(usize, f64)> = Vec::new();
 
     for (idx, clip) in project.video_track.iter().enumerate() {
         let p = Path::new(&clip.source);
@@ -2487,7 +2488,7 @@ pub fn audit_clip_framing(
             .map(|c| c.timeline_start_sec)
             .unwrap_or(0.0);
 
-        if let Some((has_intr, center_edge, center_chroma)) =
+        if let Some((has_intr, center_edge, center_chroma, center_motion)) =
             crate::highlight::probe_clip_edge_intrusion(p, clip.in_sec, clip.out_sec)
         {
             if has_intr {
@@ -2503,6 +2504,7 @@ pub fn audit_clip_framing(
                 });
             }
             clip_energies.push((idx, center_edge + center_chroma * 60.0));
+            clip_motions.push((idx, center_motion));
         }
 
         if is_portrait
@@ -2545,8 +2547,25 @@ pub fn audit_clip_framing(
             .map(|&(_, e)| e)
             .collect();
         let avg_prev = prev_vals.iter().sum::<f64>() / prev_vals.len().max(1) as f64;
+        let last_motion = clip_motions
+            .iter()
+            .find(|&&(i, _)| i == last_idx)
+            .map(|&(_, m)| m)
+            .unwrap_or(0.0);
+        let prev_motions: Vec<f64> = clip_motions
+            .iter()
+            .filter(|&&(i, _)| i != last_idx)
+            .map(|&(_, m)| m)
+            .collect();
+        let avg_prev_motion = if prev_motions.is_empty() {
+            0.0
+        } else {
+            prev_motions.iter().sum::<f64>() / prev_motions.len() as f64
+        };
+        let static_drop = last_motion < 2.2 && avg_prev_motion >= 6.0;
         if last_energy < 14.0
             || (last_energy < 24.0 && avg_prev > 1.0 && last_energy < avg_prev * 0.62)
+            || static_drop
         {
             weak_closing_shot = true;
             let last_clip = &project.video_track[last_idx];
@@ -2558,10 +2577,17 @@ pub fn audit_clip_framing(
                 clip_id: last_clip.id.clone(),
                 code: "weak_closing_shot".to_string(),
                 time_sec: round2(ts),
-                message: format!(
-                    "Closing clip '{}' has weak visual energy ({last_energy:.1} vs avg {avg_prev:.1})",
-                    last_clip.id
-                ),
+                message: if static_drop {
+                    format!(
+                        "Closing clip '{}' is static (motion={last_motion:.2} vs avg {avg_prev_motion:.2})",
+                        last_clip.id
+                    )
+                } else {
+                    format!(
+                        "Closing clip '{}' has weak visual energy ({last_energy:.1} vs avg {avg_prev:.1})",
+                        last_clip.id
+                    )
+                },
             });
         }
     }
@@ -2595,6 +2621,144 @@ pub fn audit_clip_framing(
         weak_closing_shot,
         off_center_portrait_count,
         framing_score_0_100: (100 - penalty).clamp(0, 100) as u32,
+        issues,
+        suggestions,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransitionHarmonyIssue {
+    pub transition_id: String,
+    pub after_clip_index: usize,
+    pub code: String,
+    pub time_sec: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransitionHarmonyReport {
+    pub transitions_checked: usize,
+    pub color_clash_count: usize,
+    pub duration_issues: usize,
+    pub crowded_pairs: usize,
+    pub overuse_warning: bool,
+    pub harmony_score_0_100: u32,
+    pub issues: Vec<TransitionHarmonyIssue>,
+    pub suggestions: Vec<String>,
+}
+
+/// Pure read-only audit of timeline transition harmony: chromatic/luminance crossfade clashes,
+/// overly long transitions, crowded adjacent transition pairs (< 1.4s apart), and transition overuse.
+pub fn audit_transition_harmony(
+    project: &TimelineProject,
+) -> Result<TransitionHarmonyReport, RenderError> {
+    let insp = project.inspect().video_clips;
+    let mut trs = project.transitions.clone();
+    trs.sort_by_key(|t| t.after_clip_index);
+
+    let transitions_checked = trs.len();
+    let mut color_clash_count = 0_usize;
+    let mut duration_issues = 0_usize;
+    let mut crowded_pairs = 0_usize;
+    let mut issues = Vec::new();
+    let mut suggestions = Vec::new();
+    let mut prev_cut_t: Option<f64> = None;
+
+    for tr in &trs {
+        let idx = tr.after_clip_index;
+        let cut_t = insp.get(idx).map(|c| c.timeline_end_sec).unwrap_or(0.0);
+        if idx + 1 < project.video_track.len() {
+            let ca = &project.video_track[idx];
+            let cb = &project.video_track[idx + 1];
+            let min_dur = ca.duration_sec().min(cb.duration_sec()).max(0.1);
+            if tr.kind == TransitionKind::Crossfade
+                && crate::social::is_chromatic_transition_clash(ca, cb)
+            {
+                color_clash_count += 1;
+                issues.push(TransitionHarmonyIssue {
+                    transition_id: tr.id.clone(),
+                    after_clip_index: idx,
+                    code: "crossfade_color_clash".to_string(),
+                    time_sec: round2(cut_t),
+                    message: format!(
+                        "Crossfade '{}' crosses clashing color/luma palettes between {} and {}",
+                        tr.id, ca.id, cb.id
+                    ),
+                });
+            }
+            if tr.duration_sec > 1.2 || tr.duration_sec > 0.35 * min_dur {
+                duration_issues += 1;
+                issues.push(TransitionHarmonyIssue {
+                    transition_id: tr.id.clone(),
+                    after_clip_index: idx,
+                    code: "transition_too_long".to_string(),
+                    time_sec: round2(cut_t),
+                    message: format!(
+                        "Transition '{}' duration ({:.2}s) exceeds safe threshold for min clip ({min_dur:.2}s)",
+                        tr.id, tr.duration_sec
+                    ),
+                });
+            }
+        }
+        if let Some(prev_t) = prev_cut_t
+            && (cut_t - prev_t).abs() < 1.4
+        {
+            crowded_pairs += 1;
+            issues.push(TransitionHarmonyIssue {
+                transition_id: tr.id.clone(),
+                after_clip_index: idx,
+                code: "adjacent_transitions_crowded".to_string(),
+                time_sec: round2(cut_t),
+                message: format!(
+                    "Transition '{}' sits only {:.2}s after previous transition (< 1.4s)",
+                    tr.id,
+                    (cut_t - prev_t).abs()
+                ),
+            });
+        }
+        prev_cut_t = Some(cut_t);
+    }
+
+    let overuse_warning =
+        project.video_track.len() >= 4 && trs.len() * 100 > (project.video_track.len() - 1) * 75;
+    if overuse_warning {
+        issues.push(TransitionHarmonyIssue {
+            transition_id: "transitions_density".to_string(),
+            after_clip_index: 0,
+            code: "transition_overuse".to_string(),
+            time_sec: 0.0,
+            message: format!(
+                "{} transitions across {} cuts exceeds 75% restraint cap",
+                trs.len(),
+                project.video_track.len() - 1
+            ),
+        });
+    }
+
+    let penalty = (color_clash_count as i32) * 20
+        + (duration_issues as i32) * 15
+        + (crowded_pairs as i32) * 12
+        + if overuse_warning { 15 } else { 0 };
+    if color_clash_count > 0 {
+        suggestions.push(
+            "Run `timeline rebalance-transitions` to upgrade clashing crossfades to clean BurnBlack dips."
+                .to_string(),
+        );
+    }
+    if duration_issues > 0 || crowded_pairs > 0 || overuse_warning {
+        suggestions.push(
+            "Run `timeline rebalance-transitions` to clamp long dissolves and trim redundant transitions."
+                .to_string(),
+        );
+    }
+
+    Ok(TransitionHarmonyReport {
+        transitions_checked,
+        color_clash_count,
+        duration_issues,
+        crowded_pairs,
+        overuse_warning,
+        harmony_score_0_100: (100 - penalty).clamp(0, 100) as u32,
         issues,
         suggestions,
     })

@@ -10868,8 +10868,8 @@ fn v2129_clip_framing_audit_closing_hero_and_edge_filter() {
     let (pod, _) = director_auto_edit(&pod_opts).unwrap();
     let viz = pod.audio_visualizer.expect("podcast visualizer");
     assert!(
-        (viz.y_ratio - 0.67).abs() < 0.005,
-        "expected y_ratio=0.67, got {}",
+        (viz.y_ratio - 0.655).abs() < 0.005,
+        "expected y_ratio=0.655, got {}",
         viz.y_ratio
     );
 
@@ -10928,4 +10928,130 @@ fn v2129_clip_framing_audit_closing_hero_and_edge_filter() {
         "expected portrait QuoteCard lifted near y=0.17, got {}",
         pp.vector_overlays[0].y
     );
+}
+
+#[test]
+fn v2133_transition_harmony_rebalance_and_static_closing_upgrade() {
+    use kumocut_render::{
+        DirectorGenre, audit_clip_framing, audit_transition_harmony, rebalance_genre_transitions,
+        upgrade_closing_hero_shot,
+    };
+    use kumocut_timeline::{FitMode, ProjectPreset, TimelineProject, TransitionKind};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let warm = dir.join("warm_dark.mp4");
+    let sky = dir.join("azure_sky.mp4");
+    let hero = dir.join("moving_hero.mp4");
+    let static_fence = dir.join("static_fence.mp4");
+
+    let mk = |path: &std::path::Path, input: &str, vf: Option<&str>| {
+        let mut cmd = std::process::Command::new("ffmpeg");
+        cmd.args(["-v", "error", "-f", "lavfi", "-i", input]);
+        if let Some(f) = vf {
+            cmd.args(["-vf", f]);
+        }
+        let st = cmd
+            .args([
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(st.success(), "ffmpeg failed for {}", path.display());
+    };
+
+    mk(
+        &warm,
+        "color=c=0x553018:size=640x360:rate=24:duration=4.0",
+        None,
+    );
+    mk(
+        &sky,
+        "color=c=0x1055D8:size=640x360:rate=24:duration=4.0",
+        None,
+    );
+    mk(
+        &hero,
+        "testsrc2=size=640x360:rate=24:duration=8.0",
+        Some("scroll=h=0.05"),
+    );
+    mk(
+        &static_fence,
+        "color=c=0x202020:size=640x360:rate=24:duration=3.0",
+        Some(
+            "drawbox=x=40:y=40:w=560:h=280:color=orange:t=fill,drawbox=x=80:y=40:w=30:h=280:color=white:t=fill,drawbox=x=180:y=40:w=30:h=280:color=white:t=fill,drawbox=x=280:y=40:w=30:h=280:color=white:t=fill,drawbox=x=380:y=40:w=30:h=280:color=white:t=fill,drawbox=x=480:y=40:w=30:h=280:color=white:t=fill",
+        ),
+    );
+
+    // 1. audit_transition_harmony flags color clash + overly long dissolve -> rebalance heals to 100
+    let mut tp = TimelineProject::new_with_preset("v2133_tr", ProjectPreset::Landscape16x9);
+    for p in [&warm, &sky, &hero] {
+        tp.add_video_clip(
+            p.to_string_lossy().to_string(),
+            0.0,
+            3.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    }
+    tp.add_transition(0, TransitionKind::Crossfade, 0.45)
+        .unwrap();
+    tp.add_transition(1, TransitionKind::Crossfade, 1.50)
+        .unwrap();
+
+    let h_bad = audit_transition_harmony(&tp).unwrap();
+    assert!(h_bad.color_clash_count >= 1, "{h_bad:?}");
+    assert!(h_bad.duration_issues >= 1, "{h_bad:?}");
+    assert!(h_bad.harmony_score_0_100 < 80, "{h_bad:?}");
+
+    let rb1 = rebalance_genre_transitions(&mut tp, DirectorGenre::Documentary).unwrap();
+    assert!(rb1.upgraded_to_burn_black >= 1, "{rb1:?}");
+    assert!(rb1.durations_clamped >= 1, "{rb1:?}");
+    assert_eq!(rb1.after_score_0_100, 100, "{rb1:?}");
+    assert_eq!(tp.transitions[0].kind, TransitionKind::BurnBlack);
+
+    let rb2 = rebalance_genre_transitions(&mut tp, DirectorGenre::Documentary).unwrap();
+    assert_eq!(rb2.upgraded_to_burn_black, 0, "{rb2:?}");
+    assert_eq!(rb2.durations_clamped, 0, "{rb2:?}");
+    assert_eq!(rb2.removed_excess, 0, "{rb2:?}");
+
+    // 2. Motion-aware audit_clip_framing & upgrade_closing_hero_shot catch static high-edge tail
+    let mut mp = TimelineProject::new_with_preset("v2133_mot", ProjectPreset::Landscape16x9);
+    mp.add_video_clip(
+        hero.to_string_lossy().to_string(),
+        0.0,
+        2.5,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    mp.add_video_clip(
+        static_fence.to_string_lossy().to_string(),
+        0.0,
+        2.5,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+
+    let f_bad = audit_clip_framing(&mp).unwrap();
+    assert!(f_bad.weak_closing_shot, "{f_bad:?}");
+    let dur_before = mp.total_duration_sec();
+    let up = upgrade_closing_hero_shot(&mut mp, 1.8).unwrap();
+    assert!(up.upgraded, "{up:?}");
+    assert!((mp.total_duration_sec() - dur_before).abs() < 0.02);
+    let f_good = audit_clip_framing(&mp).unwrap();
+    assert!(!f_good.weak_closing_shot, "{f_good:?}");
+    assert_eq!(f_good.framing_score_0_100, 100, "{f_good:?}");
 }

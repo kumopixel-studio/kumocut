@@ -1495,8 +1495,12 @@ pub fn director_auto_edit(
         }
     }
 
-    // Cross-act ascending chronology for repeated Documentary sources (wide -> hero close-up)
-    if opts.genre == DirectorGenre::Documentary && project.video_track.len() >= 3 {
+    // Cross-act ascending chronology for repeated Documentary/ExploreVlog sources (wide -> hero close-up)
+    if matches!(
+        opts.genre,
+        DirectorGenre::Documentary | DirectorGenre::ExploreVlog
+    ) && project.video_track.len() >= 3
+    {
         let mut by_src: std::collections::HashMap<String, Vec<usize>> =
             std::collections::HashMap::new();
         for (idx, clip) in project.video_track.iter().enumerate() {
@@ -1574,9 +1578,9 @@ pub fn director_auto_edit(
         project.audio_visualizer = Some(AudioVisualizerConfig {
             style: AudioVisualizerStyle::SpectrumBars,
             x_ratio: 0.16,
-            y_ratio: 0.67,
+            y_ratio: 0.655,
             width_ratio: 0.68,
-            height_ratio: 0.055,
+            height_ratio: 0.048,
             color: accent.to_string(),
             opacity: 0.78,
         });
@@ -2444,17 +2448,25 @@ pub fn director_polish(
                         .zip(project.video_track.get(jump.after_clip_index + 1))
                         .map(|(a, b)| a.duration_sec().min(b.duration_sec()))
                         .unwrap_or(0.0);
-                    if !already
-                        && min_dur >= 1.2
-                        && project
-                            .add_transition(
-                                jump.after_clip_index,
-                                kumocut_timeline::TransitionKind::Crossfade,
-                                0.45,
-                            )
+                    if !already && min_dur >= 1.2 {
+                        let clash = project
+                            .video_track
+                            .get(jump.after_clip_index)
+                            .zip(project.video_track.get(jump.after_clip_index + 1))
+                            .is_some_and(|(a, b)| {
+                                crate::social::is_chromatic_transition_clash(a, b)
+                            });
+                        let (kind, dur) = if clash {
+                            (kumocut_timeline::TransitionKind::BurnBlack, 0.38)
+                        } else {
+                            (kumocut_timeline::TransitionKind::Crossfade, 0.45)
+                        };
+                        if project
+                            .add_transition(jump.after_clip_index, kind, dur)
                             .is_ok()
-                    {
-                        seams_softened += 1;
+                        {
+                            seams_softened += 1;
+                        }
                     }
                 }
             }
@@ -2852,6 +2864,17 @@ pub fn director_master_finish(
         && hero.upgraded
     {
         steps_applied.push("upgraded closing hero shot".to_string());
+    }
+
+    // 3.35. Rebalance genre transitions (upgrade chromatic crossfade clashes to BurnBlack, enforce restraint)
+    if !project.transitions.is_empty()
+        && let Ok(tr_rep) = crate::social::rebalance_genre_transitions(project, genre)
+        && (tr_rep.upgraded_to_burn_black + tr_rep.durations_clamped + tr_rep.removed_excess) > 0
+    {
+        steps_applied.push(format!(
+            "rebalanced transitions (burn_black={}, clamped={}, removed={})",
+            tr_rep.upgraded_to_burn_black, tr_rep.durations_clamped, tr_rep.removed_excess
+        ));
     }
 
     // 3.5. Re-lock ChapterBars & editorial overlays to post-transition/post-curve shot cuts

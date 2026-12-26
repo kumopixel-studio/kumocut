@@ -1430,6 +1430,50 @@ fn transition_kind_label(kind: TransitionKind) -> &'static str {
     }
 }
 
+/// Returns `true` when cutting between `clip_a`'s tail and `clip_b`'s head crosses sharply
+/// clashing color/luminance palettes (e.g., dark sea twilight -> bright blue sky, or warm crowd
+/// -> bright cyan highway), where a crisp `BurnBlack` dip avoids muddy ghosted crossfades.
+pub(crate) fn is_chromatic_transition_clash(
+    clip_a: &kumocut_timeline::VideoClip,
+    clip_b: &kumocut_timeline::VideoClip,
+) -> bool {
+    let pa = Path::new(&clip_a.source);
+    let pb = Path::new(&clip_b.source);
+    if !pa.exists() || !pb.exists() {
+        return false;
+    }
+    let ta = (clip_a.out_sec - 0.15).max(clip_a.in_sec);
+    let tb = (clip_b.in_sec + 0.15).min(clip_b.out_sec);
+    let mean_luma_br = |rgba: &[u8]| -> (f64, f64) {
+        let mut l_sum = 0.0_f64;
+        let mut br_sum = 0.0_f64;
+        let mut cnt = 0_usize;
+        for px in rgba.as_chunks::<4>().0 {
+            let r = px[0] as f64;
+            let g = px[1] as f64;
+            let b = px[2] as f64;
+            l_sum += 0.299 * r + 0.587 * g + 0.114 * b;
+            br_sum += b - r;
+            cnt += 1;
+        }
+        let d = cnt.max(1) as f64;
+        (l_sum / d, br_sum / d)
+    };
+    match (
+        crate::storyboard::extract_scaled_rgba_frame(pa, ta, 80, 45),
+        crate::storyboard::extract_scaled_rgba_frame(pb, tb, 80, 45),
+    ) {
+        (Ok(fa), Ok(fb)) => {
+            let (la, bra) = mean_luma_br(&fa);
+            let (lb, brb) = mean_luma_br(&fb);
+            let dbr = (bra - brb).abs();
+            let dl = (la - lb).abs();
+            dbr >= 60.0 || (dl >= 42.0 && dbr >= 25.0)
+        }
+        _ => false,
+    }
+}
+
 /// Applies restrained, idempotent genre-appropriate transitions and optional documentary L-cuts
 /// at major act/source-change boundaries while respecting clip duration headroom (`>= max(1.8, dur*3)`).
 pub fn apply_smart_transitions(
@@ -1556,55 +1600,14 @@ pub fn apply_smart_transitions_with_l_cut(
             } else {
                 TransitionKind::FlashCut
             }
-        } else if matches!(genre, DirectorGenre::Documentary | DirectorGenre::Vlog)
-            && after_idx + 1 < project.video_track.len()
+        } else if after_idx + 1 < project.video_track.len()
+            && is_chromatic_transition_clash(
+                &project.video_track[after_idx],
+                &project.video_track[after_idx + 1],
+            )
         {
-            let ta = (project.video_track[after_idx].out_sec - 0.15)
-                .max(project.video_track[after_idx].in_sec);
-            let tb = (project.video_track[after_idx + 1].in_sec + 0.15)
-                .min(project.video_track[after_idx + 1].out_sec);
-            let mean_luma_br = |rgba: &[u8]| -> (f64, f64) {
-                let mut l_sum = 0.0_f64;
-                let mut br_sum = 0.0_f64;
-                let mut cnt = 0_usize;
-                for px in rgba.as_chunks::<4>().0 {
-                    let r = px[0] as f64;
-                    let g = px[1] as f64;
-                    let b = px[2] as f64;
-                    l_sum += 0.299 * r + 0.587 * g + 0.114 * b;
-                    br_sum += b - r;
-                    cnt += 1;
-                }
-                let d = cnt.max(1) as f64;
-                (l_sum / d, br_sum / d)
-            };
-            let dip_black = match (
-                crate::storyboard::extract_scaled_rgba_frame(
-                    Path::new(&project.video_track[after_idx].source),
-                    ta,
-                    80,
-                    45,
-                ),
-                crate::storyboard::extract_scaled_rgba_frame(
-                    Path::new(&project.video_track[after_idx + 1].source),
-                    tb,
-                    80,
-                    45,
-                ),
-            ) {
-                (Ok(fa), Ok(fb)) => {
-                    let (la, bra) = mean_luma_br(&fa);
-                    let (lb, brb) = mean_luma_br(&fb);
-                    (la - lb).abs() >= 48.0 && (bra - brb).abs() >= 25.0
-                }
-                _ => false,
-            };
-            if dip_black {
-                tr_dur = base_dur.min(0.40);
-                TransitionKind::BurnBlack
-            } else {
-                TransitionKind::Crossfade
-            }
+            tr_dur = base_dur.min(0.40);
+            TransitionKind::BurnBlack
         } else {
             TransitionKind::Crossfade
         };
@@ -6118,14 +6121,18 @@ pub fn upgrade_closing_hero_shot(
     let old_out = project.video_track[last_idx].out_sec;
     let clip_dur = (old_out - old_in).max(0.1);
 
-    let score_probe = |p: &Path, i_s: f64, o_s: f64| -> (bool, f64) {
+    let score_probe = |p: &Path, i_s: f64, o_s: f64| -> (bool, f64, f64) {
         match crate::highlight::probe_clip_edge_intrusion(p, i_s, o_s) {
-            Some((intr, ce, cc)) => (intr, ce + cc * 60.0 - if intr { 25.0 } else { 0.0 }),
-            None => (false, 0.0),
+            Some((intr, ce, cc, cm)) => (
+                intr,
+                ce + cc * 60.0 + cm.min(18.0) * 1.2 - if intr { 25.0 } else { 0.0 },
+                cm,
+            ),
+            None => (false, 0.0, 0.0),
         }
     };
 
-    let (old_intr, old_score) = score_probe(Path::new(&old_source), old_in, old_out);
+    let (old_intr, old_score, old_motion) = score_probe(Path::new(&old_source), old_in, old_out);
     let marked = project.markers.iter().any(|m| m.author == "closing-hero");
     if marked && !old_intr {
         let fade_out_added = ensure_closing_fade_out(project);
@@ -6146,10 +6153,12 @@ pub fn upgrade_closing_hero_shot(
     }
 
     let mut prev_scores = Vec::new();
+    let mut prev_motions = Vec::new();
     for c in &project.video_track[..last_idx] {
-        let (_, sc) = score_probe(Path::new(&c.source), c.in_sec, c.out_sec);
+        let (_, sc, cm) = score_probe(Path::new(&c.source), c.in_sec, c.out_sec);
         if sc > 0.0 {
             prev_scores.push(sc);
+            prev_motions.push(cm);
         }
     }
     let avg_prev = if prev_scores.is_empty() {
@@ -6157,8 +6166,15 @@ pub fn upgrade_closing_hero_shot(
     } else {
         prev_scores.iter().sum::<f64>() / prev_scores.len() as f64
     };
+    let avg_prev_motion = if prev_motions.is_empty() {
+        0.0
+    } else {
+        prev_motions.iter().sum::<f64>() / prev_motions.len() as f64
+    };
+    let static_tail = project.video_track.len() >= 2 && old_motion < 2.2 && avg_prev_motion >= 6.0;
     let needs_upgrade = old_intr
         || old_score < 16.0
+        || static_tail
         || (project.video_track.len() >= 2
             && old_score < 26.0
             && avg_prev > 1.0
@@ -6208,7 +6224,7 @@ pub fn upgrade_closing_hero_shot(
         }
     }
 
-    let mut best: Option<(String, f64, f64, bool)> = None; // (src, in_sec, rank_score, intr)
+    let mut best: Option<(String, f64, f64, bool, f64)> = None; // (src, in_sec, rank_score, intr, motion)
     for src in eligible_sources {
         let sp = Path::new(&src);
         if !sp.exists() {
@@ -6242,7 +6258,7 @@ pub fn upgrade_closing_hero_shot(
             if overlaps {
                 continue;
             }
-            let (cand_intr, raw_sc) = score_probe(sp, cs, ce);
+            let (cand_intr, raw_sc, cand_motion) = score_probe(sp, cs, ce);
             if raw_sc <= 0.0 {
                 continue;
             }
@@ -6254,17 +6270,23 @@ pub fn upgrade_closing_hero_shot(
             let rank = raw_sc + asc_bonus;
             let replace = match &best {
                 None => true,
-                Some((_, _, best_rank, best_intr)) => {
-                    (!cand_intr && *best_intr) || (cand_intr == *best_intr && rank > *best_rank)
+                Some((_, _, best_rank, best_intr, best_motion)) => {
+                    (!cand_intr && *best_intr)
+                        || (cand_intr == *best_intr
+                            && ((static_tail && cand_motion >= 4.0 && *best_motion < 4.0)
+                                || (static_tail
+                                    && (cand_motion >= 4.0) == (*best_motion >= 4.0)
+                                    && rank > *best_rank)
+                                || (!static_tail && rank > *best_rank)))
                 }
             };
             if replace {
-                best = Some((src.clone(), cs, rank, cand_intr));
+                best = Some((src.clone(), cs, rank, cand_intr, cand_motion));
             }
         }
     }
 
-    let Some((best_src, best_in, best_rank, best_intr)) = best else {
+    let Some((best_src, best_in, best_rank, best_intr, best_motion)) = best else {
         let fade_out_added = ensure_closing_fade_out(project);
         return Ok(ClosingHeroShotReport {
             upgraded: false,
@@ -6283,8 +6305,9 @@ pub fn upgrade_closing_hero_shot(
     };
 
     let clears_intr = old_intr && !best_intr;
+    let lifts_static = old_motion < 2.2 && best_motion >= 4.0;
     let beats_score = best_rank > old_score + 4.0;
-    if !clears_intr && !beats_score {
+    if !clears_intr && !lifts_static && !beats_score {
         let fade_out_added = ensure_closing_fade_out(project);
         return Ok(ClosingHeroShotReport {
             upgraded: false,
@@ -6358,5 +6381,128 @@ pub fn upgrade_closing_hero_shot(
         new_score: r2(best_rank),
         fade_out_added,
         reason: "upgraded_to_hero_window".to_string(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TransitionRebalanceReport {
+    pub transitions_checked: usize,
+    pub upgraded_to_burn_black: usize,
+    pub durations_clamped: usize,
+    pub removed_excess: usize,
+    pub before_score_0_100: u32,
+    pub after_score_0_100: u32,
+    pub notes: Vec<String>,
+}
+
+/// Idempotently rebalances timeline transitions: upgrades chromatic/luma-clashing `Crossfade`
+/// transitions to crisp `BurnBlack` dips (`<= 0.40s`), clamps overly long dissolves, de-crowds
+/// pairs `< 1.4s` apart, and enforces genre restraint caps.
+pub fn rebalance_genre_transitions(
+    project: &mut TimelineProject,
+    genre: DirectorGenre,
+) -> Result<TransitionRebalanceReport, RenderError> {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let before_score_0_100 = crate::audit::audit_transition_harmony(project)?.harmony_score_0_100;
+    let transitions_checked = project.transitions.len();
+    let mut upgraded_to_burn_black = 0_usize;
+    let mut durations_clamped = 0_usize;
+    let mut removed_excess = 0_usize;
+    let mut notes = Vec::new();
+
+    // 1. Upgrade clashing crossfades -> BurnBlack & clamp overly long durations
+    for tr in &mut project.transitions {
+        let idx = tr.after_clip_index;
+        if idx + 1 >= project.video_track.len() {
+            continue;
+        }
+        let ca = &project.video_track[idx];
+        let cb = &project.video_track[idx + 1];
+        if tr.kind == TransitionKind::Crossfade && is_chromatic_transition_clash(ca, cb) {
+            tr.kind = TransitionKind::BurnBlack;
+            if tr.duration_sec > 0.40 {
+                tr.duration_sec = 0.40;
+                durations_clamped += 1;
+            }
+            upgraded_to_burn_black += 1;
+            notes.push(format!(
+                "upgraded {} (after clip {}) crossfade -> burn_black",
+                tr.id, idx
+            ));
+        }
+        let min_dur = ca.duration_sec().min(cb.duration_sec()).max(0.1);
+        if tr.duration_sec > 1.2 || tr.duration_sec > 0.35 * min_dur {
+            let clamped = r2((0.34 * min_dur).clamp(0.15, 1.15));
+            tr.duration_sec = clamped;
+            durations_clamped += 1;
+            notes.push(format!("clamped {} duration -> {clamped:.2}s", tr.id));
+        }
+    }
+
+    // 2. De-crowd transitions spaced < 1.4s apart (prefer keeping BurnBlack)
+    project.transitions.sort_by_key(|t| t.after_clip_index);
+    let insp = project.inspect().video_clips;
+    let mut kept: Vec<kumocut_timeline::TimelineTransition> =
+        Vec::with_capacity(project.transitions.len());
+    for tr in project.transitions.drain(..) {
+        let cut_t = insp
+            .get(tr.after_clip_index)
+            .map(|c| c.timeline_end_sec)
+            .unwrap_or(0.0);
+        if let Some(prev) = kept.last() {
+            let prev_t = insp
+                .get(prev.after_clip_index)
+                .map(|c| c.timeline_end_sec)
+                .unwrap_or(0.0);
+            if (cut_t - prev_t).abs() < 1.4 {
+                if tr.kind == TransitionKind::BurnBlack && prev.kind != TransitionKind::BurnBlack {
+                    let dropped = kept.pop().unwrap();
+                    notes.push(format!("removed crowded transition {}", dropped.id));
+                    kept.push(tr);
+                } else {
+                    notes.push(format!("removed crowded transition {}", tr.id));
+                }
+                removed_excess += 1;
+                continue;
+            }
+        }
+        kept.push(tr);
+    }
+
+    // 3. Restraint cap when >= 4 clips exist (prefer keeping BurnBlack clashes)
+    if project.video_track.len() >= 4 {
+        let pct = match genre {
+            DirectorGenre::PodcastClip | DirectorGenre::ShortDrama => 50,
+            _ => 75,
+        };
+        let max_tr = ((project.video_track.len() - 1) * pct / 100).max(1);
+        while kept.len() > max_tr {
+            let drop_pos = kept
+                .iter()
+                .rposition(|t| t.kind != TransitionKind::BurnBlack)
+                .unwrap_or(kept.len() - 1);
+            let dropped = kept.remove(drop_pos);
+            removed_excess += 1;
+            notes.push(format!(
+                "removed surplus transition {} (cap={max_tr})",
+                dropped.id
+            ));
+        }
+    }
+    project.transitions = kept;
+
+    if durations_clamped > 0 || removed_excess > 0 {
+        crate::grade::clamp_tracks_to_timeline_duration(project);
+    }
+    let after_score_0_100 = crate::audit::audit_transition_harmony(project)?.harmony_score_0_100;
+
+    Ok(TransitionRebalanceReport {
+        transitions_checked,
+        upgraded_to_burn_black,
+        durations_clamped,
+        removed_excess,
+        before_score_0_100,
+        after_score_0_100,
+        notes,
     })
 }

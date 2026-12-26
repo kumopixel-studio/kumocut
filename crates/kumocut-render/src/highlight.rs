@@ -500,13 +500,13 @@ pub fn select_best_clip_segment_with_face_weight(
 }
 
 /// Decodes up to 3 frames across `[in_sec, out_sec]` at `160x90` and returns
-/// `(has_edge_intrusion, center_edge_energy, center_chroma)` so framing audit
-/// and closing-hero upgrade share identical detection metrics.
+/// `(has_edge_intrusion, center_edge_energy, center_chroma, mean_center_motion)` so framing
+/// audit and closing-hero upgrade share identical detection metrics.
 pub(crate) fn probe_clip_edge_intrusion(
     media: &Path,
     in_sec: f64,
     out_sec: f64,
-) -> Option<(bool, f64, f64)> {
+) -> Option<(bool, f64, f64, f64)> {
     if !media.exists() {
         return None;
     }
@@ -555,6 +555,8 @@ pub(crate) fn probe_clip_edge_intrusion(
     let low_y0 = HL_H * 45 / 100;
 
     let mut has_edge_intrusion = false;
+    let mut center_motion_sum = 0.0_f64;
+    let mut pair_cnt = 0_usize;
     if n_frames >= 2 {
         for pi in 0..(n_frames - 1) {
             let luma_a = &metrics[pi].4;
@@ -584,14 +586,20 @@ pub(crate) fn probe_clip_edge_intrusion(
             let edge_m = sum_edge / cnt_edge.max(1) as f64;
             let low_edge_m = sum_low_edge / cnt_low_edge.max(1) as f64;
             let center_m = sum_center / cnt_center.max(1) as f64;
+            center_motion_sum += center_m;
+            pair_cnt += 1;
             if (edge_m > 18.0 && edge_m > center_m * 1.9)
                 || (low_edge_m > 22.0 && low_edge_m > center_m * 2.0)
             {
                 has_edge_intrusion = true;
-                break;
             }
         }
     }
+    let mean_center_motion = if pair_cnt > 0 {
+        center_motion_sum / pair_cnt as f64
+    } else {
+        0.0
+    };
 
     // Center ROI spatial edge energy & RGB chroma from representative middle frame
     let rep_idx = if n_frames >= 2 { 1 } else { 0 };
@@ -619,5 +627,10 @@ pub(crate) fn probe_clip_edge_intrusion(
         }
     }
     let denom = cnt.max(1) as f64;
-    Some((has_edge_intrusion, grad_sum / denom, chroma_sum / denom))
+    Some((
+        has_edge_intrusion,
+        grad_sum / denom,
+        chroma_sum / denom,
+        mean_center_motion,
+    ))
 }
