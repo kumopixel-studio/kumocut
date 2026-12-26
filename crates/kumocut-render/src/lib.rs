@@ -7,6 +7,7 @@ pub mod docu;
 pub mod face;
 pub mod ffmpeg;
 pub mod grade;
+pub mod highlight;
 pub mod ingest;
 pub mod music_remix;
 pub mod preview;
@@ -60,6 +61,7 @@ pub use ffmpeg::{
     RenderError, ensure_ffmpeg, ensure_ffprobe, escape_ffmpeg_filter_path, find_default_font,
 };
 pub use grade::{AutoGradeClipResult, AutoGradeReport, auto_grade_project};
+pub use highlight::{HighlightSelectionReport, HighlightWindow, select_best_clip_segment};
 pub use ingest::{IngestOptions, IngestResult, ingest_media};
 pub use music_remix::{
     BgmRemixReport, EnhanceSpeechReport, enhance_speech_file, remix_bgm_to_duration,
@@ -84,8 +86,8 @@ pub use text_edit::{
     is_filler_word,
 };
 pub use thumbnail::{
-    ThumbnailCandidate, ThumbnailPosterReport, extract_best_thumbnail_candidates,
-    render_thumbnail_poster,
+    ThumbnailCandidate, ThumbnailPosterReport, apply_bottom_gradient_scrim,
+    extract_best_thumbnail_candidates, render_project_thumbnail_poster, render_thumbnail_poster,
 };
 pub use voice::{
     VoiceSegment, VoiceSynthOptions, VoiceSynthResult, group_words_into_segments,

@@ -4770,3 +4770,79 @@ fn v2013_director_semantic_broll_no_stub_and_safe_layout() {
         );
     }
 }
+
+#[test]
+fn v2014_gradient_project_thumbnail_and_highlight_selector() {
+    use kumocut_render::{render_project_thumbnail_poster, select_best_clip_segment};
+
+    let dir = TempDir::new().unwrap();
+    let seg_vid = dir.path().join("intro_then_action.mp4");
+    // 0..2.0s flat dark intro, 2.0..4.0s active high-contrast testsrc2
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x101010:duration=2.0:size=320x180:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=2.0:size=320x180:rate=24",
+        "-filter_complex",
+        "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        seg_vid.to_str().unwrap(),
+    ]);
+
+    // 1. Highlight selector ranks dynamic testsrc2 window (>= 1.5s) ahead of flat dark intro
+    let hl = select_best_clip_segment(&seg_vid, 1.0, 5, false).unwrap();
+    assert!(
+        hl.best.start_sec >= 1.5,
+        "expected highlight window in testsrc2 region (>=1.5s), got {:?}",
+        hl
+    );
+    assert!(hl.best.motion > 0.5);
+
+    // 2. Project thumbnail pulls raw clean source frames (never burned subtitles) with smooth gradient scrim
+    let mut proj = TimelineProject::new_with_preset("v2014_thumb", ProjectPreset::Landscape16x9);
+    proj.add_video_clip(
+        seg_vid.to_string_lossy().to_string(),
+        0.0,
+        4.0,
+        1.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_subtitle(
+        0.0,
+        4.0,
+        "BURNED_SUB_SHOULD_NOT_APPEAR",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    let out_png = dir.path().join("proj_poster.png");
+    let rep = render_project_thumbnail_poster(
+        &proj,
+        &out_png,
+        "山海**之间**",
+        "纯原片干净封面",
+        "DOCU",
+        "#F59E0B",
+        1280,
+        720,
+        4,
+    )
+    .unwrap();
+    assert!(out_png.is_file());
+    assert_eq!((rep.width, rep.height), (1280, 720));
+    assert!(rep.best_candidate.time_sec >= 1.8);
+}

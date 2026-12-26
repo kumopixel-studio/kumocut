@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -6,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use kumocut_text::TextRenderer;
-use kumocut_timeline::{VectorOverlayItem, VectorOverlayKind};
+use kumocut_timeline::{TimelineProject, VectorOverlayItem, VectorOverlayKind};
 
 use crate::face::{YuNetDetector, default_face_model_path};
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
@@ -111,29 +112,22 @@ fn letterbox_top_left_rgb640(src: &[u8], sw: usize, sh: usize) -> Vec<u8> {
     dst
 }
 
-/// Samples candidate frames across a video and scores them by Laplacian sharpness, contrast, midtone balance, and optional YuNet face bonus.
-pub fn extract_best_thumbnail_candidates(
+fn score_media_range(
     media: &Path,
+    range_start: f64,
+    range_end: f64,
     count: usize,
     use_face_bonus: bool,
 ) -> Result<Vec<ThumbnailCandidate>, RenderError> {
-    ensure_ffmpeg()?;
-    if !media.exists() {
-        return Err(RenderError::Probe(format!(
-            "media file does not exist: {}",
-            media.display()
-        )));
-    }
-    let info = probe_media(media)?;
-    let dur = info.duration_sec.max(0.05);
-    let n = count.clamp(3, 16);
+    let span_total = (range_end - range_start).max(0.05);
+    let n = count.clamp(2, 16);
     let frame_bytes = SAMPLE_W * SAMPLE_H * 3;
 
-    let (start_t, sample_dur, sample_fps, expected_frames) = if dur <= 0.2 {
-        (0.0, dur, 1.0, 1_usize)
+    let (start_t, sample_dur, sample_fps, expected_frames) = if span_total <= 0.25 {
+        (range_start, span_total, 1.0, 1_usize)
     } else {
-        let start = dur * 0.05;
-        let span = (dur * 0.90).max(0.05);
+        let start = range_start + span_total * 0.05;
+        let span = (span_total * 0.90).max(0.05);
         let fps = (n as f64 / span).clamp(0.2, 30.0);
         (start, span, fps, n)
     };
@@ -175,7 +169,7 @@ pub fn extract_best_thumbnail_candidates(
         let slice = &raw[i * frame_bytes..(i + 1) * frame_bytes];
         let (sharpness, contrast, luma_mean, base_score) =
             score_rgb_frame(slice, SAMPLE_W, SAMPLE_H);
-        let t = (start_t + (i as f64 + 0.5) / sample_fps).min((dur - 0.02).max(0.0));
+        let t = (start_t + (i as f64 + 0.5) / sample_fps).min((range_end - 0.02).max(range_start));
         entries.push((
             ThumbnailCandidate {
                 time_sec: round3(t),
@@ -192,7 +186,6 @@ pub fn extract_best_thumbnail_candidates(
 
     entries.sort_by(|a, b| b.0.total_score.total_cmp(&a.0.total_score));
 
-    // Optional YuNet face bonus evaluated on the top-3 sharpest frames only (fast).
     let model_path = default_face_model_path();
     if use_face_bonus
         && model_path.exists()
@@ -213,6 +206,45 @@ pub fn extract_best_thumbnail_candidates(
     }
 
     Ok(entries.into_iter().map(|(c, _)| c).collect())
+}
+
+/// Samples candidate frames across a video and scores them by Laplacian sharpness, contrast, midtone balance, and optional YuNet face bonus.
+pub fn extract_best_thumbnail_candidates(
+    media: &Path,
+    count: usize,
+    use_face_bonus: bool,
+) -> Result<Vec<ThumbnailCandidate>, RenderError> {
+    ensure_ffmpeg()?;
+    if !media.exists() {
+        return Err(RenderError::Probe(format!(
+            "media file does not exist: {}",
+            media.display()
+        )));
+    }
+    let info = probe_media(media)?;
+    let dur = info.duration_sec.max(0.05);
+    score_media_range(media, 0.0, dur, count.clamp(3, 16), use_face_bonus)
+}
+
+/// Smoothstep vertical bottom gradient scrim (`y >= start_frac * h`) with zero visible flat seam.
+pub fn apply_bottom_gradient_scrim(img: &mut RgbaImage, start_frac: f32, max_alpha: f32) {
+    let w = img.width();
+    let h = img.height();
+    let y_start = ((h as f32) * start_frac.clamp(0.0, 0.95)).round() as u32;
+    let span = (h.saturating_sub(y_start)).max(1) as f32;
+    let alpha_cap = max_alpha.clamp(0.0, 1.0);
+    for y in y_start..h {
+        let t = ((y - y_start) as f32 / span).clamp(0.0, 1.0);
+        let smooth = t * t * (3.0 - 2.0 * t);
+        let dark_alpha = smooth * alpha_cap;
+        let inv = 1.0 - dark_alpha;
+        for x in 0..w {
+            let p = img.get_pixel_mut(x, y);
+            p[0] = (p[0] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            p[1] = (p[1] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+            p[2] = (p[2] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+        }
+    }
 }
 
 fn composite_overlay_rgba(dst: &mut RgbaImage, ov_rgba: &[u8], ow: u32, oh: u32, ox: i32, oy: i32) {
@@ -257,39 +289,27 @@ fn composite_overlay_rgba(dst: &mut RgbaImage, ov_rgba: &[u8], ow: u32, oh: u32,
     }
 }
 
-/// Renders a high-retention thumbnail poster (`1280x720` default) with subtle vignette/scrim and a `HookTitleCard` overlay.
 #[allow(clippy::too_many_arguments)]
-pub fn render_thumbnail_poster(
+fn compose_poster_from_frame(
     media: &Path,
+    selected_time_sec: f64,
     out_path: &Path,
     headline: &str,
     subheadline: &str,
     badge: &str,
     accent_color: &str,
-    time_sec: Option<f64>,
     width: u32,
     height: u32,
-    samples: usize,
+    candidates_evaluated: usize,
+    best_candidate: ThumbnailCandidate,
 ) -> Result<ThumbnailPosterReport, RenderError> {
-    ensure_ffmpeg()?;
     let w = width.max(320);
     let h = height.max(180);
 
-    let candidates = extract_best_thumbnail_candidates(media, samples, true)?;
-    let candidates_evaluated = candidates.len();
-    let best_candidate = candidates.first().cloned().ok_or_else(|| {
-        RenderError::Probe(format!(
-            "no thumbnail candidates found in {}",
-            media.display()
-        ))
-    })?;
-    let selected_time_sec = time_sec.unwrap_or(best_candidate.time_sec).max(0.0);
-
     let tmp = TempDir::new()?;
     let bg_png = tmp.path().join("bg.png");
-    let vf = format!(
-        "scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},vignette=PI/5,drawbox=x=0:y=ih*0.52:w=iw:h=ih*0.48:color=black@0.42:t=fill"
-    );
+    let vf =
+        format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},vignette=PI/5");
     let _ = run_command(
         "ffmpeg",
         &[
@@ -312,12 +332,14 @@ pub fn render_thumbnail_poster(
         .map_err(|e| RenderError::Probe(format!("open extracted thumbnail PNG: {e}")))?
         .to_rgba8();
 
+    apply_bottom_gradient_scrim(&mut base, 0.40, 0.72);
+
     let card_item = VectorOverlayItem {
         id: "thumb_hook".to_string(),
         start_sec: 0.0,
         end_sec: 2.0,
         x: 0.5,
-        y: 0.72,
+        y: 0.70,
         kind: VectorOverlayKind::HookTitleCard {
             headline: headline.to_string(),
             subheadline: subheadline.to_string(),
@@ -351,4 +373,117 @@ pub fn render_thumbnail_poster(
         candidates_evaluated,
         best_candidate,
     })
+}
+
+/// Renders a high-retention thumbnail poster (`1280x720` default) from a video file using a smooth gradient scrim and `HookTitleCard`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_thumbnail_poster(
+    media: &Path,
+    out_path: &Path,
+    headline: &str,
+    subheadline: &str,
+    badge: &str,
+    accent_color: &str,
+    time_sec: Option<f64>,
+    width: u32,
+    height: u32,
+    samples: usize,
+) -> Result<ThumbnailPosterReport, RenderError> {
+    ensure_ffmpeg()?;
+    let candidates = extract_best_thumbnail_candidates(media, samples, true)?;
+    let candidates_evaluated = candidates.len();
+    let best_candidate = candidates.first().cloned().ok_or_else(|| {
+        RenderError::Probe(format!(
+            "no thumbnail candidates found in {}",
+            media.display()
+        ))
+    })?;
+    let selected_time_sec = time_sec.unwrap_or(best_candidate.time_sec).max(0.0);
+    compose_poster_from_frame(
+        media,
+        selected_time_sec,
+        out_path,
+        headline,
+        subheadline,
+        badge,
+        accent_color,
+        width,
+        height,
+        candidates_evaluated,
+        best_candidate,
+    )
+}
+
+/// Renders a clean thumbnail poster directly from raw source clips inside `project.video_track`
+/// (avoiding burned-in subtitles, `ChapterBar`, or overlays), with a smooth gradient scrim and `HookTitleCard`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_project_thumbnail_poster(
+    project: &TimelineProject,
+    out_path: &Path,
+    headline: &str,
+    subheadline: &str,
+    badge: &str,
+    accent_color: &str,
+    width: u32,
+    height: u32,
+    samples_per_clip: usize,
+) -> Result<ThumbnailPosterReport, RenderError> {
+    ensure_ffmpeg()?;
+    let mut seen = BTreeSet::new();
+    let mut best_overall: Option<(String, ThumbnailCandidate)> = None;
+    let mut total_eval = 0_usize;
+
+    for clip in &project.video_track {
+        let p = Path::new(&clip.source);
+        let ext = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp") || !p.exists() {
+            continue;
+        }
+        if !seen.insert(clip.source.clone()) {
+            continue;
+        }
+        if seen.len() > 6 {
+            break;
+        }
+        if let Ok(cands) = score_media_range(
+            p,
+            clip.in_sec.max(0.0),
+            clip.out_sec.max(clip.in_sec + 0.2),
+            samples_per_clip.clamp(2, 6),
+            true,
+        ) {
+            total_eval += cands.len();
+            if let Some(top) = cands.into_iter().next() {
+                let replace = best_overall
+                    .as_ref()
+                    .map(|(_, cur)| top.total_score > cur.total_score)
+                    .unwrap_or(true);
+                if replace {
+                    best_overall = Some((clip.source.clone(), top));
+                }
+            }
+        }
+    }
+
+    let (src_path, best_candidate) = best_overall.ok_or_else(|| {
+        RenderError::Probe("no readable non-still video clips found in project".to_string())
+    })?;
+    let selected_time_sec = best_candidate.time_sec;
+    compose_poster_from_frame(
+        Path::new(&src_path),
+        selected_time_sec,
+        out_path,
+        headline,
+        subheadline,
+        badge,
+        accent_color,
+        width,
+        height,
+        total_eval,
+        best_candidate,
+    )
 }

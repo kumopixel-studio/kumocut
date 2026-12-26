@@ -562,9 +562,17 @@ pub fn director_auto_edit(
             } else {
                 0.0
             };
-            shot_len = shot_len.min((max_d - start).max(0.5));
-            last_src_cursor[chosen_idx] = start + shot_len;
-            (start, (start + shot_len).min(max_d))
+            let picked_start = if start == 0.0
+                && info.duration_sec > shot_len * 2.5
+                && let Ok(hl) = crate::highlight::select_best_clip_segment(p, shot_len, 5, false)
+            {
+                hl.best.start_sec.min((max_d - shot_len).max(0.0))
+            } else {
+                start
+            };
+            shot_len = shot_len.min((max_d - picked_start).max(0.5));
+            last_src_cursor[chosen_idx] = picked_start + shot_len;
+            (picked_start, (picked_start + shot_len).min(max_d))
         };
 
         let motion = match opts.genre {

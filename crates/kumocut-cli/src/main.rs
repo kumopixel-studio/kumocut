@@ -33,8 +33,9 @@ use kumocut_render::{
     export_documentary_bundle, export_multi_aspect, generate_contact_sheet, ingest_media,
     match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
     probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    render_thumbnail_poster, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
-    synthesize_voiceover, transcribe_media, whisper_model_path,
+    render_project_thumbnail_poster, render_thumbnail_poster, select_best_clip_segment,
+    snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover,
+    transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1779,8 +1780,11 @@ enum MediaCommands {
         model_path: Option<PathBuf>,
     },
     /// Score candidate frames (sharpness, contrast, optional YuNet face bonus) and render a HookTitleCard thumbnail poster.
+    /// Pass either `media` OR `--project` (clean raw-frame mode with zero burned subtitles/overlays).
     Thumbnail {
-        media: PathBuf,
+        media: Option<PathBuf>,
+        #[arg(long)]
+        project: Option<PathBuf>,
         #[arg(long, short = 'o')]
         out: PathBuf,
         #[arg(long)]
@@ -1799,6 +1803,16 @@ enum MediaCommands {
         height: u32,
         #[arg(long, default_value_t = 8)]
         samples: usize,
+    },
+    /// Score candidate time windows inside a clip by sharpness, contrast, motion, and optional YuNet face bonus.
+    SelectHighlight {
+        media: PathBuf,
+        #[arg(long, default_value_t = 4.0)]
+        duration: f64,
+        #[arg(long, default_value_t = 6)]
+        windows: usize,
+        #[arg(long)]
+        no_face_bonus: bool,
     },
 }
 
@@ -4164,6 +4178,7 @@ fn handle_media(json_mode: bool, action: MediaCommands) -> Result<()> {
         }
         MediaCommands::Thumbnail {
             media,
+            project,
             out,
             headline,
             subheadline,
@@ -4174,18 +4189,35 @@ fn handle_media(json_mode: bool, action: MediaCommands) -> Result<()> {
             height,
             samples,
         } => {
-            let report = render_thumbnail_poster(
-                &media,
-                &out,
-                &headline,
-                &subheadline,
-                &badge,
-                &accent,
-                time,
-                width,
-                height,
-                samples,
-            )?;
+            let report = if let Some(proj_path) = project {
+                let p = load_project(&proj_path)?;
+                render_project_thumbnail_poster(
+                    &p,
+                    &out,
+                    &headline,
+                    &subheadline,
+                    &badge,
+                    &accent,
+                    width,
+                    height,
+                    samples.clamp(2, 6),
+                )?
+            } else {
+                let media_path = media
+                    .ok_or_else(|| anyhow!("provide either <MEDIA> or --project <TIMELINE>"))?;
+                render_thumbnail_poster(
+                    &media_path,
+                    &out,
+                    &headline,
+                    &subheadline,
+                    &badge,
+                    &accent,
+                    time,
+                    width,
+                    height,
+                    samples,
+                )?
+            };
             emit(
                 json_mode,
                 &report,
@@ -4196,6 +4228,25 @@ fn handle_media(json_mode: bool, action: MediaCommands) -> Result<()> {
                     report.selected_time_sec,
                     report.best_candidate.total_score,
                     report.output_path
+                ),
+            )
+        }
+        MediaCommands::SelectHighlight {
+            media,
+            duration,
+            windows,
+            no_face_bonus,
+        } => {
+            let report = select_best_clip_segment(&media, duration, windows, !no_face_bonus)?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Best window {:.2}s..{:.2}s (score={:.3}, motion={:.2})",
+                    report.best.start_sec,
+                    report.best.end_sec,
+                    report.best.total_score,
+                    report.best.motion
                 ),
             )
         }

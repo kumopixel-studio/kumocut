@@ -28,8 +28,9 @@ use kumocut_render::{
     export_documentary_bundle, export_multi_aspect, generate_contact_sheet, ingest_media,
     match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
     probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    render_thumbnail_poster, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
-    synthesize_voiceover, transcribe_media, whisper_model_path,
+    render_project_thumbnail_poster, render_thumbnail_poster, select_best_clip_segment,
+    snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover,
+    transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -2310,7 +2311,6 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             ))?)
         }
         "media_generate_thumbnail" => {
-            let media = Path::new(req_str(args, "media")?);
             let out = Path::new(req_str(args, "out")?);
             let headline = req_str(args, "headline")?;
             let subheadline = opt_str(args, "subheadline").unwrap_or("");
@@ -2320,17 +2320,46 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let width = opt_f64(args, "width").unwrap_or(1280.0).max(320.0) as u32;
             let height = opt_f64(args, "height").unwrap_or(720.0).max(180.0) as u32;
             let samples = opt_f64(args, "samples").unwrap_or(8.0).clamp(3.0, 16.0) as usize;
-            Ok(serde_json::to_value(render_thumbnail_poster(
+            let report = if let Some(proj_str) = opt_str(args, "project") {
+                let p = load_project(Path::new(proj_str))?;
+                render_project_thumbnail_poster(
+                    &p,
+                    out,
+                    headline,
+                    subheadline,
+                    badge,
+                    accent,
+                    width,
+                    height,
+                    samples.clamp(2, 6),
+                )?
+            } else {
+                let media = Path::new(req_str(args, "media")?);
+                render_thumbnail_poster(
+                    media,
+                    out,
+                    headline,
+                    subheadline,
+                    badge,
+                    accent,
+                    time_sec,
+                    width,
+                    height,
+                    samples,
+                )?
+            };
+            Ok(serde_json::to_value(report)?)
+        }
+        "media_select_highlight" => {
+            let media = Path::new(req_str(args, "media")?);
+            let duration = opt_f64(args, "duration_sec").unwrap_or(4.0).max(0.5);
+            let windows = opt_f64(args, "max_windows").unwrap_or(6.0).clamp(3.0, 8.0) as usize;
+            let use_face_bonus = opt_bool(args, "use_face_bonus", true);
+            Ok(serde_json::to_value(select_best_clip_segment(
                 media,
-                out,
-                headline,
-                subheadline,
-                badge,
-                accent,
-                time_sec,
-                width,
-                height,
-                samples,
+                duration,
+                windows,
+                use_face_bonus,
             )?)?)
         }
         "director_match_broll" => {
@@ -3765,11 +3794,12 @@ fn tool_definitions() -> Value {
         }),
         json!({
             "name": "media_generate_thumbnail",
-            "description": "Score candidate frames by sharpness, contrast, midtone balance, and optional YuNet face bonus, then composite a HookTitleCard thumbnail poster.",
+            "description": "Score candidate frames (from either a raw media file or a clean project timeline without burned overlays/subtitles) and composite a smooth-gradient HookTitleCard thumbnail poster.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "media": { "type": "string" },
+                    "project": { "type": "string" },
                     "out": { "type": "string" },
                     "headline": { "type": "string" },
                     "subheadline": { "type": "string" },
@@ -3780,7 +3810,21 @@ fn tool_definitions() -> Value {
                     "height": { "type": "integer" },
                     "samples": { "type": "integer" }
                 },
-                "required": ["media", "out", "headline"]
+                "required": ["out", "headline"]
+            }
+        }),
+        json!({
+            "name": "media_select_highlight",
+            "description": "Score evenly spaced candidate windows in a video clip by sharpness, contrast, midtone balance, motion delta, and optional YuNet face bonus.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "string" },
+                    "duration_sec": { "type": "number" },
+                    "max_windows": { "type": "integer" },
+                    "use_face_bonus": { "type": "boolean" }
+                },
+                "required": ["media"]
             }
         }),
         json!({
