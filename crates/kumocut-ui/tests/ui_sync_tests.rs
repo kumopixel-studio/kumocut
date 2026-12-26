@@ -4595,3 +4595,92 @@ fn ui_v2151_baked_text_audit_and_clean() {
     assert_eq!(ac2, 200, "{arep2}");
     assert_eq!(arep2["report"]["baked_text_score_0_100"], 100, "{arep2}");
 }
+
+#[test]
+fn ui_v2155_eyetrace_audit_and_optimize() {
+    let dir = TempDir::new().unwrap();
+    let obstr = dir.path().join("opening_block.mp4");
+    let vf = "[0:v][2:v]overlay=x='t*360':y=130:shortest=1[s0];\
+              [1:v]drawbox=x=120:y=20:w=80:h=40:color=0xE8B84A:t=fill[s1];\
+              [s0][s1]concat=n=2:v=1:a=0[v]";
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x141820:size=320x180:rate=24:duration=0.7",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x1e2836:size=320x180:rate=24:duration=4.3",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=white:size=140x45:rate=24:duration=0.7",
+                "-filter_complex",
+                vf,
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&obstr)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let project_path = dir.path().join("v2155_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2155_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            obstr.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let html = std::process::Command::new("curl")
+        .args(["-s", &format!("{base}/")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    assert!(html.contains("btn-audit-eyetrace"));
+    assert!(html.contains("btn-optimize-eyetrace"));
+
+    let (ac1, arep1) = http_request(&base, "POST", "/audit/eyetrace", Some("{}"));
+    assert_eq!(ac1, 200, "{arep1}");
+    assert_eq!(arep1["report"]["opening_foreground_blocks"], 1, "{arep1}");
+    assert_eq!(arep1["report"]["eyetrace_score_0_100"], 85, "{arep1}");
+
+    let (oc1, orep1) = http_request(&base, "POST", "/director/optimize-eyetrace", Some("{}"));
+    assert_eq!(oc1, 200, "{orep1}");
+    assert_eq!(orep1["report"]["openings_cleared"], 1, "{orep1}");
+    assert_eq!(orep1["report"]["after_score_0_100"], 100, "{orep1}");
+
+    let (oc2, orep2) = http_request(&base, "POST", "/director/optimize-eyetrace", Some("{}"));
+    assert_eq!(oc2, 200, "{orep2}");
+    assert_eq!(orep2["report"]["clips_optimized"], 0, "{orep2}");
+
+    let (ac2, arep2) = http_request(&base, "POST", "/audit/eyetrace", Some("{}"));
+    assert_eq!(ac2, 200, "{arep2}");
+    assert_eq!(arep2["report"]["eyetrace_score_0_100"], 100, "{arep2}");
+}

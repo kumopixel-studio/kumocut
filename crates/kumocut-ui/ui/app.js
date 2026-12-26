@@ -87,6 +87,8 @@
     btnMatchColor: document.getElementById("btn-match-color"),
     btnAuditBakedText: document.getElementById("btn-audit-baked-text"),
     btnCleanBakedText: document.getElementById("btn-clean-baked-text"),
+    btnAuditEyetrace: document.getElementById("btn-audit-eyetrace"),
+    btnOptimizeEyetrace: document.getElementById("btn-optimize-eyetrace"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -478,6 +480,26 @@
     }
   }
 
+  function evalClipKf(rawClip, prop, localSec, fallback) {
+    const kfs = (rawClip?.keyframes || [])
+      .filter((k) => k && k.property === prop)
+      .sort((a, b) => Number(a.time_sec) - Number(b.time_sec));
+    if (kfs.length === 0) return fallback;
+    if (localSec <= Number(kfs[0].time_sec)) return Number(kfs[0].value);
+    for (let i = 0; i < kfs.length - 1; i++) {
+      const a = kfs[i];
+      const b = kfs[i + 1];
+      const t0 = Number(a.time_sec);
+      const t1 = Number(b.time_sec);
+      if (localSec <= t1) {
+        const span = Math.max(1e-6, t1 - t0);
+        const u = Math.max(0, Math.min(1, (localSec - t0) / span));
+        return Number(a.value) + (Number(b.value) - Number(a.value)) * u;
+      }
+    }
+    return Number(kfs[kfs.length - 1].value);
+  }
+
   function syncVideoElement(t, playing, forceSeek = false) {
     if (!bridgeUrl) return;
     const clip = findActiveVideoClip(t);
@@ -494,6 +516,14 @@
       els.liveVideo.src = wantUrl;
       els.liveVideo.load();
     }
+    const rawClip = (snap?.project?.video_track || []).find((c) => c.id === clip.id);
+    const clipRelT = Math.max(0, t - clip.timeline_start_sec);
+    const cx = Math.max(-1, Math.min(1, evalClipKf(rawClip, "crop_x", clipRelT, Number(rawClip?.crop_x) || 0)));
+    const cy = Math.max(-1, Math.min(1, evalClipKf(rawClip, "crop_y", clipRelT, Number(rawClip?.crop_y) || 0)));
+    const fm = rawClip?.fit_mode || "cover";
+    els.liveVideo.style.objectFit = fm === "contain" ? "contain" : "cover";
+    els.liveVideo.style.objectPosition = `${((cx + 1) * 50).toFixed(2)}% ${((cy + 1) * 50).toFixed(2)}%`;
+
     const spd = Number(clip.speed) > 0 ? Number(clip.speed) : 1.0;
     const localT = Math.max(clip.in_sec, Math.min(clip.out_sec, clip.in_sec + (t - clip.timeline_start_sec) * spd));
     els.liveVideo.playbackRate = Math.min(4.0, Math.max(0.25, spd));
@@ -2787,6 +2817,40 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`内嵌字幕避让滑移失败：${err}`, "error"); }
       finally { els.btnCleanBakedText.disabled = false; }
+    });
+
+    els.btnAuditEyetrace?.addEventListener("click", async () => {
+      els.btnAuditEyetrace.disabled = true;
+      showToast("正在体检双人构图裁脸、首帧前景遮挡与跳视…");
+      try {
+        const res = await rpc("audit_eyetrace", "POST", "/audit/eyetrace", {});
+        const r = res?.report || {};
+        const msg = `视线构图体检：${r.eyetrace_score_0_100 ?? 0}/100 · 裁脸 ${r.face_edge_clips ?? 0} · 前景遮挡 ${r.opening_foreground_blocks ?? 0} · 跳视 ${r.eyetrace_jumps ?? 0}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
+      } catch (err) { showToast(`视线与构图体检失败：${err}`, "error"); }
+      finally { els.btnAuditEyetrace.disabled = false; }
+    });
+
+    els.btnOptimizeEyetrace?.addEventListener("click", async () => {
+      els.btnOptimizeEyetrace.disabled = true;
+      showToast("正在优化双人同框取景并清理首帧前景遮挡…");
+      try {
+        const res = await rpc("optimize_eyetrace", "POST", "/director/optimize-eyetrace", {});
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `视线构图精修：优化 ${r.clips_optimized ?? 0} 段 (${r.before_score_0_100 ?? 0}→${r.after_score_0_100 ?? 0})`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`双人构图自动精修失败：${err}`, "error"); }
+      finally { els.btnOptimizeEyetrace.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {
