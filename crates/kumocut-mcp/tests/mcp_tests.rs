@@ -154,7 +154,7 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 152);
+    assert_eq!(tools.len(), 154);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(tool_names.contains(&"audit_visual_pacing"));
@@ -1969,4 +1969,68 @@ fn mcp_v2146_audit_color_and_match_color() {
     assert_eq!(m1["after_score_0_100"], 100, "{m1}");
     let m2 = parse_tool_payload(&resps[6]);
     assert_eq!(m2["clips_adjusted"], 0, "{m2}");
+}
+
+#[test]
+fn v2150_baked_text_audit_and_clean_mcp() {
+    let dir = TempDir::new().unwrap();
+    let baked = dir.path().join("baked_intro.mp4");
+    let font = kumocut_render::find_default_font().expect("system font required");
+    let font_esc = kumocut_render::escape_ffmpeg_filter_path(&font);
+    let vf = format!(
+        "[0:v]drawtext=fontfile='{font_esc}':text='2026 TOTAL SOLAR ECLIPSE LIVE':fontsize=24:fontcolor=white:x=24:y=h-62[s0];\
+         [1:v]drawbox=x=100:y=40:w=120:h=80:color=0xE8B84A:t=fill[s1];\
+         [s0][s1]concat=n=2:v=1:a=0[v]"
+    );
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x0b0d12:size=640x360:rate=24:duration=2.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x305878:size=640x360:rate=24:duration=3.5",
+                "-filter_complex",
+                &vf,
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&baked)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let project_path = dir.path().join("v2150.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2150","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":baked.to_string_lossy(),"in_sec":0.0,"out_sec":2.2}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"audit_baked_text_collisions","arguments":{"project":proj,"samples_per_clip":3}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_clean_baked_text","arguments":{"project":proj,"samples_per_clip":3}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_clean_baked_text","arguments":{"project":proj,"samples_per_clip":3}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    parse_tool_payload(&resps[0]);
+    parse_tool_payload(&resps[1]);
+    let bad = parse_tool_payload(&resps[2]);
+    assert_eq!(bad["baked_text_clips"], 1, "{bad}");
+    assert_eq!(bad["baked_text_score_0_100"], 85, "{bad}");
+    let c1 = parse_tool_payload(&resps[3]);
+    assert_eq!(c1["clips_cleaned"], 1, "{c1}");
+    assert_eq!(c1["after_score_0_100"], 100, "{c1}");
+    let c2 = parse_tool_payload(&resps[4]);
+    assert_eq!(c2["clips_cleaned"], 0, "{c2}");
 }

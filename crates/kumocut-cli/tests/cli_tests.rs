@@ -2809,3 +2809,79 @@ fn cli_v2146_audit_color_and_match_color() {
     let m2 = run_cli_json(&["timeline", "match-color", &proj]);
     assert_eq!(m2["clips_adjusted"], 0, "{m2}");
 }
+
+#[test]
+fn v2150_baked_text_audit_and_clean_cli() {
+    let dir = TempDir::new().unwrap();
+    let baked = dir.path().join("baked_intro.mp4");
+    let font = kumocut_render::find_default_font().expect("system font required");
+    let font_esc = kumocut_render::escape_ffmpeg_filter_path(&font);
+    let vf = format!(
+        "[0:v]drawtext=fontfile='{font_esc}':text='2026 TOTAL SOLAR ECLIPSE LIVE':fontsize=24:fontcolor=white:x=24:y=h-62[s0];\
+         [1:v]drawbox=x=100:y=40:w=120:h=80:color=0xE8B84A:t=fill[s1];\
+         [s0][s1]concat=n=2:v=1:a=0[v]"
+    );
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x0b0d12:size=640x360:rate=24:duration=2.5",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x305878:size=640x360:rate=24:duration=3.5",
+                "-filter_complex",
+                &vf,
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&baked)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let proj_path = dir.path().join("v2150_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2150_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &baked.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "2.2",
+    ]);
+
+    let b_bad = run_cli_json(&["audit", "baked-text", &proj, "--samples", "3"]);
+    assert_eq!(b_bad["baked_text_clips"], 1, "{b_bad}");
+    assert_eq!(b_bad["baked_text_score_0_100"], 85, "{b_bad}");
+
+    let c1 = run_cli_json(&["timeline", "clean-baked-text", &proj, "--samples", "3"]);
+    assert_eq!(c1["clips_cleaned"], 1, "{c1}");
+    assert_eq!(c1["after_score_0_100"], 100, "{c1}");
+
+    let c2 = run_cli_json(&["timeline", "clean-baked-text", &proj, "--samples", "3"]);
+    assert_eq!(c2["clips_cleaned"], 0, "{c2}");
+}
