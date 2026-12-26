@@ -2009,3 +2009,92 @@ fn v2059_ui_resolve_overlays_and_duck_ambience() {
     assert_eq!(gc1, 200, "post-fix gate failed: {grep1}");
     assert_eq!(grep1["report"]["score_0_100"], 100, "{grep1}");
 }
+
+#[test]
+fn v2063_ui_align_cuts_and_detect_text() {
+    let tmp = TempDir::new().unwrap();
+    let c1 = tmp.path().join("cut_a.mp4");
+    let c2 = tmp.path().join("cut_b.mp4");
+    for (p, col) in [(&c1, "0x1d2633"), (&c2, "0x243140")] {
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=480x270:rate=24:duration=8.0"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let project_path = tmp.path().join("qa_v2063.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "qa_v2063",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            c1.to_string_lossy().to_string(),
+            0.0,
+            3.6,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            c2.to_string_lossy().to_string(),
+            1.5,
+            6.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_subtitle(
+            0.3,
+            4.2,
+            "First complete sentence.",
+            kumocut_timeline::SubtitleStyle::Cinema,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (ac, arep) = http_request(
+        &base,
+        "POST",
+        "/director/align-cuts",
+        Some(&json!({ "max_shift_sec": 1.4 }).to_string()),
+    );
+    assert_eq!(ac, 200, "align-cuts failed: {arep}");
+    assert_eq!(arep["report"]["aligned_count"], 1, "{arep}");
+
+    let (gc, grep) = http_request(&base, "GET", "/audit/gate", None);
+    assert_eq!(gc, 200, "gate failed: {grep}");
+    assert_eq!(grep["report"]["score_0_100"], 100, "{grep}");
+
+    let (tc, trep) = http_request(
+        &base,
+        "POST",
+        "/media/detect-text",
+        Some(&json!({ "samples": 3 }).to_string()),
+    );
+    assert_eq!(tc, 200, "detect-text failed: {trep}");
+    assert_eq!(trep["items"].as_array().unwrap().len(), 2, "{trep}");
+}

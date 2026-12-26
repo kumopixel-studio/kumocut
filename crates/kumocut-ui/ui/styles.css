@@ -393,7 +393,7 @@ input, select, textarea { user-select: text; }
 
 /* Bottom Multi-Track Timeline */
 .timeline-dock {
-  height: 288px; flex-shrink: 0; background: #0f131a; border-top: 1px solid var(--border);
+  height: 304px; flex-shrink: 0; background: #0f131a; border-top: 1px solid var(--border);
   display: flex; flex-direction: column;
 }
 .timeline-scroll-wrap { flex: 1; display: grid; grid-template-columns: 102px 1fr; min-height: 0; }

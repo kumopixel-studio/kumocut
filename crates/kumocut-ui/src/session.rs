@@ -15,15 +15,15 @@ use kumocut_assets::{AssetLibrary, analyze_wav, synthesize_starter_sfx};
 use kumocut_render::{
     AsrOptions, BrandKitOptions, DirectorAutoEditOptions, DirectorGenre, GifExportOptions,
     HwEncoderInfo, ProviderRegistry, RenderBackend, RenderError, RenderOptions, RenderResult,
-    TextEditOptions, ThumbnailLayout, TranscriptImportBackend, apply_brand_kit,
-    apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions, apply_text_edits,
-    apply_transcript_to_project, audit_cut_continuity, audit_documentary, auto_fix_quality_gate,
-    auto_generate_chapters, auto_grade_project, auto_punch_in_project, auto_reframe_project,
-    auto_sfx_project, build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    detect_available_hw_encoders, detect_framing_bars, director_auto_edit, director_polish,
-    duck_clip_ambience_for_voiceover, enhance_speech_file, evaluate_quality_gate,
-    export_animated_preview, export_documentary_bundle, export_multi_aspect,
-    export_project_storyboard, extract_viral_shorts, generate_project_proxies,
+    TextEditOptions, ThumbnailLayout, TranscriptImportBackend, align_cuts_to_speech,
+    apply_brand_kit, apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions,
+    apply_text_edits, apply_transcript_to_project, audit_cut_continuity, audit_documentary,
+    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
+    auto_reframe_project, auto_sfx_project, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, detect_available_hw_encoders, detect_framing_bars,
+    detect_media_baked_text, director_auto_edit, director_polish, duck_clip_ambience_for_voiceover,
+    enhance_speech_file, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
+    export_multi_aspect, export_project_storyboard, extract_viral_shorts, generate_project_proxies,
     plan_documentary_gaps, probe_media, probe_provider_account, remix_bgm_to_duration,
     render_frame_rgba, render_project, render_project_thumbnail_poster_with_layout,
     resolve_vector_overlay_collisions, snap_timeline_to_beats, synth_narration_segment,
@@ -3124,6 +3124,97 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                             },
                             Err(err) => json_response(
                                 400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/align-cuts") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let max_shift_sec = v
+                            .get("max_shift_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(1.4);
+                        let mut rep_res: Option<Result<_, String>> = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                rep_res = Some(
+                                    align_cuts_to_speech(project, max_shift_sec)
+                                        .map_err(|e| e.to_string()),
+                                );
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match rep_res {
+                                Some(Ok(rep)) => match core.reload_metadata_only(true) {
+                                    Ok(snapshot) => json_response(
+                                        200,
+                                        &serde_json::json!({
+                                            "ok": true,
+                                            "report": rep,
+                                            "snapshot": snapshot
+                                        }),
+                                    ),
+                                    Err(err) => json_response(
+                                        500,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                },
+                                Some(Err(msg)) => json_response(
+                                    400,
+                                    &serde_json::json!({ "ok": false, "error": msg }),
+                                ),
+                                None => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": "missing align-cuts report" }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/media/detect-text") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let samples = v
+                            .get("samples")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(4)
+                            .clamp(2, 8) as usize;
+                        let txt_res = (|| -> Result<serde_json::Value, UiError> {
+                            let mut targets: Vec<PathBuf> = Vec::new();
+                            if let Some(mp) = v.get("media_path").and_then(|x| x.as_str()) {
+                                targets.push(PathBuf::from(mp));
+                            } else {
+                                let project = with_project_lock(&core.project_path, || {
+                                    load_project(&core.project_path)
+                                })?;
+                                let mut seen = std::collections::HashSet::new();
+                                for clip in &project.video_track {
+                                    if seen.insert(clip.source.clone()) {
+                                        let p = PathBuf::from(&clip.source);
+                                        if p.exists() {
+                                            targets.push(p);
+                                        }
+                                    }
+                                }
+                            }
+                            let mut items = Vec::new();
+                            for p in targets {
+                                if let Ok(rep) = detect_media_baked_text(&p, samples) {
+                                    items.push(rep);
+                                }
+                            }
+                            Ok(serde_json::json!({ "ok": true, "items": items }))
+                        })();
+                        match txt_res {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                500,
                                 &serde_json::json!({ "ok": false, "error": err.to_string() }),
                             ),
                         }

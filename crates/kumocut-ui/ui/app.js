@@ -38,6 +38,7 @@
     btnAutoSfx: document.getElementById("btn-auto-sfx"),
     btnDuckAmbience: document.getElementById("btn-duck-ambience"),
     btnSmartTransitions: document.getElementById("btn-smart-transitions"),
+    btnAlignCuts: document.getElementById("btn-align-cuts"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -55,6 +56,8 @@
     proxyStatus: document.getElementById("proxy-status"),
     btnDetectBars: document.getElementById("btn-detect-bars"),
     barsStatus: document.getElementById("bars-status"),
+    btnDetectText: document.getElementById("btn-detect-text"),
+    textDetectStatus: document.getElementById("text-detect-status"),
     btnEdgeSafe: document.getElementById("btn-edge-safe"),
     thumbHeadline: document.getElementById("thumb-headline"),
     thumbSubheadline: document.getElementById("thumb-subheadline"),
@@ -1817,8 +1820,9 @@
       els.btnDuckAmbience.disabled = true;
       showToast("正在为原生环境声写入呼吸感人声避让关键帧…");
       try {
+        const duckDb = (selectedGenre === "explore-vlog" || selectedGenre === "documentary") ? -10.0 : -7.5;
         const res = await rpc("duck_ambience", "POST", "/director/duck-ambience", {
-          duck_db: -7.5,
+          duck_db: duckDb,
           min_breath_sec: 0.85,
         });
         if (res?.snapshot) applySnapshot(res.snapshot, false);
@@ -1830,6 +1834,22 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`环境声避让失败：${err}`, "error"); }
       finally { els.btnDuckAmbience.disabled = false; }
+    });
+
+    els.btnAlignCuts?.addEventListener("click", async () => {
+      els.btnAlignCuts.disabled = true;
+      showToast("正在将内部切点对齐到语句停顿…");
+      try {
+        const res = await rpc("align_cuts", "POST", "/director/align-cuts", { max_shift_sec: 1.4 });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        showToast(
+          `切点对齐完成：调整 ${r.aligned_count ?? 0} 处（跳过已对齐 ${r.skipped_already_aligned ?? 0} 处）`,
+          "ok"
+        );
+        await refreshHealthAudit();
+      } catch (err) { showToast(`切点对齐失败：${err}`, "error"); }
+      finally { els.btnAlignCuts.disabled = false; }
     });
 
     els.btnSmartTransitions?.addEventListener("click", async () => {
@@ -2163,6 +2183,41 @@
         showToast(`黑边检测失败：${err}`, "error");
       } finally {
         els.btnDetectBars.disabled = false;
+      }
+    });
+
+    els.btnDetectText?.addEventListener("click", async () => {
+      els.btnDetectText.disabled = true;
+      if (els.textDetectStatus) els.textDetectStatus.textContent = "正在扫描素材下方区域内嵌字幕/角标…";
+      try {
+        const res = await rpc("detect_text", "POST", "/media/detect-text", { samples: 4 });
+        const items = res?.items || [];
+        const flagged = items.filter((x) => x.likely_has_baked_text);
+        if (els.textDetectStatus) {
+          if (items.length === 0) {
+            els.textDetectStatus.textContent = "时间线暂无视频素材";
+          } else if (flagged.length === 0) {
+            els.textDetectStatus.textContent = `已扫描 ${items.length} 个素材：均无内嵌字幕/角标`;
+          } else {
+            els.textDetectStatus.textContent = flagged
+              .map((x) => {
+                const name = String(x.path || "").split(/[\\/]/).pop();
+                return `⚠ ${name} (${x.dominant_zone || "text"}, conf=${Number(x.confidence || 0).toFixed(2)})`;
+              })
+              .join(" · ");
+          }
+        }
+        showToast(
+          flagged.length === 0
+            ? `内嵌字幕扫描完成：${items.length} 个素材均干净`
+            : `内嵌字幕扫描发现 ${flagged.length} 个风险素材`,
+          flagged.length === 0 ? "ok" : "warn"
+        );
+      } catch (err) {
+        if (els.textDetectStatus) els.textDetectStatus.textContent = `扫描失败：${err}`;
+        showToast(`内嵌字幕扫描失败：${err}`, "error");
+      } finally {
+        els.btnDetectText.disabled = false;
       }
     });
 
