@@ -114,6 +114,8 @@
               <button id="btn-export-edl" type="button" class="chip-btn">导出 EDL</button>
             </div>
             <button id="btn-export-batch" type="button" class="chip-btn btn-primary-outline btn-block">批量多画幅 (16:9 + 9:16)</button>
+            <button id="btn-export-publish" type="button" class="chip-btn btn-block">导出发布包 (SRT+VTT+章节)</button>
+            <pre id="chapters-preview" class="chapters-preview hidden"></pre>
             <input id="thumb-headline" type="text" placeholder="封面主标题（可用 **关键词** 高亮）" value="城市与**远方**" />
             <div class="row-2">
               <input id="thumb-subheadline" type="text" placeholder="副标题（可选）" value="实拍纪实短片" />
@@ -166,6 +168,15 @@
             </div>
           </form>
           <button id="btn-demo-clip" class="btn btn-accent btn-sm btn-block">一键生成 3s 演示素材</button>
+          <div class="section-label">跨平台链接去重库 (抖音 / B站 / YouTube)</div>
+          <div class="stack-form">
+            <input id="lib-url" type="text" placeholder="粘贴抖音 / B站 / YouTube 链接…" />
+            <div class="row-2">
+              <input id="lib-title" type="text" placeholder="备注标题（可选）" />
+              <button id="btn-lib-add" type="button" class="btn btn-primary btn-sm">登记去重</button>
+            </div>
+            <div id="lib-list" class="lib-list"></div>
+          </div>
         </div>
 
         <div id="tab-pack" class="tab-body">

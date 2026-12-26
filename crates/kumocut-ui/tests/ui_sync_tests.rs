@@ -1025,3 +1025,76 @@ fn v2015_ui_nle_export_batch_thumbnail_and_optical_flow_routes() {
     assert_eq!(bc, 200, "POST /export/batch failed: {brep}");
     assert_eq!(brep["exports"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn v2019_ui_library_dedup_publish_and_hw_routes() {
+    let dir = TempDir::new().unwrap();
+    let project_path = dir.path().join("lib_pub.timeline.json");
+    let mut project = TimelineProject::new_with_preset("v2019_ui", ProjectPreset::Landscape16x9);
+    project
+        .add_subtitle(
+            0.2,
+            2.4,
+            "清晨出发",
+            SubtitleStyle::Cinema,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    project.subtitle_track[0].secondary_text = Some("Setting off at dawn".into());
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    // 1. Register the same Douyin URL twice -> deduped cleanly
+    let url = "https://www.douyin.com/video/7706331588564503843";
+    let (c1, r1) = http_request(
+        &base,
+        "POST",
+        "/library/register",
+        Some(&json!({ "url": url, "title": "孤独城市" }).to_string()),
+    );
+    assert_eq!(c1, 200, "first register failed: {r1}");
+    assert_eq!(r1["report"]["deduped"], false);
+    assert_eq!(
+        r1["report"]["canonical_work_id"],
+        "douyin:7706331588564503843"
+    );
+
+    let (c2, r2) = http_request(
+        &base,
+        "POST",
+        "/library/register",
+        Some(&json!({ "url": url, "title": "孤独城市重复" }).to_string()),
+    );
+    assert_eq!(c2, 200, "second register failed: {r2}");
+    assert_eq!(r2["report"]["deduped"], true);
+    assert_eq!(r2["entries"].as_array().unwrap().len(), 1);
+
+    let (lc, lrep) = http_request(&base, "GET", "/library", None);
+    assert_eq!(lc, 200, "GET /library failed: {lrep}");
+    assert_eq!(lrep["entries"].as_array().unwrap().len(), 1);
+
+    // 2. POST /export/publish emits SRT, VTT, and chapters
+    let pub_dir = dir.path().join("pub");
+    let (pc, prep) = http_request(
+        &base,
+        "POST",
+        "/export/publish",
+        Some(&json!({ "out_dir": pub_dir.to_string_lossy() }).to_string()),
+    );
+    assert_eq!(pc, 200, "POST /export/publish failed: {prep}");
+    assert!(Path::new(prep["srt_path"].as_str().unwrap()).is_file());
+    assert!(Path::new(prep["vtt_path"].as_str().unwrap()).is_file());
+    assert!(Path::new(prep["chapters_path"].as_str().unwrap()).is_file());
+    assert!(prep["chapters_text"].as_str().unwrap().contains("00:00"));
+
+    // 3. GET /system/hw always reports libx264 software fallback
+    let (hc, hrep) = http_request(&base, "GET", "/system/hw", None);
+    assert_eq!(hc, 200, "GET /system/hw failed: {hrep}");
+    let encs = hrep["encoders"].as_array().unwrap();
+    assert!(
+        encs.iter()
+            .any(|e| e["codec_name"] == "libx264" && e["available"] == true)
+    );
+}

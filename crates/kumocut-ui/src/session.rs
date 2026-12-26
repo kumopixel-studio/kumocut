@@ -4,23 +4,24 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use hound::{SampleFormat, WavReader};
 use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
-use kumocut_assets::{analyze_wav, synthesize_starter_sfx};
+use kumocut_assets::{AssetLibrary, analyze_wav, synthesize_starter_sfx};
 use kumocut_render::{
-    AsrOptions, DirectorAutoEditOptions, DirectorGenre, ProviderRegistry, RenderBackend,
-    RenderError, RenderOptions, RenderResult, TextEditOptions, TranscriptImportBackend,
-    apply_text_edits, apply_transcript_to_project, audit_cut_continuity, audit_documentary,
-    auto_grade_project, auto_reframe_project, build_editable_transcript_from_subtitles,
-    director_auto_edit, director_polish, enhance_speech_file, export_documentary_bundle,
-    export_multi_aspect, plan_documentary_gaps, probe_media, probe_provider_account,
-    remix_bgm_to_duration, render_frame_rgba, render_project, render_project_thumbnail_poster,
-    snap_timeline_to_beats, synth_narration_segment, transcribe_media,
+    AsrOptions, DirectorAutoEditOptions, DirectorGenre, HwEncoderInfo, ProviderRegistry,
+    RenderBackend, RenderError, RenderOptions, RenderResult, TextEditOptions,
+    TranscriptImportBackend, apply_text_edits, apply_transcript_to_project, audit_cut_continuity,
+    audit_documentary, auto_grade_project, auto_reframe_project,
+    build_editable_transcript_from_subtitles, detect_available_hw_encoders, director_auto_edit,
+    director_polish, enhance_speech_file, export_documentary_bundle, export_multi_aspect,
+    plan_documentary_gaps, probe_media, probe_provider_account, remix_bgm_to_duration,
+    render_frame_rgba, render_project, render_project_thumbnail_poster, snap_timeline_to_beats,
+    synth_narration_segment, transcribe_media,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
@@ -28,9 +29,10 @@ use kumocut_timeline::{
     ClipMotion, EffectKind, FitMode, LutConfig, MacroParams, OverlayKind, OverlayParams,
     PreviewState, ProjectPreset, SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimelineError,
     TimelineInspection, TimelineProject, TransitionKind, VoicePolishPreset, WeChatTheme,
-    apply_macro, export_edl, export_fcpxml, load_or_init_preview_state, load_preview_state,
-    load_project, mutate_preview_state_locked, redo as redo_timeline, save_preview_state,
-    save_project, undo as undo_timeline, update_project_locked, with_project_lock,
+    apply_macro, export_chapters_text, export_edl, export_fcpxml, export_srt, export_vtt,
+    load_or_init_preview_state, load_preview_state, load_project, mutate_preview_state_locked,
+    redo as redo_timeline, save_preview_state, save_project, undo as undo_timeline,
+    update_project_locked, with_project_lock,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -160,6 +162,7 @@ struct SessionCore {
     thumb_cache: Mutex<HashMap<String, Vec<u8>>>,
     active_media_workers: Arc<AtomicUsize>,
     media_worker_gate: Arc<(Mutex<()>, Condvar)>,
+    hw_encoders_cache: OnceLock<Vec<HwEncoderInfo>>,
 }
 
 struct MediaWorkerGuard {
@@ -252,6 +255,7 @@ impl SharedPreviewSession {
             thumb_cache: Mutex::new(HashMap::new()),
             active_media_workers: Arc::new(AtomicUsize::new(0)),
             media_worker_gate: Arc::new((Mutex::new(()), Condvar::new())),
+            hw_encoders_cache: OnceLock::new(),
         });
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -3130,6 +3134,144 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                     }
                     (Method::Get, "/providers") => {
                         json_response(200, &core.list_providers_with_probes())
+                    }
+                    (Method::Get, "/system/hw") => {
+                        let encs = core
+                            .hw_encoders_cache
+                            .get_or_init(detect_available_hw_encoders);
+                        json_response(200, &serde_json::json!({ "encoders": encs }))
+                    }
+                    (Method::Get, "/library") => {
+                        let lib_path = core
+                            .project_path
+                            .parent()
+                            .filter(|d| !d.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."))
+                            .join("asset_library.json");
+                        match AssetLibrary::load(&lib_path) {
+                            Ok(lib) => json_response(
+                                200,
+                                &serde_json::json!({
+                                    "library_path": lib_path.to_string_lossy(),
+                                    "entries": lib.entries
+                                }),
+                            ),
+                            Err(err) => json_response(
+                                500,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/library/register") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let Some(url) = v
+                            .get("url")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                        else {
+                            let _ = request.respond(json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": "missing 'url'" }),
+                            ));
+                            continue;
+                        };
+                        let title = v
+                            .get("title")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(ToString::to_string);
+                        let notes = v
+                            .get("notes")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(ToString::to_string);
+                        let tags: Vec<String> = v
+                            .get("tags")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|t| t.as_str().map(ToString::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let lib_path = core
+                            .project_path
+                            .parent()
+                            .filter(|d| !d.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."))
+                            .join("asset_library.json");
+                        match AssetLibrary::load(&lib_path).and_then(|mut lib| {
+                            let report = lib.register_link(url, title, None, tags, notes)?;
+                            lib.save(&lib_path)?;
+                            Ok((report, lib.entries))
+                        }) {
+                            Ok((report, entries)) => json_response(
+                                200,
+                                &serde_json::json!({
+                                    "ok": true,
+                                    "report": report,
+                                    "entries": entries
+                                }),
+                            ),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/export/publish") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let p = core
+                            .cached
+                            .read()
+                            .expect("cached lock poisoned")
+                            .project
+                            .clone();
+                        let stem = core
+                            .project_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("timeline")
+                            .trim_end_matches(".timeline");
+                        let parent = core
+                            .project_path
+                            .parent()
+                            .filter(|d| !d.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        let out_dir = v
+                            .get("out_dir")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| parent.to_path_buf());
+                        let _ = fs::create_dir_all(&out_dir);
+                        let srt_path = out_dir.join(format!("{stem}.srt"));
+                        let vtt_path = out_dir.join(format!("{stem}.vtt"));
+                        let chapters_path = out_dir.join(format!("{stem}_chapters.txt"));
+                        let srt = export_srt(&p);
+                        let vtt = export_vtt(&p);
+                        let chapters = export_chapters_text(&p);
+                        let write_res = fs::write(&srt_path, &srt)
+                            .and_then(|()| fs::write(&vtt_path, &vtt))
+                            .and_then(|()| fs::write(&chapters_path, &chapters));
+                        match write_res {
+                            Ok(()) => json_response(
+                                200,
+                                &serde_json::json!({
+                                    "ok": true,
+                                    "srt_path": srt_path.to_string_lossy(),
+                                    "vtt_path": vtt_path.to_string_lossy(),
+                                    "chapters_path": chapters_path.to_string_lossy(),
+                                    "chapters_text": chapters
+                                }),
+                            ),
+                            Err(err) => json_response(
+                                500,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
                     }
                     (Method::Get, "/transcript") => {
                         let min_pause = query_map

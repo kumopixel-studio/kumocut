@@ -532,3 +532,18 @@ input, select, textarea { user-select: text; }
   margin-top: 6px; display: block; object-fit: cover; background: #0d1012;
 }
 .thumb-preview.hidden { display: none; }
+.chapters-preview {
+  margin: 4px 0 0; padding: 6px 8px; border-radius: 6px;
+  background: #0d1012; border: 1px solid var(--border); color: #e2e8f0;
+  font-size: 11px; line-height: 1.45; white-space: pre-wrap; max-height: 110px; overflow: auto;
+}
+.chapters-preview.hidden { display: none; }
+.lib-list { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.lib-row {
+  padding: 6px 8px; border-radius: 6px; background: #1a2024;
+  border: 1px solid var(--border); font-size: 11px;
+}
+.lib-row-top { display: flex; align-items: center; gap: 6px; margin-bottom: 2px; }
+.lib-plat { background: rgba(45,212,191,0.18); color: #2dd4bf; text-transform: uppercase; }
+.lib-id { color: #d6a35d; font-size: 10px; }
+.lib-title { color: #e2e8f0; word-break: break-all; }

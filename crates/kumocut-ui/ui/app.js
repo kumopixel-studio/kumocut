@@ -34,6 +34,12 @@
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
+    btnExportPublish: document.getElementById("btn-export-publish"),
+    chaptersPreview: document.getElementById("chapters-preview"),
+    libUrl: document.getElementById("lib-url"),
+    libTitle: document.getElementById("lib-title"),
+    btnLibAdd: document.getElementById("btn-lib-add"),
+    libList: document.getElementById("lib-list"),
     thumbHeadline: document.getElementById("thumb-headline"),
     thumbSubheadline: document.getElementById("thumb-subheadline"),
     thumbBadge: document.getElementById("thumb-badge"),
@@ -521,7 +527,6 @@
         invoke("sync_playhead", { timeSec: masterTimeSec, isPlaying: true }).catch(() => {});
       }
     }
-    refreshProviders();
     requestAnimationFrame(rafLoop);
   }
 
@@ -1510,6 +1515,7 @@
         document.querySelectorAll(".tab-body").forEach((p) => p.classList.toggle("active", p.id === `tab-${target}`));
         if (target === "transcript") refreshTranscript();
         if (target === "docu") refreshDocuState();
+        if (target === "library") refreshAssetLibrary();
       });
     });
 
@@ -1725,6 +1731,81 @@
         showToast(`封面已生成 (t=${Number(res?.report?.selected_time_sec || 0).toFixed(2)}s)`, "ok");
       } catch (err) { showToast(`封面生成失败：${err}`, "error"); }
       finally { els.btnGenThumb.disabled = false; }
+    });
+
+    async function refreshAssetLibrary() {
+      if (!els.libList) return;
+      try {
+        const res = await rpc("list_library", "GET", "/library", null);
+        renderAssetLibrary(res?.entries || []);
+      } catch (err) {
+        els.libList.textContent = `加载素材库失败：${err}`;
+      }
+    }
+
+    function renderAssetLibrary(entries) {
+      if (!els.libList) return;
+      els.libList.innerHTML = "";
+      if (!entries || entries.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "muted mono";
+        empty.textContent = "暂无已登记链接（支持 Douyin / Bilibili / YouTube 自动识别 Work ID 去重）";
+        els.libList.appendChild(empty);
+        return;
+      }
+      for (const e of entries) {
+        const row = document.createElement("div");
+        row.className = "lib-row";
+        const top = document.createElement("div");
+        top.className = "lib-row-top";
+        const plat = document.createElement("span");
+        plat.className = "pill-mini lib-plat";
+        plat.textContent = `${e.platform || "other"}`;
+        const wid = document.createElement("span");
+        wid.className = "mono lib-id";
+        wid.textContent = e.canonical_work_id || e.id || "-";
+        top.appendChild(plat);
+        top.appendChild(wid);
+        const title = document.createElement("div");
+        title.className = "lib-title";
+        title.textContent = e.title || e.source_url || "-";
+        row.appendChild(top);
+        row.appendChild(title);
+        els.libList.appendChild(row);
+      }
+    }
+
+    els.btnLibAdd?.addEventListener("click", async () => {
+      const url = els.libUrl?.value?.trim() || "";
+      if (!url) { showToast("请先粘贴视频链接", "error"); return; }
+      els.btnLibAdd.disabled = true;
+      try {
+        const res = await rpc("register_library_link", "POST", "/library/register", {
+          url,
+          title: els.libTitle?.value?.trim() || null,
+        });
+        renderAssetLibrary(res?.entries || []);
+        const rep = res?.report || {};
+        if (rep.deduped) {
+          showToast(`检测到重复素材（${rep.canonical_work_id}），已合并跳过`, "info");
+        } else {
+          showToast(`已登记：${rep.canonical_work_id}`, "ok");
+        }
+      } catch (err) { showToast(`登记失败：${err}`, "error"); }
+      finally { els.btnLibAdd.disabled = false; }
+    });
+
+    els.btnExportPublish?.addEventListener("click", async () => {
+      els.btnExportPublish.disabled = true;
+      try {
+        const res = await rpc("export_publish", "POST", "/export/publish", {});
+        if (els.chaptersPreview && res?.chapters_text) {
+          els.chaptersPreview.textContent = res.chapters_text;
+          els.chaptersPreview.classList.remove("hidden");
+        }
+        showToast("发布包已导出（SRT + VTT + 章节文本）", "ok");
+      } catch (err) { showToast(`导出发布包失败：${err}`, "error"); }
+      finally { els.btnExportPublish.disabled = false; }
     });
 
     els.btnTrRefresh?.addEventListener("click", refreshTranscript);
