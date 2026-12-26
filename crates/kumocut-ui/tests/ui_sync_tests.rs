@@ -1797,3 +1797,97 @@ fn v2051_ui_smart_transitions_and_storyboard_routes() {
     assert!(hdr.starts_with("HTTP/1.1 200") || hdr.starts_with("HTTP/1.0 200"));
     assert!(hdr.to_ascii_lowercase().contains("image/png"));
 }
+
+#[test]
+fn v2055_ui_auto_chapters_and_post_brand_transitions_100() {
+    let dir = TempDir::new().unwrap();
+    let vid_a = dir.path().join("ch_a.mp4");
+    let vid_b = dir.path().join("ch_b.mp4");
+    for (col, p) in [("0x223344", &vid_a), ("0x283B4E", &vid_b)] {
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=480x270:rate=24:duration=5.5"),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=5.5",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-shortest",
+                "-y",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+
+    let project_path = dir.path().join("v2055.timeline.json");
+    let mut project = TimelineProject::new_with_preset("v2055_ui", ProjectPreset::Landscape16x9);
+    for p in [&vid_a, &vid_b] {
+        project
+            .add_video_clip(
+                p.to_string_lossy().to_string(),
+                0.0,
+                4.8,
+                0.8,
+                false,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (bc, brep) = http_request(
+        &base,
+        "POST",
+        "/director/brand-kit",
+        Some(&json!({ "genre": "explore-vlog", "brand_name": "KumoCut QA" }).to_string()),
+    );
+    assert_eq!(bc, 200, "brand-kit failed: {brep}");
+
+    let (tc, trep) = http_request(
+        &base,
+        "POST",
+        "/director/smart-transitions",
+        Some(&json!({ "genre": "explore-vlog", "max_transitions": 4, "l_cuts": true }).to_string()),
+    );
+    assert_eq!(tc, 200, "smart-transitions failed: {trep}");
+    assert_eq!(trep["report"]["transitions_added"], 1);
+
+    let (cc, crep) = http_request(
+        &base,
+        "POST",
+        "/director/auto-chapters",
+        Some(&json!({ "chapter_bar": true, "max_chapters": 4 }).to_string()),
+    );
+    assert_eq!(cc, 200, "auto-chapters failed: {crep}");
+    assert_eq!(crep["report"]["chapters_added"], 2);
+    assert!(
+        crep["report"]["chapters_text"]
+            .as_str()
+            .unwrap()
+            .starts_with("00:00")
+    );
+
+    let (gc, grep) = http_request(&base, "GET", "/audit/gate", None);
+    assert_eq!(gc, 200, "audit gate failed: {grep}");
+    assert_eq!(
+        grep["report"]["score_0_100"], 100,
+        "expected 100/100 after Brand Kit -> Smart Transitions -> Auto Chapters: {grep}"
+    );
+}

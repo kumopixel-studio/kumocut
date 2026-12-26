@@ -18,8 +18,8 @@ use kumocut_render::{
     TextEditOptions, ThumbnailLayout, TranscriptImportBackend, apply_brand_kit,
     apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions, apply_text_edits,
     apply_transcript_to_project, audit_cut_continuity, audit_documentary, auto_fix_quality_gate,
-    auto_grade_project, auto_punch_in_project, auto_reframe_project, auto_sfx_project,
-    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
+    auto_generate_chapters, auto_grade_project, auto_punch_in_project, auto_reframe_project,
+    auto_sfx_project, build_editable_transcript_from_subtitles, build_short_project_from_candidate,
     detect_available_hw_encoders, detect_framing_bars, director_auto_edit, director_polish,
     enhance_speech_file, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
     export_multi_aspect, export_project_storyboard, extract_viral_shorts, generate_project_proxies,
@@ -3000,6 +3000,60 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                     ),
                                 }
                             }
+                        }
+                    }
+                    (Method::Post, "/director/auto-chapters") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let chapter_bar = v
+                            .get("chapter_bar")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(true);
+                        let max_chapters = v
+                            .get("max_chapters")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(6)
+                            .clamp(2, 8) as usize;
+                        let mut rep_res: Option<Result<_, String>> = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                rep_res = Some(
+                                    auto_generate_chapters(project, chapter_bar, max_chapters)
+                                        .map_err(|e| e.to_string()),
+                                );
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match rep_res {
+                                Some(Ok(rep)) => match core.reload_metadata_only(true) {
+                                    Ok(snapshot) => json_response(
+                                        200,
+                                        &serde_json::json!({
+                                            "ok": true,
+                                            "report": rep,
+                                            "snapshot": snapshot
+                                        }),
+                                    ),
+                                    Err(err) => json_response(
+                                        500,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                },
+                                Some(Err(msg)) => json_response(
+                                    400,
+                                    &serde_json::json!({ "ok": false, "error": msg }),
+                                ),
+                                None => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": "missing auto-chapters report" }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
                         }
                     }
                     (Method::Post, "/director/smart-transitions") => {

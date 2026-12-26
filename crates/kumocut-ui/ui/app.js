@@ -41,6 +41,7 @@
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
     btnExportPublish: document.getElementById("btn-export-publish"),
+    btnAutoChapters: document.getElementById("btn-auto-chapters"),
     btnExportStoryboard: document.getElementById("btn-export-storyboard"),
     storyboardPreviewWrap: document.getElementById("storyboard-preview-wrap"),
     storyboardPreviewImg: document.getElementById("storyboard-preview-img"),
@@ -1829,6 +1830,29 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`智能转场失败：${err}`, "error"); }
       finally { els.btnSmartTransitions.disabled = false; }
+    });
+
+    els.btnAutoChapters?.addEventListener("click", async () => {
+      els.btnAutoChapters.disabled = true;
+      showToast("正在自动推导章节标记与 ChapterBar…");
+      try {
+        const res = await rpc("auto_chapters", "POST", "/director/auto-chapters", {
+          chapter_bar: true,
+          max_chapters: 6,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        if (els.chaptersPreview && r.chapters_text) {
+          els.chaptersPreview.textContent = r.chapters_text;
+          els.chaptersPreview.classList.remove("hidden");
+        }
+        showToast(
+          `已生成 ${r.chapters_added ?? 0} 个章节（新增标记 ${r.markers_added ?? 0}，ChapterBar ${r.chapter_bars_added ?? 0}）`,
+          "ok"
+        );
+        await refreshHealthAudit();
+      } catch (err) { showToast(`自动章节失败：${err}`, "error"); }
+      finally { els.btnAutoChapters.disabled = false; }
     });
 
     els.btnExportStoryboard?.addEventListener("click", async () => {
