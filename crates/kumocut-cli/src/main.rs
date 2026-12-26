@@ -36,13 +36,13 @@ use kumocut_render::{
     detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
     detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
     download_face_model, download_whisper_model, duck_clip_ambience_for_voiceover,
-    enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate, export_animated_preview,
-    export_documentary_bundle, export_multi_aspect, export_project_storyboard,
-    extract_viral_shorts, fix_vertical_safe_zones, generate_contact_sheet,
-    generate_project_proxies, ingest_media, inject_music_breath_dropouts,
-    inject_pattern_interrupts, match_broll_to_script, plan_documentary_gaps,
-    probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
-    probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    emphasize_subtitle_keywords, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
+    export_animated_preview, export_documentary_bundle, export_multi_aspect,
+    export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
+    generate_contact_sheet, generate_project_proxies, ingest_media, inject_music_breath_dropouts,
+    inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
+    plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_media_visual_profile,
+    probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
     render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
     resolve_vector_overlay_collisions, select_best_clip_segment, snap_dialogue_cuts_to_silence,
     snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover,
@@ -996,6 +996,24 @@ enum TimelineCommands {
         drop_db: f64,
         #[arg(long, default_value_t = 2)]
         max_drops: usize,
+    },
+    /// Highlight one focal keyword per subtitle with **keyword** markdown ("爆款重点词异色放大").
+    EmphasizeSubtitles {
+        project: PathBuf,
+        #[arg(long, default_value = "explainer")]
+        genre: String,
+        #[arg(long = "keyword")]
+        keywords: Vec<String>,
+    },
+    /// Layer hit-point-locked Riser + Sub-Drop impact SFX combos at climax cuts.
+    RiserImpacts {
+        project: PathBuf,
+        #[arg(long)]
+        sfx_dir: PathBuf,
+        #[arg(long, default_value = "hype-montage")]
+        genre: String,
+        #[arg(long, default_value_t = 2)]
+        max_combos: usize,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -3575,6 +3593,52 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                     report.skipped_existing,
                     report.breath_sec,
                     report.drop_db
+                ),
+            )
+        }
+        TimelineCommands::EmphasizeSubtitles {
+            project,
+            genre,
+            keywords,
+        } => {
+            let parsed_genre: DirectorGenre = genre.parse().map_err(|e: String| anyhow!(e))?;
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(emphasize_subtitle_keywords(p, parsed_genre, &keywords))
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Subtitle emphasis ({}): emphasized={}/{} skipped_existing={} skipped_no_match={}",
+                    report.genre,
+                    report.emphasized_count,
+                    report.subtitles_scanned,
+                    report.skipped_already_emphasized,
+                    report.skipped_no_match
+                ),
+            )
+        }
+        TimelineCommands::RiserImpacts {
+            project,
+            sfx_dir,
+            genre,
+            max_combos,
+        } => {
+            let parsed_genre: DirectorGenre = genre.parse().map_err(|e: String| anyhow!(e))?;
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(inject_riser_impact_combos(
+                    p,
+                    &sfx_dir,
+                    parsed_genre,
+                    max_combos,
+                )?)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Riser+SubDrop combos ({}): added={} skipped_existing={} sfx_dir={}",
+                    report.genre, report.combos_added, report.skipped_existing, report.sfx_dir
                 ),
             )
         }

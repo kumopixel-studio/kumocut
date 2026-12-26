@@ -1270,3 +1270,96 @@ fn v2082_cli_snap_dialogue_cuts_and_music_breath() {
     let mb2 = run_cli_json(&["timeline", "music-breath", &proj]);
     assert_eq!(mb2["dropouts_added"], 0, "{mb2}");
 }
+
+#[test]
+fn v2086_cli_emphasize_subtitles_and_riser_impacts() {
+    let dir = TempDir::new().unwrap();
+    let clip = dir.path().join("src8.mp4");
+    synth_mp4_with_tone(&clip, "0x1d2633", "320x180", 8.0, 440);
+    let sfx_dir = dir.path().join("riser_sfx");
+    let proj_path = dir.path().join("v2086_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2086_cli",
+        "--preset",
+        "short-drama-9x16",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &clip.to_string_lossy(),
+        "--in",
+        "0",
+        "--out",
+        "4",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &clip.to_string_lossy(),
+        "--in",
+        "4",
+        "--out",
+        "8",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-subtitle",
+        &proj,
+        "--start",
+        "0.2",
+        "--end",
+        "2.2",
+        "--text",
+        "把判断力留给创作者",
+        "--style",
+        "punch",
+    ]);
+    let em1 = run_cli_json(&[
+        "timeline",
+        "emphasize-subtitles",
+        &proj,
+        "--genre",
+        "podcast-clip",
+    ]);
+    assert_eq!(em1["emphasized_count"], 1, "{em1}");
+    let em2 = run_cli_json(&[
+        "timeline",
+        "emphasize-subtitles",
+        &proj,
+        "--genre",
+        "podcast-clip",
+    ]);
+    assert_eq!(em2["emphasized_count"], 0, "{em2}");
+
+    let ri1 = run_cli_json(&[
+        "timeline",
+        "riser-impacts",
+        &proj,
+        "--sfx-dir",
+        &sfx_dir.to_string_lossy(),
+        "--genre",
+        "short-drama",
+        "--max-combos",
+        "2",
+    ]);
+    assert_eq!(ri1["combos_added"], 1, "{ri1}");
+    let ri2 = run_cli_json(&[
+        "timeline",
+        "riser-impacts",
+        &proj,
+        "--sfx-dir",
+        &sfx_dir.to_string_lossy(),
+        "--genre",
+        "short-drama",
+    ]);
+    assert_eq!(ri2["combos_added"], 0, "{ri2}");
+}

@@ -31,13 +31,13 @@ use kumocut_render::{
     compare_media_shots, detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
     detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
     director_polish, director_review_pack, download_face_model, download_whisper_model,
-    duck_clip_ambience_for_voiceover, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
-    export_animated_preview, export_documentary_bundle, export_multi_aspect,
-    export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
+    duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords, enhance_speech_file,
+    ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
+    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
     generate_contact_sheet, generate_project_proxies, ingest_media, inject_music_breath_dropouts,
-    inject_pattern_interrupts, match_broll_to_script, plan_documentary_gaps,
-    probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
-    probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
+    plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_media_visual_profile,
+    probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
     render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
     resolve_vector_overlay_collisions, select_best_clip_segment, snap_dialogue_cuts_to_silence,
     snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover,
@@ -2004,6 +2004,43 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 Ok(inject_music_breath_dropouts(
                     p, breath_sec, drop_db, max_drops,
                 ))
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_emphasize_subtitles" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let genre: DirectorGenre = opt_str(args, "genre")
+                .unwrap_or("explainer")
+                .parse()
+                .map_err(|e: String| anyhow!(e))?;
+            let keywords: Vec<String> = args
+                .get("keywords")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(emphasize_subtitle_keywords(p, genre, &keywords))
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_inject_riser_impacts" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let sfx_dir = Path::new(req_str(args, "sfx_dir")?);
+            let genre: DirectorGenre = opt_str(args, "genre")
+                .unwrap_or("hype-montage")
+                .parse()
+                .map_err(|e: String| anyhow!(e))?;
+            let max_combos = args
+                .get("max_combos")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(2);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(inject_riser_impact_combos(p, sfx_dir, genre, max_combos)?)
             })?;
             Ok(serde_json::to_value(report)?)
         }
@@ -4056,6 +4093,33 @@ fn tool_definitions() -> Value {
                     "max_drops": { "type": "integer" }
                 },
                 "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_emphasize_subtitles",
+            "description": "Highlight at most one high-impact focal keyword per subtitle using **keyword** markdown (idempotent, compatible with word-timed KaraokePop ASS emphasis).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "genre": { "type": "string" },
+                    "keywords": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_inject_riser_impacts",
+            "description": "Layer hit-point-locked tension Riser and Sub-Drop impact SFX combos at climax cuts (idempotent, mix-safe levels).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "sfx_dir": { "type": "string" },
+                    "genre": { "type": "string" },
+                    "max_combos": { "type": "integer" }
+                },
+                "required": ["project", "sfx_dir"]
             }
         }),
         json!({

@@ -154,7 +154,7 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 120);
+    assert_eq!(tools.len(), 122);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(tool_names.contains(&"media_probe_hw"));
@@ -939,4 +939,54 @@ fn v2082_mcp_snap_dialogue_cuts_and_music_breath() {
     assert!(m1["dropouts_added"].as_u64().unwrap() >= 1, "{m1}");
     let m2 = parse_tool_payload(&resps[7]);
     assert_eq!(m2["dropouts_added"], 0, "{m2}");
+}
+
+#[test]
+fn v2086_mcp_emphasize_subtitles_and_riser_impacts() {
+    let dir = TempDir::new().unwrap();
+    let clip = dir.path().join("src8.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1d2633:size=320x180:r=24:d=8.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            &clip.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffmpeg synth");
+    assert!(status.status.success());
+    let sfx_dir = dir.path().join("riser_sfx");
+    let project_path = dir.path().join("v2086.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2086","preset":"short-drama-9x16"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip.to_string_lossy(),"in_sec":0.0,"out_sec":4.0}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip.to_string_lossy(),"in_sec":4.0,"out_sec":8.0}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_add_subtitle","arguments":{"project":proj,"start_sec":0.2,"end_sec":2.2,"text":"把判断力留给创作者","style":"punch"}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_emphasize_subtitles","arguments":{"project":proj,"genre":"podcast-clip"}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_emphasize_subtitles","arguments":{"project":proj,"genre":"podcast-clip"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"timeline_inject_riser_impacts","arguments":{"project":proj,"sfx_dir":sfx_dir.to_string_lossy(),"genre":"short-drama","max_combos":2}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"timeline_inject_riser_impacts","arguments":{"project":proj,"sfx_dir":sfx_dir.to_string_lossy(),"genre":"short-drama"}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(4) {
+        parse_tool_payload(r);
+    }
+    let e1 = parse_tool_payload(&resps[4]);
+    assert_eq!(e1["emphasized_count"], 1, "{e1}");
+    let e2 = parse_tool_payload(&resps[5]);
+    assert_eq!(e2["emphasized_count"], 0, "{e2}");
+    let r1 = parse_tool_payload(&resps[6]);
+    assert_eq!(r1["combos_added"], 1, "{r1}");
+    let r2 = parse_tool_payload(&resps[7]);
+    assert_eq!(r2["combos_added"], 0, "{r2}");
 }
