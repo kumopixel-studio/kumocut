@@ -1311,31 +1311,116 @@ pub fn director_auto_edit(
         };
         for seg in &vo_segments {
             if !seg.words.is_empty() {
-                let st = ((vo_start + seg.start_sec) * 100.0).round() / 100.0;
-                let en = ((vo_start + seg.end_sec).min(total_dur - 0.15) * 100.0).round() / 100.0;
-                if en > st + 0.25 {
-                    let shifted_words = seg
-                        .words
-                        .iter()
-                        .map(|w| kumocut_timeline::TimedWord {
-                            text: w.text.clone(),
-                            start_sec: (vo_start + w.start_sec).max(st),
-                            end_sec: (vo_start + w.end_sec).min(en).max(st + 0.04),
-                            confidence: w.confidence,
-                            is_filler: w.is_filler,
-                        })
-                        .collect();
-                    let _ = project.add_subtitle_with_words(
-                        st,
-                        en,
-                        seg.text.clone(),
-                        sub_style,
-                        SubtitlePosition::Bottom,
-                        sub_anim,
-                        shifted_words,
-                    );
-                    if let Some(last) = project.subtitle_track.last_mut() {
-                        last.source = sub_source;
+                let text_units = |s: &str| -> f64 {
+                    s.chars()
+                        .map(|c| if c.is_ascii() { 0.55 } else { 1.0 })
+                        .sum()
+                };
+                let max_u = max_c as f64;
+                let total_u = text_units(&seg.text);
+                if total_u <= max_u {
+                    let st = ((vo_start + seg.start_sec) * 100.0).round() / 100.0;
+                    let en =
+                        ((vo_start + seg.end_sec).min(total_dur - 0.15) * 100.0).round() / 100.0;
+                    if en > st + 0.25 {
+                        let shifted_words = seg
+                            .words
+                            .iter()
+                            .map(|w| kumocut_timeline::TimedWord {
+                                text: w.text.clone(),
+                                start_sec: (vo_start + w.start_sec).max(st),
+                                end_sec: (vo_start + w.end_sec).min(en).max(st + 0.04),
+                                confidence: w.confidence,
+                                is_filler: w.is_filler,
+                            })
+                            .collect();
+                        let _ = project.add_subtitle_with_words(
+                            st,
+                            en,
+                            seg.text.clone(),
+                            sub_style,
+                            SubtitlePosition::Bottom,
+                            sub_anim,
+                            shifted_words,
+                        );
+                        if let Some(last) = project.subtitle_track.last_mut() {
+                            last.source = sub_source;
+                        }
+                    }
+                    continue;
+                }
+
+                // Balanced split along WordBoundary tokens so vertical 9:16 subtitles never exceed
+                // `max_c` units or leave tiny 2-char orphan lines while preserving exact karaoke timings.
+                let n_parts = (total_u / max_u).ceil().max(2.0) as usize;
+                let target_u = total_u / n_parts as f64;
+                let mut chunks: Vec<Vec<&kumocut_timeline::TimedWord>> = Vec::new();
+                let mut cur: Vec<&kumocut_timeline::TimedWord> = Vec::new();
+                let mut cur_u = 0.0_f64;
+                for w in &seg.words {
+                    let wu = text_units(&w.text);
+                    if !cur.is_empty()
+                        && (cur_u + wu > max_u
+                            || (chunks.len() + 1 < n_parts
+                                && (cur_u - target_u).abs() < (cur_u + wu - target_u).abs()
+                                && cur_u >= max_u * 0.45))
+                    {
+                        chunks.push(std::mem::take(&mut cur));
+                        cur_u = 0.0;
+                    }
+                    cur.push(w);
+                    cur_u += wu;
+                }
+                if !cur.is_empty() {
+                    chunks.push(cur);
+                }
+                for chunk in chunks {
+                    let mut text = String::new();
+                    let mut prev_ascii = false;
+                    for w in &chunk {
+                        let first_ascii = w
+                            .text
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphanumeric());
+                        if !text.is_empty() && prev_ascii && first_ascii {
+                            text.push(' ');
+                        }
+                        text.push_str(w.text.trim());
+                        prev_ascii = w
+                            .text
+                            .chars()
+                            .last()
+                            .is_some_and(|c| c.is_ascii_alphanumeric());
+                    }
+                    let st = ((vo_start + chunk[0].start_sec) * 100.0).round() / 100.0;
+                    let en = ((vo_start + chunk.last().unwrap().end_sec).min(total_dur - 0.15)
+                        * 100.0)
+                        .round()
+                        / 100.0;
+                    if !text.is_empty() && en > st + 0.25 {
+                        let shifted_words = chunk
+                            .iter()
+                            .map(|w| kumocut_timeline::TimedWord {
+                                text: w.text.clone(),
+                                start_sec: (vo_start + w.start_sec).max(st),
+                                end_sec: (vo_start + w.end_sec).min(en).max(st + 0.04),
+                                confidence: w.confidence,
+                                is_filler: w.is_filler,
+                            })
+                            .collect();
+                        let _ = project.add_subtitle_with_words(
+                            st,
+                            en,
+                            text,
+                            sub_style,
+                            SubtitlePosition::Bottom,
+                            sub_anim,
+                            shifted_words,
+                        );
+                        if let Some(last) = project.subtitle_track.last_mut() {
+                            last.source = sub_source;
+                        }
                     }
                 }
                 continue;
