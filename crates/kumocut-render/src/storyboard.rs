@@ -422,8 +422,9 @@ pub(crate) fn detect_bottom_subtitle_band(rgba: &[u8], w: u32, h: u32) -> bool {
     bright_ratio >= 0.008 && edge_ratio >= 0.010
 }
 
-/// Scans 3 lower-third zones (`lower_left`, `lower_center`, `lower_right`) for high-contrast
-/// bright or vivid-red/orange chyron text typical of burned-in subtitles or location badges.
+/// Scans 3 lower-third zones (`lower_left`, `lower_center`, `lower_right`) using sharp-edged
+/// thin-stroke glyph run detection to flag burned-in subtitles or lower-third chyrons while
+/// ignoring broad high-contrast scene objects (e.g. traffic cones or architectural banners).
 pub(crate) fn detect_baked_text_zone(rgba: &[u8], w: u32, h: u32) -> (bool, f32, &'static str) {
     let zones: [(&'static str, f32, f32); 3] = [
         ("lower_left", 0.04, 0.46),
@@ -431,8 +432,11 @@ pub(crate) fn detect_baked_text_zone(rgba: &[u8], w: u32, h: u32) -> (bool, f32,
         ("lower_right", 0.54, 0.96),
     ];
     let y_start = ((h as f32) * 0.60) as u32;
-    let y_end = ((h as f32) * 0.94).ceil() as u32;
-    let y_end = y_end.min(h);
+    let y_end = (((h as f32) * 0.94).ceil() as u32).min(h);
+    let total_rows = y_end.saturating_sub(y_start);
+    if total_rows == 0 {
+        return (false, 0.0, "");
+    }
 
     let px_rgb = |x: u32, y: u32| -> (i32, i32, i32, f32) {
         let off = ((y * w + x) * 4) as usize;
@@ -442,47 +446,82 @@ pub(crate) fn detect_baked_text_zone(rgba: &[u8], w: u32, h: u32) -> (bool, f32,
         let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
         (r, g, b, luma)
     };
+    let is_red_ink = |r: i32, g: i32, b: i32| r > 175 && r > g + 50 && r > b + 50;
+    let is_ink = |r: i32, g: i32, b: i32, luma: f32| luma > 200.0 || is_red_ink(r, g, b);
 
     let mut any_hit = false;
     let mut best_score = 0.0_f32;
     let mut best_zone = "";
     for (name, xf0, xf1) in zones {
         let x0 = ((w as f32) * xf0) as u32;
-        let x1 = ((w as f32) * xf1) as u32;
-        let x_end = x1.saturating_sub(1).min(w.saturating_sub(1));
-        if x0 >= x_end || y_start >= y_end {
+        let x1 = (((w as f32) * xf1) as u32).min(w);
+        if x1 <= x0 + 4 {
             continue;
         }
-        let mut bright_px = 0_u32;
-        let mut dark_px = 0_u32;
-        let mut sharp_edges = 0_u32;
-        let mut total_px = 0_u32;
+        let row_total = x1 - x0;
+        let mut text_rows = 0_u32;
+        let mut quiet_rows = 0_u32;
         for y in y_start..y_end {
-            for x in x0..x_end {
-                let (r, g, b, l0) = px_rgb(x, y);
-                let (_, _, _, l1) = px_rgb(x + 1, y);
-                total_px += 1;
-                if l0 > 205.0 || (r > 180 && r > g + 55 && r > b + 55) {
-                    bright_px += 1;
-                }
-                if l0 < 115.0 {
+            let mut dark_px = 0_u32;
+            let mut strokes = 0_u32;
+            let mut x = x0;
+            while x < x1 {
+                let (r, g, b, luma) = px_rgb(x, y);
+                if luma < 120.0 {
                     dark_px += 1;
                 }
-                if (l0 - l1).abs() > 75.0 {
-                    sharp_edges += 1;
+                if is_ink(r, g, b, luma) {
+                    let rx0 = x;
+                    let mut peak_luma = luma;
+                    let mut peak_rg = r - g;
+                    let mut any_red = is_red_ink(r, g, b);
+                    x += 1;
+                    while x < x1 {
+                        let (nr, ng, nb, nl) = px_rgb(x, y);
+                        if nl < 120.0 {
+                            dark_px += 1;
+                        }
+                        if !is_ink(nr, ng, nb, nl) {
+                            break;
+                        }
+                        if nl > peak_luma {
+                            peak_luma = nl;
+                        }
+                        if nr - ng > peak_rg {
+                            peak_rg = nr - ng;
+                        }
+                        if is_red_ink(nr, ng, nb) {
+                            any_red = true;
+                        }
+                        x += 1;
+                    }
+                    let rx1 = x;
+                    let rw = rx1 - rx0;
+                    if (1..=6).contains(&rw) && rx0 > x0 && rx1 < x1 {
+                        let (lr, lg, _, ll) = px_rgb(rx0 - 1, y);
+                        let (rr, rg, _, rl) = px_rgb(rx1, y);
+                        let luma_drop = (peak_luma - ll >= 55.0) && (peak_luma - rl >= 55.0);
+                        let red_drop =
+                            any_red && (peak_rg - (lr - lg) >= 50) && (peak_rg - (rr - rg) >= 50);
+                        if luma_drop || red_drop {
+                            strokes += 1;
+                        }
+                    }
+                } else {
+                    x += 1;
                 }
             }
+            if strokes <= 2 {
+                quiet_rows += 1;
+            }
+            if strokes >= 7 && (dark_px * 100 >= row_total * 15 || strokes >= 10) {
+                text_rows += 1;
+            }
         }
-        if total_px == 0 {
-            continue;
-        }
-        let bright_ratio = bright_px as f32 / total_px as f32;
-        let dark_ratio = dark_px as f32 / total_px as f32;
-        let edge_ratio = sharp_edges as f32 / total_px as f32;
-        let hit = bright_ratio >= 0.008
-            && edge_ratio >= 0.012
-            && (dark_ratio >= 0.15 || edge_ratio >= 0.025);
-        let score = (bright_ratio * 25.0 + edge_ratio * 20.0).clamp(0.0, 1.0);
+        let hit = text_rows >= 5
+            && text_rows <= ((total_rows * 65) / 100).max(6)
+            && quiet_rows * 100 >= total_rows * 25;
+        let score = (text_rows as f32 / 14.0).clamp(0.0, 1.0);
         if hit && (!any_hit || score > best_score) {
             any_hit = true;
             best_score = score;

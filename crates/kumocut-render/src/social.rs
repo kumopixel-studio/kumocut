@@ -209,9 +209,22 @@ pub fn detect_media_baked_text(
     let mut sample_hits_sec = Vec::new();
     let mut zone_counts: HashMap<&'static str, usize> = HashMap::new();
 
-    for i in 0..n {
-        let frac = 0.15 + (0.70 * i as f64) / (n.saturating_sub(1).max(1) as f64);
-        let t = (dur * frac).min((dur - 0.05).max(0.0));
+    let mut sample_ts: Vec<f64> = Vec::with_capacity(n);
+    if dur >= 25.0 {
+        sample_ts.push((dur * 0.045).clamp(4.0, 13.5).min((dur - 0.05).max(0.0)));
+        let body = n.saturating_sub(1);
+        for i in 0..body {
+            let frac = 0.20 + (0.65 * i as f64) / (body.saturating_sub(1).max(1) as f64);
+            sample_ts.push((dur * frac).min((dur - 0.05).max(0.0)));
+        }
+    } else {
+        for i in 0..n {
+            let frac = 0.15 + (0.70 * i as f64) / (n.saturating_sub(1).max(1) as f64);
+            sample_ts.push((dur * frac).min((dur - 0.05).max(0.0)));
+        }
+    }
+
+    for t in sample_ts {
         if let Ok(rgba) = crate::storyboard::extract_scaled_rgba_frame(media, t, 480, 270) {
             checked += 1;
             let (hit, score, zone) = crate::storyboard::detect_baked_text_zone(&rgba, 480, 270);
