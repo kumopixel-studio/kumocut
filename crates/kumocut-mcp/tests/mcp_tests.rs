@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 144);
+    assert_eq!(tools.len(), 146);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"audit_transition_harmony"));
+    assert!(tool_names.contains(&"timeline_rebalance_transitions"));
     assert!(tool_names.contains(&"audit_clip_framing"));
     assert!(tool_names.contains(&"timeline_upgrade_closing_hero"));
     assert!(tool_names.contains(&"timeline_apply_focal_ken_burns"));
@@ -1694,4 +1696,64 @@ fn mcp_v2130_framing_audit_and_closing_hero() {
     let fr_after = parse_tool_payload(&resps[6]);
     assert_eq!(fr_after["weak_closing_shot"], false, "{fr_after}");
     assert_eq!(fr_after["framing_score_0_100"], 100, "{fr_after}");
+}
+
+#[test]
+fn mcp_v2134_transition_harmony_and_rebalance() {
+    let dir = TempDir::new().expect("tempdir");
+    let warm_mp4 = dir.path().join("warm.mp4");
+    let sky_mp4 = dir.path().join("sky.mp4");
+    for (p, color) in [(&warm_mp4, "0x553018"), (&sky_mp4, "0x1055D8")] {
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:size=640x360:rate=24:duration=4.0"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-y",
+                ])
+                .arg(p)
+                .status()
+                .expect("ffmpeg")
+                .success()
+        );
+    }
+
+    let project_path = dir.path().join("v2134.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2134","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":warm_mp4.to_string_lossy(),"in_sec":0.0,"out_sec":3.5}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":sky_mp4.to_string_lossy(),"in_sec":0.0,"out_sec":3.5}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_add_transition","arguments":{"project":proj,"after_clip_index":0,"kind":"crossfade","duration_sec":0.45}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"audit_transition_harmony","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_rebalance_transitions","arguments":{"project":proj,"genre":"documentary"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"timeline_rebalance_transitions","arguments":{"project":proj,"genre":"documentary"}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"audit_transition_harmony","arguments":{"project":proj}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(4) {
+        parse_tool_payload(r);
+    }
+    let t_bad = parse_tool_payload(&resps[4]);
+    assert!(t_bad["color_clash_count"].as_u64().unwrap() >= 1, "{t_bad}");
+    let rb1 = parse_tool_payload(&resps[5]);
+    assert!(
+        rb1["upgraded_to_burn_black"].as_u64().unwrap() >= 1,
+        "{rb1}"
+    );
+    assert_eq!(rb1["after_score_0_100"], 100, "{rb1}");
+    let rb2 = parse_tool_payload(&resps[6]);
+    assert_eq!(rb2["upgraded_to_burn_black"], 0, "{rb2}");
+    let t_good = parse_tool_payload(&resps[7]);
+    assert_eq!(t_good["harmony_score_0_100"], 100, "{t_good}");
 }

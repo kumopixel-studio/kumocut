@@ -27,10 +27,10 @@ use kumocut_render::{
     apply_transcript_to_project, audit_audio, audit_audio_continuity, audit_audio_mix_balance,
     audit_clip_framing, audit_cut_continuity, audit_documentary, audit_publish_readiness,
     audit_retention_pacing, audit_story_coherence, audit_subtitle_readability,
-    audit_visual_overlays, auto_balance_audio_mix, auto_cut_into_project, auto_fix_quality_gate,
-    auto_generate_chapters, auto_grade_project, auto_punch_in_project, auto_reframe_project,
-    auto_sfx_project, balance_live_ambience, build_chapter_cards, build_cold_open_hook,
-    build_editable_transcript, build_editable_transcript_from_subtitles,
+    audit_transition_harmony, audit_visual_overlays, auto_balance_audio_mix, auto_cut_into_project,
+    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
+    auto_reframe_project, auto_sfx_project, balance_live_ambience, build_chapter_cards,
+    build_cold_open_hook, build_editable_transcript, build_editable_transcript_from_subtitles,
     build_short_project_from_candidate, build_social_delivery_pack, compare_media_shots,
     detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
     detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
@@ -43,12 +43,13 @@ use kumocut_render::{
     inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
     parse_chapter_list, plan_documentary_gaps, polish_subtitles, probe_clip_color_stats,
     probe_media, probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
-    rebalance_subtitle_phrasing, remix_bgm_to_duration, render_project,
-    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
-    reposition_overlays_for_subject, resolve_vector_overlay_collisions, select_best_clip_segment,
-    shape_pacing_curve, smooth_cut_luminance_seams, snap_dialogue_cuts_to_silence,
-    snap_overlays_to_cuts, snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx,
-    sync_broll_to_vo, synth_narration_segment, synthesize_voiceover, transcribe_media,
+    rebalance_genre_transitions, rebalance_subtitle_phrasing, remix_bgm_to_duration,
+    render_project, render_project_thumbnail_poster_with_layout,
+    render_thumbnail_poster_with_layout, reposition_overlays_for_subject,
+    resolve_vector_overlay_collisions, select_best_clip_segment, shape_pacing_curve,
+    smooth_cut_luminance_seams, snap_dialogue_cuts_to_silence, snap_overlays_to_cuts,
+    snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx, sync_broll_to_vo,
+    synth_narration_segment, synthesize_voiceover, transcribe_media,
     try_auto_transcribe_for_shorts, upgrade_closing_hero_shot, whisper_model_path,
 };
 use kumocut_timeline::{
@@ -2288,6 +2289,21 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let (report, _) = mutate_project(proj_path, |p| {
                 Ok(upgrade_closing_hero_shot(p, min_hold_sec)?)
             })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "audit_transition_harmony" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let proj = load_project(proj_path)?;
+            Ok(serde_json::to_value(audit_transition_harmony(&proj)?)?)
+        }
+        "timeline_rebalance_transitions" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let genre: DirectorGenre = opt_str(args, "genre")
+                .unwrap_or("documentary")
+                .parse()
+                .map_err(|e: String| anyhow!(e))?;
+            let (report, _) =
+                mutate_project(proj_path, |p| Ok(rebalance_genre_transitions(p, genre)?))?;
             Ok(serde_json::to_value(report)?)
         }
         "timeline_apply_look" => {
@@ -4640,6 +4656,29 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "project": { "type": "string" },
                     "min_hold_sec": { "type": "number" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "audit_transition_harmony",
+            "description": "Read-only audit of timeline transition harmony: chromatic/luminance crossfade clashes, overly long dissolves, crowded pairs (<1.4s), and transition overuse.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_rebalance_transitions",
+            "description": "Idempotently upgrade clashing Crossfades to crisp BurnBlack dips (<=0.40s), clamp overly long dissolves, de-crowd adjacent pairs, and enforce genre restraint caps.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "genre": { "type": "string" }
                 },
                 "required": ["project"]
             }

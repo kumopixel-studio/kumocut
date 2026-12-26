@@ -2427,3 +2427,109 @@ fn cli_v2130_audit_framing_and_closing_hero() {
     assert_eq!(fr_after["weak_closing_shot"], false, "{fr_after}");
     assert_eq!(fr_after["framing_score_0_100"], 100, "{fr_after}");
 }
+
+#[test]
+fn cli_v2134_audit_transitions_and_rebalance() {
+    let dir = TempDir::new().expect("tempdir");
+    let warm_mp4 = dir.path().join("warm.mp4");
+    let sky_mp4 = dir.path().join("sky.mp4");
+    for (p, color) in [(&warm_mp4, "0x553018"), (&sky_mp4, "0x1055D8")] {
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:size=640x360:rate=24:duration=4.0"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-y",
+                ])
+                .arg(p)
+                .status()
+                .expect("ffmpeg")
+                .success()
+        );
+    }
+
+    let proj_path = dir.path().join("v2134_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2134_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &warm_mp4.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "3.5",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &sky_mp4.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "3.5",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-transition",
+        &proj,
+        "--after-index",
+        "0",
+        "--kind",
+        "crossfade",
+        "--duration",
+        "0.45",
+    ]);
+
+    let t_bad = run_cli_json(&["audit", "transitions", &proj]);
+    assert!(t_bad["color_clash_count"].as_u64().unwrap() >= 1, "{t_bad}");
+    assert!(
+        t_bad["harmony_score_0_100"].as_u64().unwrap() < 90,
+        "{t_bad}"
+    );
+
+    let rb1 = run_cli_json(&[
+        "timeline",
+        "rebalance-transitions",
+        &proj,
+        "--genre",
+        "documentary",
+    ]);
+    assert!(
+        rb1["upgraded_to_burn_black"].as_u64().unwrap() >= 1,
+        "{rb1}"
+    );
+    assert_eq!(rb1["after_score_0_100"], 100, "{rb1}");
+
+    let rb2 = run_cli_json(&[
+        "timeline",
+        "rebalance-transitions",
+        &proj,
+        "--genre",
+        "documentary",
+    ]);
+    assert_eq!(rb2["upgraded_to_burn_black"], 0, "{rb2}");
+    let t_good = run_cli_json(&["audit", "transitions", &proj]);
+    assert_eq!(t_good["harmony_score_0_100"], 100, "{t_good}");
+}
