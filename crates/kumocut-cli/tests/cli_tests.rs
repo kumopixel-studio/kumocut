@@ -1550,3 +1550,81 @@ fn v2094_cli_vector_sfx_and_pacing_curve() {
     assert_eq!(pc2["already_applied"], true, "{pc2}");
     assert_eq!(pc2["clips_adjusted"], 0, "{pc2}");
 }
+
+#[test]
+fn v2098_cli_master_finish_and_publish_ready() {
+    let dir = TempDir::new().unwrap();
+    let clip = dir.path().join("src16.mp4");
+    synth_mp4_with_tone(&clip, "0x1d2633", "320x180", 16.0, 440);
+    let sfx_dir = dir.path().join("msfx");
+    let proj_path = dir.path().join("v2098_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2098_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    for i in 0..4 {
+        let s = (i * 4).to_string();
+        let e = ((i + 1) * 4).to_string();
+        run_cli_json(&[
+            "timeline",
+            "add-clip",
+            &proj,
+            "--source",
+            &clip.to_string_lossy(),
+            "--in",
+            &s,
+            "--out",
+            &e,
+            "--mute",
+        ]);
+    }
+    run_cli_json(&[
+        "timeline",
+        "add-location-stamp",
+        &proj,
+        "--start",
+        "0.5",
+        "--end",
+        "3.5",
+        "--location",
+        "Tokyo",
+    ]);
+
+    let mf1 = run_cli_json(&[
+        "director",
+        "master-finish",
+        &proj,
+        "--sfx-dir",
+        &sfx_dir.to_string_lossy(),
+        "--genre",
+        "hype_montage",
+    ]);
+    assert_eq!(mf1["genre"], "hype_montage", "{mf1}");
+    assert_eq!(mf1["after_gate_score"], 100, "{mf1}");
+    assert_eq!(mf1["after_mix_score"], 100, "{mf1}");
+    assert!(mf1["vector_sfx_added"].as_u64().unwrap() >= 1, "{mf1}");
+    assert!(mf1["target_lufs"].as_f64().is_some(), "{mf1}");
+
+    let mf2 = run_cli_json(&[
+        "director",
+        "master-finish",
+        &proj,
+        "--sfx-dir",
+        &sfx_dir.to_string_lossy(),
+        "--genre",
+        "hype_montage",
+    ]);
+    assert_eq!(mf2["vector_sfx_added"], 0, "{mf2}");
+    assert_eq!(mf2["climax_stings_added"], 0, "{mf2}");
+
+    let pr = run_cli_json(&["audit", "publish-ready", &proj, "--genre", "hype_montage"]);
+    assert_eq!(pr["grade"], "S", "{pr}");
+    assert_eq!(pr["publish_ready"], true, "{pr}");
+    assert_eq!(pr["overall_score_0_100"], 100, "{pr}");
+}

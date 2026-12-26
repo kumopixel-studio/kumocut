@@ -27,18 +27,18 @@ use kumocut_render::{
     analyze_media_library, analyze_video, apply_brand_kit, apply_choreographed_speed_ramps,
     apply_dialogue_j_cuts, apply_edge_safe_blur_fill, apply_genre_cinema_look,
     apply_smart_transitions_with_l_cut, apply_text_edits, apply_transcript_to_project, audit_audio,
-    audit_audio_mix_balance, audit_cut_continuity, audit_documentary, audit_retention_pacing,
-    audit_subtitle_readability, auto_balance_audio_mix, auto_cut_into_project,
-    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project, build_cold_open_hook,
-    build_editable_transcript, build_editable_transcript_from_subtitles,
+    audit_audio_mix_balance, audit_cut_continuity, audit_documentary, audit_publish_readiness,
+    audit_retention_pacing, audit_subtitle_readability, auto_balance_audio_mix,
+    auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters, auto_grade_project,
+    auto_punch_in_project, auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project,
+    build_cold_open_hook, build_editable_transcript, build_editable_transcript_from_subtitles,
     build_short_project_from_candidate, compare_media_shots, detect_available_hw_encoders,
     detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
-    detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
-    download_face_model, download_whisper_model, duck_clip_ambience_for_voiceover,
-    emphasize_subtitle_keywords, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
-    export_animated_preview, export_documentary_bundle, export_multi_aspect,
-    export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
+    detect_silence_gaps, director_auto_edit, director_master_finish, director_polish,
+    director_review_pack, download_face_model, download_whisper_model,
+    duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords, enhance_speech_file,
+    ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
+    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
     generate_contact_sheet, generate_project_proxies, ingest_media, inject_climax_stings,
     inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
     match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
@@ -2172,6 +2172,14 @@ enum AuditCommands {
     },
     /// Audit speech/BGM/SFX gain staging, sidechain ducking, voice polish & optional EBU R128 LUFS/true peak.
     Mix {
+        project: PathBuf,
+        #[arg(long)]
+        video: Option<PathBuf>,
+        #[arg(long)]
+        genre: Option<String>,
+    },
+    /// Run 4-pillar pre-publish readiness scorecard (Gate + Pacing + Mix + Readability -> S/A/B/C grade).
+    PublishReady {
         project: PathBuf,
         #[arg(long)]
         video: Option<PathBuf>,
@@ -5127,6 +5135,32 @@ fn handle_audit(json_mode: bool, action: AuditCommands) -> Result<()> {
             );
             emit(json_mode, &report, &msg)
         }
+        AuditCommands::PublishReady {
+            project,
+            video,
+            genre,
+        } => {
+            let proj = load_project(&project)?;
+            let parsed_genre = match genre.as_deref() {
+                Some(g) => Some(g.parse::<DirectorGenre>().map_err(|e| anyhow!(e))?),
+                None => None,
+            };
+            let report = audit_publish_readiness(&proj, video.as_deref(), parsed_genre)?;
+            let msg = format!(
+                "{} | GRADE {} ({}/100, publish_ready={}) | gate={} pacing={} mix={} read={} lufs={:?} tp={:?}",
+                project.display(),
+                report.grade,
+                report.overall_score_0_100,
+                report.publish_ready,
+                report.gate_score_0_100,
+                report.pacing_score_0_100,
+                report.mix_score_0_100,
+                report.readability_score_0_100,
+                report.integrated_lufs,
+                report.true_peak_dbtp
+            );
+            emit(json_mode, &report, &msg)
+        }
     }
 }
 
@@ -5507,6 +5541,14 @@ enum DirectorCommands {
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         auto_grade: bool,
     },
+    /// 1-click idempotent full-pipeline Master Finish (keywords, safe zones, genre craft, audio balance & Gate self-heal).
+    MasterFinish {
+        project: PathBuf,
+        #[arg(long)]
+        sfx_dir: PathBuf,
+        #[arg(long, default_value = "explainer")]
+        genre: String,
+    },
     /// Render a watch proxy, audit cuts & loudness, and emit review_pack.json.
     ReviewPack {
         project: PathBuf,
@@ -5662,6 +5704,37 @@ fn handle_director(json_mode: bool, action: DirectorCommands) -> Result<()> {
                     report.reframed_clips,
                     report.graded_clips,
                     report.seams_softened
+                ),
+            )
+        }
+        DirectorCommands::MasterFinish {
+            project,
+            sfx_dir,
+            genre,
+        } => {
+            let parsed_genre = genre.parse::<DirectorGenre>().map_err(|e| anyhow!(e))?;
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(director_master_finish(p, parsed_genre, &sfx_dir)?)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Master finish [{}]: gate {} -> {} | pacing={} mix={} | kw={} vsfx={} stings={} ramps={} curve={} jcuts={} hb={} safe={} target_lufs={:?}",
+                    report.genre,
+                    report.before_gate_score,
+                    report.after_gate_score,
+                    report.after_pacing_score,
+                    report.after_mix_score,
+                    report.subtitles_emphasized,
+                    report.vector_sfx_added,
+                    report.climax_stings_added,
+                    report.speed_ramps_applied,
+                    report.pacing_clips_adjusted,
+                    report.j_cuts_applied,
+                    report.cliffhanger_heartbeat_added,
+                    report.safe_zones_adjusted,
+                    report.target_lufs
                 ),
             )
         }

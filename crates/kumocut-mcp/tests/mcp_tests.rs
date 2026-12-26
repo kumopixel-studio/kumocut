@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 126);
+    assert_eq!(tools.len(), 128);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"director_master_finish"));
+    assert!(tool_names.contains(&"audit_publish_readiness"));
     assert!(tool_names.contains(&"timeline_spot_vector_sfx"));
     assert!(tool_names.contains(&"timeline_shape_pacing_curve"));
     assert!(tool_names.contains(&"timeline_inject_climax_stings"));
@@ -1101,4 +1103,58 @@ fn v2094_mcp_vector_sfx_and_pacing_curve() {
     let p2 = parse_tool_payload(&resps[9]);
     assert_eq!(p2["already_applied"], true, "{p2}");
     assert_eq!(p2["clips_adjusted"], 0, "{p2}");
+}
+
+#[test]
+fn v2098_mcp_master_finish_and_publish_ready() {
+    let dir = TempDir::new().unwrap();
+    let clip = dir.path().join("src16.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1d2633:size=320x180:r=24:d=16.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            &clip.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffmpeg synth");
+    assert!(status.status.success());
+    let sfx_dir = dir.path().join("msfx");
+    let project_path = dir.path().join("v2098.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2098","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip.to_string_lossy(),"in_sec":0.0,"out_sec":4.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip.to_string_lossy(),"in_sec":4.0,"out_sec":8.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip.to_string_lossy(),"in_sec":8.0,"out_sec":12.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip.to_string_lossy(),"in_sec":12.0,"out_sec":16.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_add_vector","arguments":{"project":proj,"kind":"lower_third","start_sec":0.5,"end_sec":3.5,"x":0.2,"y":0.2,"title":"Tokyo","subtitle":"Act 1","accent_color":"#F59E0B"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"director_master_finish","arguments":{"project":proj,"sfx_dir":sfx_dir.to_string_lossy(),"genre":"hype_montage"}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"director_master_finish","arguments":{"project":proj,"sfx_dir":sfx_dir.to_string_lossy(),"genre":"hype_montage"}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"audit_publish_readiness","arguments":{"project":proj,"genre":"hype_montage"}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(6) {
+        parse_tool_payload(r);
+    }
+    let m1 = parse_tool_payload(&resps[6]);
+    assert_eq!(m1["after_gate_score"], 100, "{m1}");
+    assert_eq!(m1["after_mix_score"], 100, "{m1}");
+    assert!(m1["vector_sfx_added"].as_u64().unwrap() >= 1, "{m1}");
+    let m2 = parse_tool_payload(&resps[7]);
+    assert_eq!(m2["vector_sfx_added"], 0, "{m2}");
+    assert_eq!(m2["climax_stings_added"], 0, "{m2}");
+    let pr = parse_tool_payload(&resps[8]);
+    assert_eq!(pr["grade"], "S", "{pr}");
+    assert_eq!(pr["publish_ready"], true, "{pr}");
+    assert_eq!(pr["overall_score_0_100"], 100, "{pr}");
 }

@@ -24,26 +24,27 @@ use kumocut_render::{
     apply_brand_kit, apply_choreographed_speed_ramps, apply_dialogue_j_cuts,
     apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions_with_l_cut,
     apply_text_edits, apply_transcript_to_project, audit_audio, audit_audio_mix_balance,
-    audit_cut_continuity, audit_documentary, audit_retention_pacing, audit_subtitle_readability,
-    auto_balance_audio_mix, auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters,
-    auto_grade_project, auto_punch_in_project, auto_reframe_project, auto_sfx_project,
-    build_cold_open_hook, build_editable_transcript, build_editable_transcript_from_subtitles,
-    build_short_project_from_candidate, compare_media_shots, detect_available_hw_encoders,
-    detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
-    detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
-    download_face_model, download_whisper_model, duck_clip_ambience_for_voiceover,
-    emphasize_subtitle_keywords, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
-    export_animated_preview, export_documentary_bundle, export_multi_aspect,
-    export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
-    generate_contact_sheet, generate_project_proxies, ingest_media, inject_climax_stings,
-    inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
-    match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
-    probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
-    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
-    render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
-    select_best_clip_segment, shape_pacing_curve, snap_dialogue_cuts_to_silence,
-    snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx, synth_narration_segment,
-    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
+    audit_cut_continuity, audit_documentary, audit_publish_readiness, audit_retention_pacing,
+    audit_subtitle_readability, auto_balance_audio_mix, auto_cut_into_project,
+    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
+    auto_reframe_project, auto_sfx_project, build_cold_open_hook, build_editable_transcript,
+    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
+    compare_media_shots, detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
+    detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
+    director_master_finish, director_polish, director_review_pack, download_face_model,
+    download_whisper_model, duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords,
+    enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate, export_animated_preview,
+    export_documentary_bundle, export_multi_aspect, export_project_storyboard,
+    extract_viral_shorts, fix_vertical_safe_zones, generate_contact_sheet,
+    generate_project_proxies, ingest_media, inject_climax_stings, inject_music_breath_dropouts,
+    inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
+    plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_media_visual_profile,
+    probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
+    resolve_vector_overlay_collisions, select_best_clip_segment, shape_pacing_curve,
+    snap_dialogue_cuts_to_silence, snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx,
+    synth_narration_segment, synthesize_voiceover, transcribe_media,
+    try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1924,6 +1925,18 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 max_hold_sec,
             ))?)
         }
+        "audit_publish_readiness" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let proj = load_project(proj_path)?;
+            let video = opt_str(args, "video").map(Path::new);
+            let genre = match opt_str(args, "genre") {
+                Some(g) => Some(g.parse::<DirectorGenre>().map_err(|e| anyhow!(e))?),
+                None => None,
+            };
+            Ok(serde_json::to_value(audit_publish_readiness(
+                &proj, video, genre,
+            )?)?)
+        }
         "timeline_pattern_interrupts" => {
             let proj_path = Path::new(req_str(args, "project")?);
             let genre: DirectorGenre = opt_str(args, "genre")
@@ -2489,6 +2502,18 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let auto_grade = opt_bool(args, "auto_grade", true);
             let (report, _) = mutate_project(proj_path, |p| {
                 Ok(director_polish(p, snap_beats, auto_reframe, auto_grade)?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "director_master_finish" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let sfx_dir = Path::new(req_str(args, "sfx_dir")?);
+            let genre: DirectorGenre = opt_str(args, "genre")
+                .unwrap_or("explainer")
+                .parse()
+                .map_err(|e: String| anyhow!(e))?;
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(director_master_finish(p, genre, sfx_dir)?)
             })?;
             Ok(serde_json::to_value(report)?)
         }
@@ -4061,6 +4086,19 @@ fn tool_definitions() -> Value {
             }
         }),
         json!({
+            "name": "audit_publish_readiness",
+            "description": "4-pillar pre-publish readiness scorecard combining Quality Gate (35%), Retention Pacing (20%), Audio Mix Balance / EBU R128 (30%), and Subtitle Readability/Safe-Zones (15%) into a single S/A/B/C grade.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "video": { "type": "string" },
+                    "genre": { "type": "string", "enum": ["explainer", "tvc", "short_drama", "vlog", "compare", "hype_montage", "podcast_clip", "documentary", "knowledge_talk", "explore_vlog"] }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
             "name": "timeline_pattern_interrupts",
             "description": "Inject restrained motion or midpoint Scale push-in pattern interrupts into static clips exceeding max_hold_sec (genre-tuned defaults) to prevent retention drop-off.",
             "inputSchema": {
@@ -4985,6 +5023,19 @@ fn tool_definitions() -> Value {
                     "catalog": { "type": "string" }
                 },
                 "required": ["dir"]
+            }
+        }),
+        json!({
+            "name": "director_master_finish",
+            "description": "1-click idempotent full-pipeline Master Finish: emphasizes subtitle keywords, de-conflicts safe zones, applies genre-native J-cuts/pacing curves/speed ramps/tactile vector SFX/climax stings/ShortDrama cliffhanger heartbeat, balances audio mix (persisting target_lufs), and self-heals Quality Gate warnings.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "sfx_dir": { "type": "string" },
+                    "genre": { "type": "string", "enum": ["explainer", "tvc", "short_drama", "vlog", "compare", "hype_montage", "podcast_clip", "documentary", "knowledge_talk", "explore_vlog"] }
+                },
+                "required": ["project", "sfx_dir"]
             }
         }),
     ])
