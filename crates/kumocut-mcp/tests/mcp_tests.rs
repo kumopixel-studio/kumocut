@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 122);
+    assert_eq!(tools.len(), 124);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"timeline_inject_climax_stings"));
+    assert!(tool_names.contains(&"timeline_apply_speed_ramps"));
     assert!(tool_names.contains(&"media_probe_hw"));
     assert!(tool_names.contains(&"media_make_proxies"));
     assert!(tool_names.contains(&"media_export_gif"));
@@ -989,4 +991,58 @@ fn v2086_mcp_emphasize_subtitles_and_riser_impacts() {
     assert_eq!(r1["combos_added"], 1, "{r1}");
     let r2 = parse_tool_payload(&resps[7]);
     assert_eq!(r2["combos_added"], 0, "{r2}");
+}
+
+#[test]
+fn v2090_mcp_climax_stings_and_speed_ramps() {
+    let dir = TempDir::new().unwrap();
+    let clip = dir.path().join("src16.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1d2633:size=320x180:r=24:d=16.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            &clip.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffmpeg synth");
+    assert!(status.status.success());
+    let bgm = dir.path().join("bgm.wav");
+    write_pcm16_wav(&bgm, 16000, &vec![3000_i16; 16000 * 16]);
+    let sfx_dir = dir.path().join("sting_sfx");
+    let project_path = dir.path().join("v2090.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2090","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip.to_string_lossy(),"in_sec":0.0,"out_sec":4.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip.to_string_lossy(),"in_sec":4.0,"out_sec":8.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip.to_string_lossy(),"in_sec":8.0,"out_sec":12.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip.to_string_lossy(),"in_sec":12.0,"out_sec":16.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_add_bgm","arguments":{"project":proj,"source":bgm.to_string_lossy(),"start_sec":0.0,"volume_db":-12.0}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"timeline_inject_climax_stings","arguments":{"project":proj,"sfx_dir":sfx_dir.to_string_lossy(),"genre":"hype-montage","max_stings":2,"include_visual_fx":true}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"timeline_inject_climax_stings","arguments":{"project":proj,"sfx_dir":sfx_dir.to_string_lossy(),"genre":"hype-montage"}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"timeline_apply_speed_ramps","arguments":{"project":proj,"genre":"hype-montage","max_ramps":3}}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"timeline_apply_speed_ramps","arguments":{"project":proj,"genre":"hype-montage"}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(6) {
+        parse_tool_payload(r);
+    }
+    let s1 = parse_tool_payload(&resps[6]);
+    assert!(s1["stings_added"].as_u64().unwrap() >= 1, "{s1}");
+    let s2 = parse_tool_payload(&resps[7]);
+    assert_eq!(s2["stings_added"], 0, "{s2}");
+    let r1 = parse_tool_payload(&resps[8]);
+    assert!(r1["ramps_applied"].as_u64().unwrap() >= 2, "{r1}");
+    let r2 = parse_tool_payload(&resps[9]);
+    assert_eq!(r2["ramps_applied"], 0, "{r2}");
 }

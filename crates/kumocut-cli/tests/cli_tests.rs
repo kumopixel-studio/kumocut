@@ -1363,3 +1363,104 @@ fn v2086_cli_emphasize_subtitles_and_riser_impacts() {
     ]);
     assert_eq!(ri2["combos_added"], 0, "{ri2}");
 }
+
+#[test]
+fn v2090_cli_climax_stings_and_speed_ramps() {
+    let dir = TempDir::new().unwrap();
+    let clip = dir.path().join("src16.mp4");
+    synth_mp4_with_tone(&clip, "0x1d2633", "320x180", 16.0, 440);
+    let bgm = dir.path().join("bgm.wav");
+    write_pcm16_wav(&bgm, 16000, &vec![3000_i16; 16000 * 16]);
+    let sfx_dir = dir.path().join("sting_sfx");
+    let proj_path = dir.path().join("v2090_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2090_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    for i in 0..4 {
+        let s = (i * 4).to_string();
+        let e = ((i + 1) * 4).to_string();
+        run_cli_json(&[
+            "timeline",
+            "add-clip",
+            &proj,
+            "--source",
+            &clip.to_string_lossy(),
+            "--in",
+            &s,
+            "--out",
+            &e,
+            "--mute",
+        ]);
+    }
+    run_cli_json(&[
+        "timeline",
+        "add-bgm",
+        &proj,
+        "--source",
+        &bgm.to_string_lossy(),
+        "--start",
+        "0",
+        "--volume-db",
+        "-12",
+    ]);
+
+    let st1 = run_cli_json(&[
+        "timeline",
+        "climax-stings",
+        &proj,
+        "--sfx-dir",
+        &sfx_dir.to_string_lossy(),
+        "--genre",
+        "hype-montage",
+        "--max-stings",
+        "2",
+    ]);
+    assert!(st1["stings_added"].as_u64().unwrap() >= 1, "{st1}");
+    assert_eq!(st1["breath_dropouts_added"], st1["stings_added"], "{st1}");
+    assert_eq!(st1["sfx_combos_added"], st1["stings_added"], "{st1}");
+    assert_eq!(st1["visual_fx_added"], st1["stings_added"], "{st1}");
+
+    let st2 = run_cli_json(&[
+        "timeline",
+        "climax-stings",
+        &proj,
+        "--sfx-dir",
+        &sfx_dir.to_string_lossy(),
+        "--genre",
+        "hype-montage",
+        "--max-stings",
+        "2",
+    ]);
+    assert_eq!(st2["stings_added"], 0, "{st2}");
+    assert!(st2["skipped_existing"].as_u64().unwrap() >= 1, "{st2}");
+
+    let sr1 = run_cli_json(&[
+        "timeline",
+        "speed-ramps",
+        &proj,
+        "--genre",
+        "hype-montage",
+        "--max-ramps",
+        "3",
+    ]);
+    assert!(sr1["ramps_applied"].as_u64().unwrap() >= 2, "{sr1}");
+
+    let sr2 = run_cli_json(&[
+        "timeline",
+        "speed-ramps",
+        &proj,
+        "--genre",
+        "hype-montage",
+        "--max-ramps",
+        "3",
+    ]);
+    assert_eq!(sr2["ramps_applied"], 0, "{sr2}");
+    assert_eq!(sr2["skipped_existing"], 3, "{sr2}");
+}

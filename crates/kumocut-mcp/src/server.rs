@@ -21,27 +21,29 @@ use kumocut_render::{
     OpenAiWhisperHttpBackend, ProviderRegistry, RenderBackend, RenderOptions, TextEditOptions,
     ThumbnailLayout, TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     align_cuts_to_speech, analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
-    apply_brand_kit, apply_dialogue_j_cuts, apply_edge_safe_blur_fill, apply_genre_cinema_look,
-    apply_smart_transitions_with_l_cut, apply_text_edits, apply_transcript_to_project, audit_audio,
-    audit_audio_mix_balance, audit_cut_continuity, audit_documentary, audit_retention_pacing,
-    audit_subtitle_readability, auto_balance_audio_mix, auto_cut_into_project,
-    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_sfx_project, build_cold_open_hook, build_editable_transcript,
-    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    compare_media_shots, detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
-    detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
-    director_polish, director_review_pack, download_face_model, download_whisper_model,
-    duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords, enhance_speech_file,
-    ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
-    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
-    generate_contact_sheet, generate_project_proxies, ingest_media, inject_music_breath_dropouts,
-    inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
-    plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_media_visual_profile,
-    probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
-    resolve_vector_overlay_collisions, select_best_clip_segment, snap_dialogue_cuts_to_silence,
-    snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover,
-    transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
+    apply_brand_kit, apply_choreographed_speed_ramps, apply_dialogue_j_cuts,
+    apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions_with_l_cut,
+    apply_text_edits, apply_transcript_to_project, audit_audio, audit_audio_mix_balance,
+    audit_cut_continuity, audit_documentary, audit_retention_pacing, audit_subtitle_readability,
+    auto_balance_audio_mix, auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters,
+    auto_grade_project, auto_punch_in_project, auto_reframe_project, auto_sfx_project,
+    build_cold_open_hook, build_editable_transcript, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, compare_media_shots, detect_available_hw_encoders,
+    detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
+    detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
+    download_face_model, download_whisper_model, duck_clip_ambience_for_voiceover,
+    emphasize_subtitle_keywords, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
+    export_animated_preview, export_documentary_bundle, export_multi_aspect,
+    export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
+    generate_contact_sheet, generate_project_proxies, ingest_media, inject_climax_stings,
+    inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
+    match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
+    probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
+    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
+    render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
+    select_best_clip_segment, snap_dialogue_cuts_to_silence, snap_range_to_cuts,
+    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
+    try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -2041,6 +2043,46 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 .unwrap_or(2);
             let (report, _) = mutate_project(proj_path, |p| {
                 Ok(inject_riser_impact_combos(p, sfx_dir, genre, max_combos)?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_inject_climax_stings" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let sfx_dir = Path::new(req_str(args, "sfx_dir")?);
+            let genre: DirectorGenre = opt_str(args, "genre")
+                .unwrap_or("hype-montage")
+                .parse()
+                .map_err(|e: String| anyhow!(e))?;
+            let max_stings = args
+                .get("max_stings")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(2);
+            let include_visual_fx = opt_bool(args, "include_visual_fx", true);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(inject_climax_stings(
+                    p,
+                    sfx_dir,
+                    genre,
+                    max_stings,
+                    include_visual_fx,
+                )?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_apply_speed_ramps" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let genre: DirectorGenre = opt_str(args, "genre")
+                .unwrap_or("hype-montage")
+                .parse()
+                .map_err(|e: String| anyhow!(e))?;
+            let max_ramps = args
+                .get("max_ramps")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(3);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(apply_choreographed_speed_ramps(p, genre, max_ramps))
             })?;
             Ok(serde_json::to_value(report)?)
         }
@@ -4120,6 +4162,34 @@ fn tool_definitions() -> Value {
                     "max_combos": { "type": "integer" }
                 },
                 "required": ["project", "sfx_dir"]
+            }
+        }),
+        json!({
+            "name": "timeline_inject_climax_stings",
+            "description": "1-click unified climax stings: locks BGM pre-hit breath dropout, Riser + Sub-Drop SFX, and optional restrained visual impact FX to the exact same climax cut frame (idempotent).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "sfx_dir": { "type": "string" },
+                    "genre": { "type": "string" },
+                    "max_stings": { "type": "integer" },
+                    "include_visual_fx": { "type": "boolean" }
+                },
+                "required": ["project", "sfx_dir"]
+            }
+        }),
+        json!({
+            "name": "timeline_apply_speed_ramps",
+            "description": "Apply idempotent duration-preserving exponential speed-ramp choreography onto eligible non-dialogue clips (>= 1.8s), keeping clip 0 steady and re-clamping trailing tracks/FadeOut.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "genre": { "type": "string" },
+                    "max_ramps": { "type": "integer" }
+                },
+                "required": ["project"]
             }
         }),
         json!({

@@ -24,13 +24,13 @@ use kumocut_render::{
     MockAsrBackend, OpenAiWhisperHttpBackend, ProviderRegistry, ReframeMode, RenderBackend,
     RenderOptions, TextEditOptions, ThumbnailLayout, TranscriptImportBackend, VoiceSynthOptions,
     WhisperCliBackend, align_cuts_to_speech, analyze_audio_energy_with_spacing,
-    analyze_media_library, analyze_video, apply_brand_kit, apply_dialogue_j_cuts,
-    apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions_with_l_cut,
-    apply_text_edits, apply_transcript_to_project, audit_audio, audit_audio_mix_balance,
-    audit_cut_continuity, audit_documentary, audit_retention_pacing, audit_subtitle_readability,
-    auto_balance_audio_mix, auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters,
-    auto_grade_project, auto_punch_in_project, auto_reframe_project,
-    auto_reframe_project_with_mode, auto_sfx_project, build_cold_open_hook,
+    analyze_media_library, analyze_video, apply_brand_kit, apply_choreographed_speed_ramps,
+    apply_dialogue_j_cuts, apply_edge_safe_blur_fill, apply_genre_cinema_look,
+    apply_smart_transitions_with_l_cut, apply_text_edits, apply_transcript_to_project, audit_audio,
+    audit_audio_mix_balance, audit_cut_continuity, audit_documentary, audit_retention_pacing,
+    audit_subtitle_readability, auto_balance_audio_mix, auto_cut_into_project,
+    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
+    auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project, build_cold_open_hook,
     build_editable_transcript, build_editable_transcript_from_subtitles,
     build_short_project_from_candidate, compare_media_shots, detect_available_hw_encoders,
     detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
@@ -39,14 +39,15 @@ use kumocut_render::{
     emphasize_subtitle_keywords, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
     export_animated_preview, export_documentary_bundle, export_multi_aspect,
     export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
-    generate_contact_sheet, generate_project_proxies, ingest_media, inject_music_breath_dropouts,
-    inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
-    plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_media_visual_profile,
-    probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
-    resolve_vector_overlay_collisions, select_best_clip_segment, snap_dialogue_cuts_to_silence,
-    snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover,
-    transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
+    generate_contact_sheet, generate_project_proxies, ingest_media, inject_climax_stings,
+    inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
+    match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
+    probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
+    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
+    render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
+    select_best_clip_segment, snap_dialogue_cuts_to_silence, snap_range_to_cuts,
+    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
+    try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1014,6 +1015,26 @@ enum TimelineCommands {
         genre: String,
         #[arg(long, default_value_t = 2)]
         max_combos: usize,
+    },
+    /// Unified 1-click climax stings ("高潮三联爆发": BGM breath + Riser + Sub-Drop + optional visual FX).
+    ClimaxStings {
+        project: PathBuf,
+        #[arg(long)]
+        sfx_dir: PathBuf,
+        #[arg(long, default_value = "hype-montage")]
+        genre: String,
+        #[arg(long, default_value_t = 2)]
+        max_stings: usize,
+        #[arg(long, default_value_t = false)]
+        no_visual_fx: bool,
+    },
+    /// Apply idempotent choreographed speed ramps onto eligible non-dialogue clips (>= 1.8s).
+    SpeedRamps {
+        project: PathBuf,
+        #[arg(long, default_value = "hype-montage")]
+        genre: String,
+        #[arg(long, default_value_t = 3)]
+        max_ramps: usize,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -3639,6 +3660,61 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                 &format!(
                     "Riser+SubDrop combos ({}): added={} skipped_existing={} sfx_dir={}",
                     report.genre, report.combos_added, report.skipped_existing, report.sfx_dir
+                ),
+            )
+        }
+        TimelineCommands::ClimaxStings {
+            project,
+            sfx_dir,
+            genre,
+            max_stings,
+            no_visual_fx,
+        } => {
+            let parsed_genre: DirectorGenre = genre.parse().map_err(|e: String| anyhow!(e))?;
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(inject_climax_stings(
+                    p,
+                    &sfx_dir,
+                    parsed_genre,
+                    max_stings,
+                    !no_visual_fx,
+                )?)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Climax stings ({}): added={} skipped_existing={} breath={} sfx={} fx={}",
+                    report.genre,
+                    report.stings_added,
+                    report.skipped_existing,
+                    report.breath_dropouts_added,
+                    report.sfx_combos_added,
+                    report.visual_fx_added
+                ),
+            )
+        }
+        TimelineCommands::SpeedRamps {
+            project,
+            genre,
+            max_ramps,
+        } => {
+            let parsed_genre: DirectorGenre = genre.parse().map_err(|e: String| anyhow!(e))?;
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(apply_choreographed_speed_ramps(p, parsed_genre, max_ramps))
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Speed ramps ({}): applied={} skipped_dialogue={} skipped_existing={} skipped_short={} dur={:.2}s->{:.2}s",
+                    report.genre,
+                    report.ramps_applied,
+                    report.skipped_dialogue,
+                    report.skipped_existing,
+                    report.skipped_too_short,
+                    report.total_duration_before_sec,
+                    report.total_duration_after_sec
                 ),
             )
         }
