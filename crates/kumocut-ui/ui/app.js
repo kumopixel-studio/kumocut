@@ -79,6 +79,8 @@
     btnClosingHero: document.getElementById("btn-closing-hero"),
     btnAuditTransitions: document.getElementById("btn-audit-transitions"),
     btnRebalanceTransitions: document.getElementById("btn-rebalance-transitions"),
+    btnAuditVisualPacing: document.getElementById("btn-audit-visual-pacing"),
+    btnOutroHold: document.getElementById("btn-outro-hold"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2628,6 +2630,45 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`转场色温与节制精修失败：${err}`, "error"); }
       finally { els.btnRebalanceTransitions.disabled = false; }
+    });
+
+    els.btnAuditVisualPacing?.addEventListener("click", async () => {
+      els.btnAuditVisualPacing.disabled = true;
+      showToast("正在体检同源跳切、超短闪镜与片尾急收…");
+      try {
+        const res = await rpc("audit_visual_pacing", "POST", "/audit/visual-pacing", {});
+        const r = res?.report || {};
+        const msg = `视觉节奏体检：${r.visual_pacing_score_0_100 ?? 0}/100 · 跳切 ${r.jump_cut_count ?? 0} · 急收尾 ${r.abrupt_outro ? "是" : "否"}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
+      } catch (err) { showToast(`镜头视觉跳切与节奏体检失败：${err}`, "error"); }
+      finally { els.btnAuditVisualPacing.disabled = false; }
+    });
+
+    els.btnOutroHold?.addEventListener("click", async () => {
+      els.btnOutroHold.disabled = true;
+      showToast("正在追加片尾呼吸留白并延展 BGM/黑场淡出…");
+      try {
+        const res = await rpc("outro_hold", "POST", "/director/outro-hold", {
+          extra_hold_sec: 0.6,
+          fade_sec: 1.1,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = r.applied
+          ? `片尾呼吸延展：+${r.hold_added_sec ?? 0}s (淡出 ${r.fade_out_sec ?? 0}s)`
+          : `片尾呼吸延展：已应用 (${r.reason ?? "ok"})`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`片尾黑场呼吸延展失败：${err}`, "error"); }
+      finally { els.btnOutroHold.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

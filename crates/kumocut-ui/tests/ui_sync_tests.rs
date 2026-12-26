@@ -4139,3 +4139,122 @@ fn ui_v2135_transition_harmony_and_rebalance_routes() {
     assert_eq!(tc2, 200, "{trep2}");
     assert_eq!(trep2["report"]["harmony_score_0_100"], 100, "{trep2}");
 }
+
+#[test]
+fn ui_v2139_visual_pacing_and_outro_hold_routes() {
+    let dir = TempDir::new().unwrap();
+    let blue_mp4 = dir.path().join("blue.mp4");
+    let warm_mp4 = dir.path().join("warm.mp4");
+    let vo_wav = dir.path().join("vo.wav");
+    for (p, color) in [(&blue_mp4, "0x1055D8"), (&warm_mp4, "0x7A421A")] {
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:size=640x360:rate=24:duration=6.0"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-y",
+                ])
+                .arg(p)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:d=6.0",
+                "-c:a",
+                "pcm_s16le",
+                "-y",
+            ])
+            .arg(&vo_wav)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let project_path = dir.path().join("v2139_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2139_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            blue_mp4.to_string_lossy().to_string(),
+            0.0,
+            3.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            warm_mp4.to_string_lossy().to_string(),
+            0.0,
+            3.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_audio_bed(kumocut_timeline::AudioBedParams {
+            source: vo_wav.to_string_lossy().to_string(),
+            kind: kumocut_timeline::AudioBedKind::Voiceover,
+            start_sec: 0.2,
+            end_sec: Some(6.0),
+            ..kumocut_timeline::AudioBedParams::default()
+        })
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let html = std::process::Command::new("curl")
+        .args(["-s", &format!("{base}/")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    assert!(html.contains("btn-audit-visual-pacing"));
+    assert!(html.contains("btn-outro-hold"));
+
+    let (vc1, vrep1) = http_request(&base, "POST", "/audit/visual-pacing", Some("{}"));
+    assert_eq!(vc1, 200, "{vrep1}");
+    assert_eq!(vrep1["report"]["abrupt_outro"], true, "{vrep1}");
+
+    let (hc1, hrep1) = http_request(
+        &base,
+        "POST",
+        "/director/outro-hold",
+        Some(&json!({ "extra_hold_sec": 0.6, "fade_sec": 1.1 }).to_string()),
+    );
+    assert_eq!(hc1, 200, "{hrep1}");
+    assert_eq!(hrep1["report"]["applied"], true, "{hrep1}");
+
+    let (hc2, hrep2) = http_request(&base, "POST", "/director/outro-hold", Some("{}"));
+    assert_eq!(hc2, 200, "{hrep2}");
+    assert_eq!(hrep2["report"]["applied"], false, "{hrep2}");
+
+    let (vc2, vrep2) = http_request(&base, "POST", "/audit/visual-pacing", Some("{}"));
+    assert_eq!(vc2, 200, "{vrep2}");
+    assert_eq!(vrep2["report"]["abrupt_outro"], false, "{vrep2}");
+    assert_eq!(vrep2["report"]["visual_pacing_score_0_100"], 100, "{vrep2}");
+}
