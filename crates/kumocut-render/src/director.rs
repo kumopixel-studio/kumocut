@@ -341,6 +341,15 @@ fn split_chinese_clauses(text: &str, max_chars: usize) -> Vec<String> {
     out
 }
 
+/// Splits a raw chapter string on ASCII/CJK commas, newlines, semicolons, or pipes.
+pub fn parse_chapter_list(raw: &str) -> Vec<String> {
+    raw.split([',', '，', '\n', '\r', ';', '；', '|'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
 /// Automatically plans, voices, sequences, packages, reframes, grades, and audits a complete
 /// multi-track `TimelineProject` tailored to `opts.genre`.
 pub fn director_auto_edit(
@@ -352,6 +361,11 @@ pub fn director_auto_edit(
         ));
     }
     fs::create_dir_all(&opts.work_dir)?;
+    let resolved_chapters: Vec<String> = opts
+        .chapters
+        .iter()
+        .flat_map(|s| parse_chapter_list(s))
+        .collect();
 
     let preset = opts.genre.recommended_preset();
     let mut project = TimelineProject::new_with_preset(&opts.project_name, preset);
@@ -430,11 +444,21 @@ pub fn director_auto_edit(
             .map_err(|e| RenderError::Timeline(e.to_string()))?;
     }
 
-    // 2. Determine target timeline duration
-    let target_dur = if let Some(td) = opts.target_duration_sec.filter(|&d| d > 1.0) {
+    // 2. Determine target timeline duration (clamp extreme VO-free dead tails)
+    let target_dur = if let Some(vd) = vo_dur_opt {
+        let max_outro = match opts.genre {
+            DirectorGenre::Documentary | DirectorGenre::Vlog | DirectorGenre::ExploreVlog => 4.2,
+            DirectorGenre::PodcastClip => 1.8,
+            _ => 2.8,
+        };
+        if let Some(td) = opts.target_duration_sec.filter(|&d| d > 1.0) {
+            let hard_cap = vo_start + vd + max_outro;
+            if td > hard_cap + 1.5 { hard_cap } else { td }
+        } else {
+            vo_start + vd + 1.5
+        }
+    } else if let Some(td) = opts.target_duration_sec.filter(|&d| d > 1.0) {
         td
-    } else if let Some(vd) = vo_dur_opt {
-        vo_start + vd + 1.5
     } else {
         match opts.genre {
             DirectorGenre::HypeMontage | DirectorGenre::Tvc => 28.0,
@@ -502,8 +526,17 @@ pub fn director_auto_edit(
         if !sentence_spans.is_empty() {
             let split_thresh = (base_shot_len * 2.2).max(5.0);
             for (si, (ss, se, txt)) in sentence_spans.iter().enumerate() {
-                let dur = se - ss;
-                if dur > split_thresh {
+                let clauses = crate::broll::split_text_into_semantic_clauses(txt, *ss, *se);
+                if clauses.len() >= 2 {
+                    for (ci, (cs, ce, ctxt)) in clauses.into_iter().enumerate() {
+                        beats.push(crate::broll::BrollBeatQuery {
+                            beat_id: format!("s{si}_c{ci}"),
+                            text: ctxt,
+                            start_sec: cs,
+                            end_sec: ce,
+                        });
+                    }
+                } else if se - ss > split_thresh {
                     let mid = (ss + se) * 0.5;
                     beats.push(crate::broll::BrollBeatQuery {
                         beat_id: format!("s{si}_a"),
@@ -616,10 +649,13 @@ pub fn director_auto_edit(
                 .map(|(_, info)| info.duration_sec)
                 .unwrap_or(prev.out_sec);
             let prev_len = (prev.out_sec - prev.in_sec).max(0.0);
-            let ext_rem = if opts.genre == DirectorGenre::HypeMontage {
-                slot_rem.min((5.0 - prev_len).max(0.0))
-            } else {
-                slot_rem
+            let ext_rem = match opts.genre {
+                DirectorGenre::HypeMontage => slot_rem.min((5.0 - prev_len).max(0.0)),
+                DirectorGenre::Documentary
+                | DirectorGenre::ExploreVlog
+                | DirectorGenre::Explainer
+                | DirectorGenre::PodcastClip => slot_rem.min((6.2 - prev_len).max(0.0)),
+                _ => slot_rem,
             };
             if max_d <= 0.25 {
                 prev.out_sec = ((prev.out_sec + ext_rem) * 100.0).round() / 100.0;
@@ -1421,8 +1457,8 @@ pub fn director_auto_edit(
         _ => "#F59E0B",
     };
 
-    if !opts.chapters.is_empty() && total_dur >= 6.0 {
-        let ch_count = opts.chapters.len();
+    if !resolved_chapters.is_empty() && total_dur >= 6.0 {
+        let ch_count = resolved_chapters.len();
         let ch_dur = ((total_dur - 1.6).max(3.0)) / ch_count as f64;
         let ch_y = if preset == ProjectPreset::ShortDrama9x16 {
             0.08
@@ -1462,7 +1498,7 @@ pub fn director_auto_edit(
                     0.5,
                     ch_y,
                     VectorOverlayKind::ChapterBar {
-                        chapters: opts.chapters.clone(),
+                        chapters: resolved_chapters.clone(),
                         active_index: ci,
                         accent_color: accent.to_string(),
                         theme: WeChatTheme::Dark,
@@ -1563,7 +1599,7 @@ pub fn director_auto_edit(
             .title
             .clone()
             .unwrap_or_else(|| opts.project_name.clone());
-        let loc_y = if !opts.chapters.is_empty() {
+        let loc_y = if !resolved_chapters.is_empty() {
             0.22
         } else {
             0.16
@@ -1583,7 +1619,7 @@ pub fn director_auto_edit(
                 accent_color: accent.to_string(),
             },
         );
-        if opts.chapters.is_empty() && total_dur >= 6.0 {
+        if resolved_chapters.is_empty() && total_dur >= 6.0 {
             let insp = project.inspect();
             let mut act_starts: Vec<f64> = Vec::new();
             let mut prev_src: Option<&str> = None;
@@ -2600,10 +2636,21 @@ pub fn director_master_finish(
                 ));
             }
         }
-        DirectorGenre::Explainer
-        | DirectorGenre::PodcastClip
-        | DirectorGenre::KnowledgeTalk
-        | DirectorGenre::Compare => {
+        DirectorGenre::PodcastClip => {
+            let vr = crate::social::spot_vector_sfx(project, sfx_dir, None, 0.8)?;
+            vector_sfx_added = vr.sfx_added;
+            if vector_sfx_added > 0 {
+                steps_applied.push(format!("spotted {vector_sfx_added} tactile vector SFX"));
+            }
+            let pr = crate::social::shape_pacing_curve(project, "wave")?;
+            pacing_clips_adjusted = pr.clips_adjusted;
+            if pacing_clips_adjusted > 0 {
+                steps_applied.push(format!(
+                    "shaped wave curve ({pacing_clips_adjusted} clip(s))"
+                ));
+            }
+        }
+        DirectorGenre::Explainer | DirectorGenre::KnowledgeTalk | DirectorGenre::Compare => {
             let vr = crate::social::spot_vector_sfx(project, sfx_dir, None, 0.8)?;
             vector_sfx_added = vr.sfx_added;
             if vector_sfx_added > 0 {
@@ -2644,6 +2691,24 @@ pub fn director_master_finish(
                     "applied {} smart transition(s)",
                     tr.transitions_added
                 ));
+            }
+            let pr_check = crate::audit::audit_retention_pacing(project, 4.5);
+            if pr_check.sfx_coverage_ratio == 0.0
+                && pr_check.jl_cut_ratio == 0.0
+                && project.video_track.len() >= 3
+            {
+                let before_sfx = project.sfx_track.len();
+                if let Ok(sfx_r) = crate::social::auto_sfx_project(project, sfx_dir, genre, 2)
+                    && sfx_r.added_count > 0
+                {
+                    for sfx in project.sfx_track.iter_mut().skip(before_sfx) {
+                        sfx.volume_db = sfx.volume_db.min(-17.0);
+                    }
+                    steps_applied.push(format!(
+                        "added {} gentle narrative cut SFX (-17 dB)",
+                        sfx_r.added_count
+                    ));
+                }
             }
         }
     }

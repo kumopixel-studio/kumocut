@@ -47,13 +47,15 @@ pub use autocut::{
 };
 pub use broll::{
     AspectExportItem, BrollBeatQuery, BrollCandidate, BrollMatchAssignment,
-    MultiAspectExportReport, export_multi_aspect, extract_bilingual_terms, match_broll_to_script,
+    MultiAspectExportReport, SyncBrollToVoReport, export_multi_aspect, extract_bilingual_terms,
+    match_broll_to_script, split_text_into_semantic_clauses, sync_broll_to_vo,
 };
 pub use director::{
     DirectorAutoEditOptions, DirectorAutoEditReport, DirectorGenre, DirectorMasterFinishReport,
     DirectorPolishReport, DirectorReviewPackReport, MediaLibraryEntry, MediaLibraryReport,
     SocialDeliveryPackReport, analyze_media_library, build_social_delivery_pack,
     director_auto_edit, director_master_finish, director_polish, director_review_pack,
+    parse_chapter_list,
 };
 pub use docu::{
     DocuAuditIssue, DocuAuditReport, DocuBundleReport, GapPlanReport, NarrationGap,
@@ -108,24 +110,24 @@ pub use shorts::{
 };
 pub use social::{
     AmbienceDuckClipItem, AmbienceDuckReport, AutoChapterItem, AutoChaptersReport,
-    AutoSfxPlacement, AutoSfxReport, BakedTextReport, ClimaxStingItem, ClimaxStingReport,
-    ColdOpenHookReport, CutSeamSmoothItem, CutSeamSmoothReport, DialogueCutSnapItem,
-    DialogueCutSnapReport, DialogueJCutItem, DialogueJCutReport, FramingBarsReport,
-    GifExportOptions, GifExportReport, MusicBreathDropItem, MusicBreathReport, OverlayCutSnapItem,
-    OverlayCutSnapReport, PacingCurveClipItem, PacingCurveReport, PatternInterruptItem,
-    PatternInterruptReport, RiserImpactComboItem, RiserImpactReport, SmartTransitionPlacement,
-    SmartTransitionReport, SpeechCutAdjustment, SpeechCutAlignReport, SpeedRampItem,
-    SpeedRampReport, StoryboardSheetReport, StoryboardShot, SubtitleEmphasisItem,
+    AutoSfxPlacement, AutoSfxReport, BakedTextReport, ChapterCardsReport, ClimaxStingItem,
+    ClimaxStingReport, ColdOpenHookReport, CutSeamSmoothItem, CutSeamSmoothReport,
+    DialogueCutSnapItem, DialogueCutSnapReport, DialogueJCutItem, DialogueJCutReport,
+    FramingBarsReport, GifExportOptions, GifExportReport, MusicBreathDropItem, MusicBreathReport,
+    OverlayCutSnapItem, OverlayCutSnapReport, PacingCurveClipItem, PacingCurveReport,
+    PatternInterruptItem, PatternInterruptReport, RiserImpactComboItem, RiserImpactReport,
+    SmartTransitionPlacement, SmartTransitionReport, SpeechCutAdjustment, SpeechCutAlignReport,
+    SpeedRampItem, SpeedRampReport, StoryboardSheetReport, StoryboardShot, SubtitleEmphasisItem,
     SubtitleEmphasisReport, SubtitlePolishItem, SubtitlePolishReport, VectorSfxItem,
     VectorSfxReport, VisualProfileReport, align_cuts_to_speech, apply_choreographed_speed_ramps,
     apply_dialogue_j_cuts, apply_smart_transitions, apply_smart_transitions_with_l_cut,
-    auto_generate_chapters, auto_sfx_project, build_cold_open_hook, detect_framing_bars,
-    detect_media_baked_text, duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords,
-    export_animated_preview, export_project_storyboard, export_project_storyboard_with_cover,
-    inject_climax_stings, inject_music_breath_dropouts, inject_pattern_interrupts,
-    inject_riser_impact_combos, polish_subtitles, probe_media_visual_profile, shape_pacing_curve,
-    smooth_cut_luminance_seams, snap_dialogue_cuts_to_silence, snap_overlays_to_cuts,
-    spot_vector_sfx,
+    auto_generate_chapters, auto_sfx_project, build_chapter_cards, build_cold_open_hook,
+    detect_framing_bars, detect_media_baked_text, duck_clip_ambience_for_voiceover,
+    emphasize_subtitle_keywords, export_animated_preview, export_project_storyboard,
+    export_project_storyboard_with_cover, inject_climax_stings, inject_music_breath_dropouts,
+    inject_pattern_interrupts, inject_riser_impact_combos, polish_subtitles,
+    probe_media_visual_profile, shape_pacing_curve, smooth_cut_luminance_seams,
+    snap_dialogue_cuts_to_silence, snap_overlays_to_cuts, spot_vector_sfx,
 };
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};
 pub use text_edit::{

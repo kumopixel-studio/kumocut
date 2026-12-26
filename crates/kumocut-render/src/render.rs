@@ -463,18 +463,14 @@ fn render_project_ffmpeg(
     }
 
     // 5b. Subtle lower-third gradient scrim behind graded bottom subtitles for bright road/foam/sky legibility
-    let needs_cinema_scrim = project.cinema.is_some()
-        && project.subtitle_track.iter().any(|s| {
-            matches!(
-                s.style,
-                SubtitleStyle::Cinema | SubtitleStyle::Default | SubtitleStyle::Punch
-            ) && matches!(
-                s.position,
-                SubtitlePosition::Bottom
-                    | SubtitlePosition::BottomLeft
-                    | SubtitlePosition::BottomRight
-            )
-        });
+    let needs_cinema_scrim = project.subtitle_track.iter().any(|s| {
+        matches!(
+            s.position,
+            SubtitlePosition::Bottom | SubtitlePosition::BottomLeft | SubtitlePosition::BottomRight
+        ) && (s.style == SubtitleStyle::Cinema
+            || (project.cinema.is_some()
+                && matches!(s.style, SubtitleStyle::Default | SubtitleStyle::Punch)))
+    });
     let scrim_input = if needs_cinema_scrim {
         let is_vert = h > w;
         let scrim_frac = if is_vert { 0.30 } else { 0.24 };
@@ -527,12 +523,17 @@ fn render_project_ffmpeg(
                     continue;
                 }
                 let cov = (0.5 - sdf).clamp(0.0, 1.0);
-                let (mut rr, mut gg, mut bb, mut aa) = (11.0_f64, 14.0_f64, 20.0_f64, 54.0 * cov);
-                if sdf >= -1.2 {
+                let (mut rr, mut gg, mut bb, mut aa) = (10.0_f64, 13.0_f64, 20.0_f64, 82.0 * cov);
+                if sdf >= -1.4 {
                     rr = 255.0;
                     gg = 255.0;
                     bb = 255.0;
-                    aa = (28.0 * cov).max(aa * 0.65);
+                    aa = (86.0 * cov).max(aa * 0.80);
+                } else if py == 1 && (px as f64) >= radius && (px as f64) + radius < vw as f64 {
+                    rr = 255.0;
+                    gg = 255.0;
+                    bb = 255.0;
+                    aa = 44.0;
                 } else if py + 2 == vh && (px as f64) >= radius && (px as f64) + radius < vw as f64
                 {
                     rr = 255.0;

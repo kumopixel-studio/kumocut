@@ -1,12 +1,13 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use kumocut_timeline::{ProjectPreset, TimelineProject};
 
 use crate::ffmpeg::RenderError;
+use crate::probe::probe_media;
 use crate::reframe::auto_reframe_project;
 use crate::render::{RenderOptions, render_project};
 
@@ -61,14 +62,34 @@ const BILINGUAL_CONCEPTS: &[(&str, &[&str])] = &[
         "concept_train",
         &[
             "train", "rail", "yamanote", "subway", "metro", "station", "列车", "火车", "铁道",
-            "地铁", "山手", "电车", "车厢",
+            "地铁", "山手", "电车", "车厢", "高架", "铁轨", "站台",
         ],
     ),
     (
         "concept_ocean",
         &[
-            "ocean", "wave", "waves", "sea", "coast", "surf", "beach", "kalaloch", "tide", "海浪",
-            "大海", "海洋", "海岸", "浪花", "海风", "潮汐", "巨浪",
+            "ocean",
+            "wave",
+            "waves",
+            "sea",
+            "coast",
+            "surf",
+            "beach",
+            "kalaloch",
+            "tide",
+            "海浪",
+            "大海",
+            "海洋",
+            "海岸",
+            "浪花",
+            "海风",
+            "潮汐",
+            "巨浪",
+            "礁石",
+            "涨潮",
+            "退潮",
+            "太平洋",
+            "海边",
         ],
     ),
     (
@@ -116,6 +137,10 @@ const BILINGUAL_CONCEPTS: &[(&str, &[&str])] = &[
             "观众",
             "出发",
             "热潮",
+            "鼓点",
+            "节奏",
+            "夜市",
+            "街头",
         ],
     ),
     (
@@ -397,4 +422,353 @@ pub fn export_multi_aspect(
     }
 
     Ok(MultiAspectExportReport { base_name, exports })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SyncBrollToVoReport {
+    pub clauses_analyzed: usize,
+    pub clips_realigned: usize,
+    pub distinct_sources_used: usize,
+    pub matched_sources: Vec<String>,
+}
+
+/// Splits a spoken sentence or multi-scene CJK/English caption into meaningful semantic clauses
+/// and allocates proportional `[start_sec, end_sec]` timestamps across `[start_sec, end_sec]`.
+pub fn split_text_into_semantic_clauses(
+    text: &str,
+    start_sec: f64,
+    end_sec: f64,
+) -> Vec<(f64, f64, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let span = (end_sec - start_sec).max(0.2);
+    let raw_parts: Vec<String> = trimmed
+        .split(['，', '、', '；', ',', ';', '。', '！', '？', '!', '?', '.'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .collect();
+    if raw_parts.len() <= 1 {
+        return vec![(start_sec, start_sec + span, trimmed.to_string())];
+    }
+
+    // Merge tiny < 4-char fragments into a neighbor so clauses keep strong semantic context.
+    let mut merged: Vec<String> = Vec::with_capacity(raw_parts.len());
+    let mut pending_short: Option<String> = None;
+    for part in raw_parts {
+        if let Some(prev) = pending_short.take() {
+            let combined = format!("{prev} {part}");
+            if combined.chars().count() < 4 {
+                pending_short = Some(combined);
+            } else {
+                merged.push(combined);
+            }
+        } else if part.chars().count() < 4 {
+            if let Some(last) = merged.last_mut() {
+                last.push(' ');
+                last.push_str(&part);
+            } else {
+                pending_short = Some(part);
+            }
+        } else {
+            merged.push(part);
+        }
+    }
+    if let Some(rem) = pending_short {
+        if let Some(last) = merged.last_mut() {
+            last.push(' ');
+            last.push_str(&rem);
+        } else {
+            merged.push(rem);
+        }
+    }
+
+    let weights: Vec<f64> = merged
+        .iter()
+        .map(|s| s.chars().count().max(1) as f64)
+        .collect();
+    let total_w: f64 = weights.iter().sum::<f64>().max(1.0);
+    let count = merged.len();
+    let mut cur = start_sec;
+    let mut out = Vec::with_capacity(count);
+    for (i, (clause, w)) in merged.into_iter().zip(weights).enumerate() {
+        let next = if i + 1 == count {
+            start_sec + span
+        } else {
+            (cur + span * (w / total_w)).min(start_sec + span)
+        };
+        out.push((cur, next.max(cur + 0.05), clause));
+        cur = next;
+    }
+    out
+}
+
+/// Re-aligns video clip sources to spoken VO/subtitle semantic clauses (idempotent).
+///
+/// Builds the candidate pool from existing unique project sources plus any extra
+/// `candidate_paths`, scores overlapping clauses per clip, and swaps mismatched clips to the
+/// best matching source using a safe non-overlapping time window clamped to source duration.
+pub fn sync_broll_to_vo(
+    project: &mut TimelineProject,
+    candidate_paths: &[PathBuf],
+    descriptions: &[String],
+) -> Result<SyncBrollToVoReport, RenderError> {
+    if project.video_track.is_empty() {
+        return Ok(SyncBrollToVoReport {
+            clauses_analyzed: 0,
+            clips_realigned: 0,
+            distinct_sources_used: 0,
+            matched_sources: Vec::new(),
+        });
+    }
+
+    // 1. Gather unique candidate sources + durations
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut cand_paths_vec: Vec<(String, String)> = Vec::new();
+    for clip in &project.video_track {
+        if seen.insert(clip.source.clone()) {
+            cand_paths_vec.push((clip.source.clone(), String::new()));
+        }
+    }
+    for (i, p) in candidate_paths.iter().enumerate() {
+        let s = p.to_string_lossy().to_string();
+        let desc = descriptions.get(i).cloned().unwrap_or_default();
+        if let Some(pos) = cand_paths_vec
+            .iter()
+            .position(|(existing, _)| *existing == s)
+        {
+            if !desc.is_empty() {
+                cand_paths_vec[pos].1 = desc;
+            }
+        } else if seen.insert(s.clone()) {
+            cand_paths_vec.push((s, desc));
+        }
+    }
+
+    let mut candidates = Vec::with_capacity(cand_paths_vec.len());
+    let mut cand_durations: HashMap<String, f64> = HashMap::new();
+    for (idx, (src, desc)) in cand_paths_vec.into_iter().enumerate() {
+        let dur = probe_media(Path::new(&src))
+            .map(|info| info.duration_sec)
+            .unwrap_or_else(|_| {
+                project
+                    .video_track
+                    .iter()
+                    .filter(|c| c.source == src)
+                    .map(|c| c.out_sec)
+                    .fold(0.0_f64, f64::max)
+            });
+        cand_durations.insert(src.clone(), dur.max(0.1));
+        candidates.push(BrollCandidate {
+            id: idx.to_string(),
+            path: src,
+            description: desc,
+            tags: Vec::new(),
+            duration_sec: dur.max(0.1),
+        });
+    }
+
+    if candidates.len() < 2 {
+        let matched: Vec<String> = project
+            .video_track
+            .iter()
+            .map(|c| c.source.clone())
+            .collect();
+        return Ok(SyncBrollToVoReport {
+            clauses_analyzed: 0,
+            clips_realigned: 0,
+            distinct_sources_used: 1,
+            matched_sources: matched,
+        });
+    }
+
+    // 2. Build semantic clauses from subtitles (fallback to markers if empty)
+    let mut clauses: Vec<(f64, f64, String)> = Vec::new();
+    if !project.subtitle_track.is_empty() {
+        for sub in &project.subtitle_track {
+            clauses.extend(split_text_into_semantic_clauses(
+                &sub.text,
+                sub.start_sec,
+                sub.end_sec,
+            ));
+        }
+    } else if !project.markers.is_empty() {
+        let total = project.total_duration_sec().max(0.5);
+        for (i, mk) in project.markers.iter().enumerate() {
+            let st = mk.time_sec;
+            let en = project
+                .markers
+                .get(i + 1)
+                .map(|m| m.time_sec)
+                .unwrap_or(total)
+                .max(st + 0.25);
+            clauses.extend(split_text_into_semantic_clauses(&mk.label, st, en));
+        }
+    }
+    let clauses_analyzed = clauses.len();
+    if clauses_analyzed == 0 {
+        let uniq: BTreeSet<&str> = project
+            .video_track
+            .iter()
+            .map(|c| c.source.as_str())
+            .collect();
+        let matched: Vec<String> = project
+            .video_track
+            .iter()
+            .map(|c| c.source.clone())
+            .collect();
+        return Ok(SyncBrollToVoReport {
+            clauses_analyzed: 0,
+            clips_realigned: 0,
+            distinct_sources_used: uniq.len(),
+            matched_sources: matched,
+        });
+    }
+
+    let cand_terms: Vec<BTreeSet<String>> = candidates
+        .iter()
+        .map(|c| {
+            let stem = Path::new(&c.path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("");
+            let mut ts = extract_bilingual_terms(&c.description);
+            ts.extend(extract_bilingual_terms(stem));
+            for t in &c.tags {
+                ts.extend(extract_bilingual_terms(t));
+            }
+            ts
+        })
+        .collect();
+
+    let clip_spans: Vec<(f64, f64)> = project
+        .inspect()
+        .video_clips
+        .iter()
+        .map(|c| (c.timeline_start_sec, c.timeline_end_sec))
+        .collect();
+
+    let mut used_windows: HashMap<String, Vec<(f64, f64)>> = HashMap::new();
+    let mut prev_src: Option<String> = None;
+    let mut clips_realigned = 0_usize;
+
+    for (i, clip) in project.video_track.iter_mut().enumerate() {
+        let (cs, ce) = clip_spans
+            .get(i)
+            .copied()
+            .unwrap_or((0.0, clip.duration_sec()));
+        let joined: String = clauses
+            .iter()
+            .filter(|(s, e, _)| *e > cs + 0.05 && *s < ce - 0.05)
+            .map(|(_, _, t)| t.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let clip_text = if !joined.is_empty() {
+            joined
+        } else {
+            let mid = (cs + ce) * 0.5;
+            clauses
+                .iter()
+                .min_by(|a, b| {
+                    let da = ((a.0 + a.1) * 0.5 - mid).abs();
+                    let db = ((b.0 + b.1) * 0.5 - mid).abs();
+                    da.total_cmp(&db)
+                })
+                .map(|(_, _, t)| t.clone())
+                .unwrap_or_default()
+        };
+
+        let beat_terms = extract_bilingual_terms(&clip_text);
+        let norm = (beat_terms.len().max(1) as f64).sqrt();
+        let mut ranked: Vec<(usize, f64)> = candidates
+            .iter()
+            .enumerate()
+            .map(|(ci, _)| {
+                let raw = beat_terms
+                    .iter()
+                    .filter(|term| cand_terms[ci].contains(*term))
+                    .count() as f64;
+                (ci, raw / norm)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let pos_matches: Vec<(usize, f64)> =
+            ranked.into_iter().filter(|(_, sc)| *sc > 0.0).collect();
+        if let Some((best_ci, best_sc)) = pos_matches.first().copied() {
+            // Avoid consecutive duplicate source only when another candidate has a comparable positive match
+            let chosen_ci = if prev_src.as_deref() == Some(candidates[best_ci].path.as_str())
+                && let Some((alt_ci, _)) = pos_matches.iter().copied().find(|(ci, sc)| {
+                    candidates[*ci].path != candidates[best_ci].path && *sc >= best_sc * 0.55
+                }) {
+                alt_ci
+            } else {
+                best_ci
+            };
+            let target_src = &candidates[chosen_ci].path;
+            if clip.source != *target_src {
+                let target_len = (clip.out_sec - clip.in_sec).max(0.5);
+                let src_dur = cand_durations
+                    .get(target_src)
+                    .copied()
+                    .unwrap_or(target_len);
+                let eff_len = target_len.min((src_dur - 0.1).max(0.3));
+                let windows = used_windows.entry(target_src.clone()).or_default();
+                let mut chosen_in = (src_dur * 0.15).min((src_dur - eff_len).max(0.0));
+                // Try non-overlapping start positions if this source was already used
+                let step = (eff_len * 0.5).max(0.5);
+                let mut cand_in = chosen_in;
+                let mut attempts = 0_usize;
+                while attempts < 24 && cand_in + eff_len <= src_dur + 0.01 {
+                    let overlaps = windows
+                        .iter()
+                        .any(|&(ws, we)| cand_in < we - 0.1 && ws < cand_in + eff_len - 0.1);
+                    if !overlaps {
+                        chosen_in = cand_in;
+                        break;
+                    }
+                    cand_in = (cand_in + step) % (src_dur - eff_len + 0.01).max(0.1);
+                    attempts += 1;
+                }
+                let chosen_out = ((chosen_in + eff_len).min(src_dur) * 100.0).round() / 100.0;
+                let chosen_in =
+                    (chosen_in.max(0.0).min((chosen_out - 0.25).max(0.0)) * 100.0).round() / 100.0;
+                clip.source = target_src.clone();
+                clip.in_sec = chosen_in;
+                clip.out_sec = chosen_out;
+                clips_realigned += 1;
+            }
+        }
+
+        used_windows
+            .entry(clip.source.clone())
+            .or_default()
+            .push((clip.in_sec, clip.out_sec));
+        prev_src = Some(clip.source.clone());
+    }
+
+    let uniq: BTreeSet<&str> = project
+        .video_track
+        .iter()
+        .map(|c| c.source.as_str())
+        .collect();
+    let matched_sources: Vec<String> = project
+        .video_track
+        .iter()
+        .map(|c| {
+            Path::new(&c.source)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&c.source)
+                .to_string()
+        })
+        .collect();
+    Ok(SyncBrollToVoReport {
+        clauses_analyzed,
+        clips_realigned,
+        distinct_sources_used: uniq.len(),
+        matched_sources,
+    })
 }

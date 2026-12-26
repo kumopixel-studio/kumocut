@@ -2008,7 +2008,12 @@ fn render_chapter_bar(
     };
 
     let n = chapters.len().max(1);
-    let bar_w = (canvas_w as f32 * 0.88).max(240.0);
+    let width_frac = match n {
+        1 => 0.34,
+        2 => 0.56,
+        _ => 0.84,
+    };
+    let bar_w = (canvas_w as f32 * width_frac).max(220.0);
     let bar_h = (52.0 * s).max(24.0);
     let pad = 6.0 * s;
     let margin = (10.0 * s).ceil().max(4.0);

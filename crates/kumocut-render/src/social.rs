@@ -4736,3 +4736,172 @@ pub fn smooth_cut_luminance_seams(
         items,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChapterCardsReport {
+    pub chapters: Vec<String>,
+    pub chapter_bars_written: usize,
+    pub markers_synced: usize,
+    pub progress_bar_added: bool,
+}
+
+/// Idempotently builds flush cut-aligned stepping `ChapterBar` overlays (`active_index = 0..N-1`),
+/// syncs timeline markers for `export_chapters_text`, and optionally attaches a bottom
+/// `ProgressTracker`. Supports multi-delimiter chapter lists (`","`, `"，"`, `"\n"`, `";"`, `"；"`, `"|"`).
+pub fn build_chapter_cards(
+    project: &mut TimelineProject,
+    chapters_raw: Option<&str>,
+    include_progress_bar: bool,
+    accent_color: Option<&str>,
+) -> Result<ChapterCardsReport, RenderError> {
+    let total_dur = project.total_duration_sec();
+    if total_dur < 1.5 {
+        return Ok(ChapterCardsReport {
+            chapters: Vec::new(),
+            chapter_bars_written: 0,
+            markers_synced: 0,
+            progress_bar_added: false,
+        });
+    }
+
+    let parsed = chapters_raw
+        .map(crate::director::parse_chapter_list)
+        .unwrap_or_default();
+    let chapters: Vec<String> = if !parsed.is_empty() {
+        parsed
+    } else {
+        let from_markers: Vec<String> = project
+            .markers
+            .iter()
+            .map(|m| m.label.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(6)
+            .collect();
+        if from_markers.len() >= 2 {
+            from_markers
+        } else {
+            let insp = project.inspect();
+            let mut distinct_acts = 0_usize;
+            let mut prev_src: Option<&str> = None;
+            for c in &insp.video_clips {
+                if prev_src != Some(c.source.as_str()) {
+                    distinct_acts += 1;
+                    prev_src = Some(c.source.as_str());
+                }
+            }
+            let n = distinct_acts.clamp(2, 6);
+            (1..=n).map(|i| format!("第{i}幕")).collect()
+        }
+    };
+
+    let ch_count = chapters.len();
+    let accent = accent_color
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("#D6A35D")
+        .to_string();
+    let is_portrait = project.canvas.height > project.canvas.width;
+    let ch_y = if is_portrait { 0.08 } else { 0.06 };
+
+    // Remove existing ChapterBar & ProgressTracker overlays for strict idempotency
+    project.vector_overlays.retain(|v| {
+        !matches!(
+            v.kind,
+            VectorOverlayKind::ChapterBar { .. } | VectorOverlayKind::ProgressTracker { .. }
+        )
+    });
+
+    let cut_bounds: Vec<f64> = project
+        .inspect()
+        .video_clips
+        .iter()
+        .map(|c| c.timeline_end_sec)
+        .collect();
+    let ch_dur = ((total_dur - 1.2).max(1.5)) / ch_count as f64;
+    let mut bounds = Vec::with_capacity(ch_count + 1);
+    bounds.push(0.20_f64.min(total_dur * 0.1));
+    for ci in 1..ch_count {
+        let raw_t = (bounds[0] + ci as f64 * ch_dur).min(total_dur - 0.6);
+        let prev_t = *bounds.last().unwrap_or(&0.20);
+        let snapped = cut_bounds
+            .iter()
+            .copied()
+            .filter(|&ct| (ct - raw_t).abs() <= 2.5 && ct > prev_t + 0.8 && ct < total_dur - 0.6)
+            .min_by(|a, b| (a - raw_t).abs().total_cmp(&(b - raw_t).abs()))
+            .unwrap_or(raw_t);
+        bounds.push(snapped.max(prev_t + 0.4));
+    }
+    bounds.push((total_dur - 0.3).max(bounds.last().copied().unwrap_or(0.20) + 0.4));
+
+    let mut chapter_bars_written = 0_usize;
+    let mut markers_synced = 0_usize;
+    project
+        .markers
+        .retain(|m| !m.author.eq_ignore_ascii_case("auto-chapter"));
+    for ci in 0..ch_count {
+        let s = (bounds[ci].min(total_dur - 0.4) * 100.0).round() / 100.0;
+        let e = (bounds[ci + 1].min(total_dur - 0.25) * 100.0).round() / 100.0;
+        if e > s + 0.35
+            && project
+                .add_vector_overlay(
+                    s,
+                    e,
+                    0.5,
+                    ch_y,
+                    VectorOverlayKind::ChapterBar {
+                        chapters: chapters.clone(),
+                        active_index: ci,
+                        accent_color: accent.clone(),
+                        theme: WeChatTheme::Dark,
+                    },
+                )
+                .is_ok()
+        {
+            chapter_bars_written += 1;
+        }
+        let mk_t = if ci == 0 { 0.0 } else { s };
+        let already = project
+            .markers
+            .iter()
+            .any(|m| (m.time_sec - mk_t).abs() < 0.3 && m.label.trim() == chapters[ci].trim());
+        if !already
+            && project
+                .add_marker(
+                    mk_t,
+                    chapters[ci].clone(),
+                    Some(accent.clone()),
+                    "auto-chapter",
+                    None,
+                )
+                .is_ok()
+        {
+            markers_synced += 1;
+        }
+    }
+
+    let mut progress_bar_added = false;
+    if include_progress_bar
+        && project
+            .add_vector_overlay(
+                0.0,
+                total_dur,
+                0.5,
+                if is_portrait { 0.96 } else { 0.97 },
+                VectorOverlayKind::ProgressTracker {
+                    total_duration_sec: total_dur,
+                    label: None,
+                    accent_color: accent,
+                    position_top: false,
+                },
+            )
+            .is_ok()
+    {
+        progress_bar_added = true;
+    }
+
+    Ok(ChapterCardsReport {
+        chapters,
+        chapter_bars_written,
+        markers_synced,
+        progress_bar_added,
+    })
+}

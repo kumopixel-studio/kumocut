@@ -1402,19 +1402,16 @@ pub fn audit_subtitle_readability(
         let x_start = ((fw as f64 * rx0).floor() as u32).min(fw.saturating_sub(1));
         let x_end = ((fw as f64 * rx1).ceil() as u32).clamp(x_start + 1, fw);
 
-        let has_bottom_scrim = project.cinema.is_some()
-            && matches!(
-                sub.style,
-                kumocut_timeline::SubtitleStyle::Cinema
-                    | kumocut_timeline::SubtitleStyle::Default
-                    | kumocut_timeline::SubtitleStyle::Punch
-            )
-            && matches!(
-                sub.position,
-                SubtitlePosition::Bottom
-                    | SubtitlePosition::BottomLeft
-                    | SubtitlePosition::BottomRight
-            );
+        let has_bottom_scrim = matches!(
+            sub.position,
+            SubtitlePosition::Bottom | SubtitlePosition::BottomLeft | SubtitlePosition::BottomRight
+        ) && (sub.style == kumocut_timeline::SubtitleStyle::Cinema
+            || (project.cinema.is_some()
+                && matches!(
+                    sub.style,
+                    kumocut_timeline::SubtitleStyle::Default
+                        | kumocut_timeline::SubtitleStyle::Punch
+                )));
         let scrim_frac = if is_vertical { 0.30_f64 } else { 0.24_f64 };
         let scrim_y0 = fh as f64 * (1.0 - scrim_frac);
         let scrim_span = (fh as f64 * scrim_frac).max(1.0);

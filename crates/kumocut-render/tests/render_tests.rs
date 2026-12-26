@@ -9723,3 +9723,168 @@ fn v2105_cut_seams_social_delivery_pack_and_rain_onset() {
         rp.subtitle_track[0]
     );
 }
+
+#[test]
+fn v2109_clause_broll_chapter_cards_podcast_restraint_and_docu_grade_s() {
+    use kumocut_render::{
+        DirectorAutoEditOptions, DirectorGenre, build_chapter_cards, director_auto_edit,
+        director_master_finish, parse_chapter_list, split_text_into_semantic_clauses,
+        sync_broll_to_vo,
+    };
+
+    // 1. Multi-delimiter chapter parsing
+    let chs = parse_chapter_list("抵达东京\n海岸停留；发射场落幕,尾声");
+    assert_eq!(
+        chs,
+        vec!["抵达东京", "海岸停留", "发射场落幕", "尾声"],
+        "{chs:?}"
+    );
+
+    // 2. Clause-level CJK semantic splitting + sync_broll_to_vo (idempotent)
+    let clauses = split_text_into_semantic_clauses(
+        "早上抵达东京山手线，午后听着海岸线涨潮，最后在人群与鼓点里收尾。",
+        0.0,
+        9.0,
+    );
+    assert_eq!(clauses.len(), 3, "{clauses:?}");
+    assert!(clauses[0].2.contains("东京"), "{clauses:?}");
+    assert!(clauses[1].2.contains("海岸"), "{clauses:?}");
+    assert!(clauses[2].2.contains("人群"), "{clauses:?}");
+
+    let tmp = TempDir::new().unwrap();
+    let train_mp4 = tmp.path().join("tokyo_yamanote.mp4");
+    let ocean_mp4 = tmp.path().join("ocean_waves.mp4");
+    let crowd_mp4 = tmp.path().join("carnival_crowd.mp4");
+    for (p, col) in [
+        (&train_mp4, "0x336699"),
+        (&ocean_mp4, "0x114466"),
+        (&crowd_mp4, "0x993333"),
+    ] {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={col}:size=320x180:rate=24:duration=5.0"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    }
+    let mut bp = TimelineProject::new_with_preset("v2109_broll", ProjectPreset::Landscape16x9);
+    // Intentionally scrambled video order: ocean -> crowd -> train
+    for p in [&ocean_mp4, &crowd_mp4, &train_mp4] {
+        bp.add_video_clip(
+            p.to_string_lossy().to_string(),
+            0.0,
+            3.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    }
+    bp.add_subtitle(
+        0.0,
+        3.0,
+        "清晨抵达东京山手线",
+        kumocut_timeline::SubtitleStyle::Cinema,
+        kumocut_timeline::SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    bp.add_subtitle(
+        3.0,
+        6.0,
+        "午后听着海岸线涨潮",
+        kumocut_timeline::SubtitleStyle::Cinema,
+        kumocut_timeline::SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    bp.add_subtitle(
+        6.0,
+        9.0,
+        "最后在人群与鼓点里收尾",
+        kumocut_timeline::SubtitleStyle::Cinema,
+        kumocut_timeline::SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    let r1 = sync_broll_to_vo(&mut bp, &[], &[]).unwrap();
+    assert_eq!(r1.clauses_analyzed, 3, "{r1:?}");
+    assert!(r1.clips_realigned >= 2, "{r1:?}");
+    assert!(bp.video_track[0].source.contains("tokyo"), "{bp:?}");
+    assert!(bp.video_track[1].source.contains("ocean"), "{bp:?}");
+    assert!(bp.video_track[2].source.contains("crowd"), "{bp:?}");
+    let r2 = sync_broll_to_vo(&mut bp, &[], &[]).unwrap();
+    assert_eq!(r2.clips_realigned, 0, "must be idempotent: {r2:?}");
+
+    // 3. build_chapter_cards writes 3 stepping ChapterBars + ProgressTracker + markers (idempotent)
+    let cr1 =
+        build_chapter_cards(&mut bp, Some("抵达东京\n海岸停留；狂欢落幕"), true, None).unwrap();
+    assert_eq!(cr1.chapter_bars_written, 3, "{cr1:?}");
+    assert!(cr1.progress_bar_added, "{cr1:?}");
+    assert_eq!(cr1.markers_synced, 3, "{cr1:?}");
+    let active_idxs: Vec<usize> = bp
+        .vector_overlays
+        .iter()
+        .filter_map(|v| match v.kind {
+            kumocut_timeline::VectorOverlayKind::ChapterBar { active_index, .. } => {
+                Some(active_index)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(active_idxs, vec![0, 1, 2], "{active_idxs:?}");
+    let cr2 = build_chapter_cards(&mut bp, Some("抵达东京,海岸停留,狂欢落幕"), true, None).unwrap();
+    assert_eq!(cr2.chapter_bars_written, 3, "{cr2:?}");
+    assert_eq!(
+        bp.vector_overlays
+            .iter()
+            .filter(|v| matches!(
+                v.kind,
+                kumocut_timeline::VectorOverlayKind::ChapterBar { .. }
+            ))
+            .count(),
+        3
+    );
+
+    // 4. PodcastClip climax-sting restraint & Documentary pacing=100 in director_master_finish
+    let sfx_dir = tmp.path().join("sfx");
+    let mut pod_p = bp.clone();
+    let pod_mf = director_master_finish(&mut pod_p, DirectorGenre::PodcastClip, &sfx_dir).unwrap();
+    assert_eq!(pod_mf.climax_stings_added, 0, "{pod_mf:?}");
+
+    let mut doc_p = bp.clone();
+    let doc_mf = director_master_finish(&mut doc_p, DirectorGenre::Documentary, &sfx_dir).unwrap();
+    assert_eq!(doc_mf.after_pacing_score, 100, "{doc_mf:?}");
+
+    // 5. VO-driven target_duration dead-tail clamping in director_auto_edit
+    let (clamped_p, clamped_rep) = director_auto_edit(&DirectorAutoEditOptions {
+        project_name: "v2109_clamp".to_string(),
+        genre: DirectorGenre::PodcastClip,
+        media_paths: vec![train_mp4.clone(), ocean_mp4.clone()],
+        media_descriptions: Vec::new(),
+        voice_text: Some("短句测试一下尾音收束。".to_string()),
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: None,
+        subtitle_author: None,
+        chapters: Vec::new(),
+        quote_highlight: None,
+        target_duration_sec: Some(25.0),
+        work_dir: tmp.path().join("vo_clamp"),
+        allow_offline_tts: true,
+    })
+    .unwrap();
+    let vo_d = clamped_rep.vo_duration_sec.unwrap_or(0.0);
+    assert!(
+        clamped_p.total_duration_sec() <= 0.35 + vo_d + 3.5,
+        "expected clamped duration near VO ({vo_d:.2}s), got {:.2}s",
+        clamped_p.total_duration_sec()
+    );
+}
