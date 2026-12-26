@@ -35,6 +35,7 @@
     dirVoicePreset: document.getElementById("dir-voice-preset"),
     btnDirEnhance: document.getElementById("btn-dir-enhance"),
     btnDirRemix: document.getElementById("btn-dir-remix"),
+    btnAutoSfx: document.getElementById("btn-auto-sfx"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -434,6 +435,7 @@
     if (activeVideoKey !== clip.id + "|" + wantUrl) {
       activeVideoKey = clip.id + "|" + wantUrl;
       els.liveVideo.src = wantUrl;
+      els.liveVideo.load();
     }
     const spd = Number(clip.speed) > 0 ? Number(clip.speed) : 1.0;
     const localT = Math.max(clip.in_sec, Math.min(clip.out_sec, clip.in_sec + (t - clip.timeline_start_sec) * spd));
@@ -661,11 +663,20 @@
       });
       els.laneText.appendChild(b);
     }
-    for (const vec of ins.vector_overlays || []) {
+    const vecRowEnds = [];
+    const vecSorted = [...(ins.vector_overlays || [])].sort((a, b) => a.start_sec - b.start_sec);
+    for (const vec of vecSorted) {
+      let row = vecRowEnds.findIndex((endT) => endT <= vec.start_sec + 0.05);
+      if (row < 0) row = Math.min(vecRowEnds.length, 1);
+      vecRowEnds[row] = Math.max(vecRowEnds[row] || 0, vec.end_sec);
       const b = document.createElement("div");
       b.className = `tl-block blk-vec ${selectedId === vec.id ? "selected" : ""}`;
       b.style.left = `${vec.start_sec * pxPerSec}px`;
       b.style.width = `${Math.max(20, (vec.end_sec - vec.start_sec) * pxPerSec)}px`;
+      b.style.top = "auto";
+      b.style.bottom = `${2 + row * 14}px`;
+      b.style.height = "12px";
+      b.title = `包装 ${vec.id} (${vec.start_sec.toFixed(1)}s–${vec.end_sec.toFixed(1)}s)`;
       const lbl = document.createElement("span");
       lbl.className = "blk-label";
       lbl.textContent = `包装 ${vec.id}`;
@@ -1773,6 +1784,25 @@
         showToast(`BGM 重混完成（${res?.report?.method || "-"}）：${Number(res?.report?.output_duration_sec || 0).toFixed(2)}s`, "ok");
       } catch (err) { showToast(`BGM 重混失败：${err}`, "error"); }
       finally { els.btnDirRemix.disabled = false; }
+    });
+
+    els.btnAutoSfx?.addEventListener("click", async () => {
+      els.btnAutoSfx.disabled = true;
+      showToast("正在合成并智能铺设转场音效 (SFX)…");
+      try {
+        const res = await rpc("auto_sfx", "POST", "/director/auto-sfx", {
+          genre: selectedGenre,
+          max_hits: 4,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        await refreshHealthAudit();
+        const r = res?.report || {};
+        showToast(
+          `已智能铺设 ${r.added_count ?? 0} 条转场 SFX（跳过已存在 ${r.skipped_existing ?? 0}）`,
+          "ok"
+        );
+      } catch (err) { showToast(`转场 SFX 铺设失败：${err}`, "error"); }
+      finally { els.btnAutoSfx.disabled = false; }
     });
 
     els.btnDirEnhance?.addEventListener("click", async () => {

@@ -1635,3 +1635,73 @@ fn v2043_ui_detect_bars_and_edge_safe_reframe_routes() {
     let saved = load_project(&project_path).unwrap();
     assert_eq!(saved.video_track[0].fit_mode, FitMode::BlurFill);
 }
+
+#[test]
+fn v2047_ui_auto_sfx_route_adds_idempotent_transition_sfx() {
+    let dir = TempDir::new().unwrap();
+    let vid_a = dir.path().join("a.mp4");
+    let vid_b = dir.path().join("b.mp4");
+    for (col, p) in [("0x223344", &vid_a), ("0x443322", &vid_b)] {
+        let st = std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=480x270:rate=24:duration=4.5"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+
+    let project_path = dir.path().join("v2047.timeline.json");
+    let mut project = TimelineProject::new_with_preset("v2047_ui", ProjectPreset::Landscape16x9);
+    for p in [&vid_a, &vid_b] {
+        project
+            .add_video_clip(
+                p.to_string_lossy().to_string(),
+                0.0,
+                4.2,
+                0.0,
+                true,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (c1, r1) = http_request(
+        &base,
+        "POST",
+        "/director/auto-sfx",
+        Some(&json!({ "genre": "hype-montage", "max_hits": 4 }).to_string()),
+    );
+    assert_eq!(c1, 200, "POST /director/auto-sfx failed: {r1}");
+    assert_eq!(r1["report"]["added_count"], 1);
+
+    let (c2, r2) = http_request(
+        &base,
+        "POST",
+        "/director/auto-sfx",
+        Some(&json!({ "genre": "hype-montage", "max_hits": 4 }).to_string()),
+    );
+    assert_eq!(c2, 200, "POST /director/auto-sfx #2 failed: {r2}");
+    assert_eq!(r2["report"]["added_count"], 0);
+    assert_eq!(r2["report"]["skipped_existing"], 1);
+
+    let saved = load_project(&project_path).unwrap();
+    assert_eq!(saved.sfx_track.len(), 1);
+}
