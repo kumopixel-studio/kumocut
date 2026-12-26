@@ -1567,3 +1567,71 @@ fn v2039_ui_brand_kit_and_social_gif_routes() {
     assert!(hdr.starts_with("HTTP/1.1 200") || hdr.starts_with("HTTP/1.0 200"));
     assert!(hdr.to_ascii_lowercase().contains("image/gif"));
 }
+
+#[test]
+fn v2043_ui_detect_bars_and_edge_safe_reframe_routes() {
+    let dir = TempDir::new().unwrap();
+    let pb_vid = dir.path().join("pb_ui.mp4");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=320x360:duration=2.0:rate=24",
+            "-vf",
+            "pad=640:360:160:0:black",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            pb_vid.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let project_path = dir.path().join("v2043.timeline.json");
+    let mut project = TimelineProject::new_with_preset("v2043_ui", ProjectPreset::ShortDrama9x16);
+    project
+        .add_video_clip(
+            pb_vid.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project.video_track[0].crop_x = -0.95;
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (bc, brep) = http_request(
+        &base,
+        "POST",
+        "/media/detect-bars",
+        Some(&json!({ "sample_sec": 1.5 }).to_string()),
+    );
+    assert_eq!(bc, 200, "POST /media/detect-bars failed: {brep}");
+    assert_eq!(brep["flagged_count"], 1);
+    assert_eq!(brep["items"][0]["has_pillarbox"], true);
+
+    let (ec, erep) = http_request(
+        &base,
+        "POST",
+        "/director/edge-safe-reframe",
+        Some(&json!({ "threshold": 0.85 }).to_string()),
+    );
+    assert_eq!(ec, 200, "POST /director/edge-safe-reframe failed: {erep}");
+    assert_eq!(erep["upgraded_clips"], 1);
+
+    let saved = load_project(&project_path).unwrap();
+    assert_eq!(saved.video_track[0].fit_mode, FitMode::BlurFill);
+}

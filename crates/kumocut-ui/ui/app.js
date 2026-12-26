@@ -46,6 +46,9 @@
     libList: document.getElementById("lib-list"),
     btnMakeProxies: document.getElementById("btn-make-proxies"),
     proxyStatus: document.getElementById("proxy-status"),
+    btnDetectBars: document.getElementById("btn-detect-bars"),
+    barsStatus: document.getElementById("bars-status"),
+    btnEdgeSafe: document.getElementById("btn-edge-safe"),
     thumbHeadline: document.getElementById("thumb-headline"),
     thumbSubheadline: document.getElementById("thumb-subheadline"),
     thumbBadge: document.getElementById("thumb-badge"),
@@ -1874,6 +1877,24 @@
       finally { els.btnExportGif.disabled = false; }
     });
 
+    els.btnEdgeSafe?.addEventListener("click", async () => {
+      els.btnEdgeSafe.disabled = true;
+      showToast("正在检查边缘贴边镜头并升级 BlurFill…");
+      try {
+        const res = await rpc("edge_safe_reframe", "POST", "/director/edge-safe-reframe", {
+          threshold: 0.85,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        await refreshHealthAudit();
+        const n = Number(res?.upgraded_clips || 0);
+        showToast(
+          n > 0 ? `已将 ${n} 个贴边竖屏镜头升级为 BlurFill` : "未发现需要升级的贴边竖屏镜头",
+          "ok"
+        );
+      } catch (err) { showToast(`边缘安全修复失败：${err}`, "error"); }
+      finally { els.btnEdgeSafe.disabled = false; }
+    });
+
     els.btnExtractShorts?.addEventListener("click", async () => {
       els.btnExtractShorts.disabled = true;
       showToast("正在分析音频能量并提取 9:16 高光切片…");
@@ -1988,6 +2009,42 @@
         showToast(`代理生成失败：${err}`, "error");
       } finally {
         els.btnMakeProxies.disabled = false;
+      }
+    });
+
+    els.btnDetectBars?.addEventListener("click", async () => {
+      els.btnDetectBars.disabled = true;
+      if (els.barsStatus) els.barsStatus.textContent = "正在使用 FFmpeg cropdetect 扫描黑边/竖边…";
+      try {
+        const res = await rpc("detect_bars", "POST", "/media/detect-bars", { sample_sec: 4.0 });
+        const items = res?.items || [];
+        const flagged = items.filter((x) => x.has_pillarbox || x.has_letterbox);
+        if (els.barsStatus) {
+          if (items.length === 0) {
+            els.barsStatus.textContent = "时间线暂无视频素材";
+          } else if (flagged.length === 0) {
+            els.barsStatus.textContent = `已扫描 ${items.length} 个素材：均为满画幅，无黑边/竖边`;
+          } else {
+            els.barsStatus.textContent = flagged
+              .map((x) => {
+                const name = String(x.path || "").split(/[\\/]/).pop();
+                const tag = x.has_pillarbox ? "竖边" : "黑边";
+                return `⚠ ${name} (${tag}, crop=${x.recommended_crop || "-"})`;
+              })
+              .join("；");
+          }
+        }
+        showToast(
+          flagged.length > 0
+            ? `发现 ${flagged.length}/${items.length} 个素材含黑边/竖边`
+            : `扫描 ${items.length} 个素材：无黑边/竖边`,
+          flagged.length > 0 ? "warn" : "ok"
+        );
+      } catch (err) {
+        if (els.barsStatus) els.barsStatus.textContent = `失败：${err}`;
+        showToast(`黑边检测失败：${err}`, "error");
+      } finally {
+        els.btnDetectBars.disabled = false;
       }
     });
 
