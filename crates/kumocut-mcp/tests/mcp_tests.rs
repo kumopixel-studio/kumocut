@@ -154,7 +154,7 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 148);
+    assert_eq!(tools.len(), 150);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(tool_names.contains(&"audit_visual_pacing"));
@@ -1834,4 +1834,80 @@ fn mcp_v2138_visual_pacing_and_outro_hold() {
     let vp_good = parse_tool_payload(&resps[7]);
     assert_eq!(vp_good["abrupt_outro"], false, "{vp_good}");
     assert_eq!(vp_good["visual_pacing_score_0_100"], 100, "{vp_good}");
+}
+
+#[test]
+fn mcp_v2142_audit_shot_boundaries_and_clean_boundaries() {
+    let dir = TempDir::new().unwrap();
+    let part_a = dir.path().join("a.mp4");
+    let part_b = dir.path().join("b.mp4");
+    let split = dir.path().join("split.mp4");
+    let list_txt = dir.path().join("list.txt");
+    for (p, color, dur) in [(&part_a, "0x1055D8", "1.5"), (&part_b, "0x121418", "4.5")] {
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:size=320x180:rate=24:duration={dur}"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-y",
+                ])
+                .arg(p)
+                .status()
+                .expect("ffmpeg")
+                .success()
+        );
+    }
+    std::fs::write(
+        &list_txt,
+        format!(
+            "file '{}'\nfile '{}'\n",
+            part_a.to_string_lossy().replace('\\', "/"),
+            part_b.to_string_lossy().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "concat", "-safe", "0", "-i"])
+            .arg(&list_txt)
+            .args(["-c", "copy", "-y"])
+            .arg(&split)
+            .status()
+            .expect("concat")
+            .success()
+    );
+
+    let project_path = dir.path().join("v2142.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2142","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":split.to_string_lossy(),"in_sec":0.7,"out_sec":3.2}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"audit_shot_boundaries","arguments":{"project":proj,"threshold":0.24}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_clean_shot_boundaries","arguments":{"project":proj,"threshold":0.24}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_clean_shot_boundaries","arguments":{"project":proj,"threshold":0.24}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"audit_shot_boundaries","arguments":{"project":proj,"threshold":0.24}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    parse_tool_payload(&resps[0]);
+    parse_tool_payload(&resps[1]);
+    let b1 = parse_tool_payload(&resps[2]);
+    assert_eq!(b1["flash_head_count"], 1, "{b1}");
+    assert_eq!(b1["boundary_score_0_100"], 85, "{b1}");
+    let c1 = parse_tool_payload(&resps[3]);
+    assert_eq!(c1["clips_slipped"], 1, "{c1}");
+    assert_eq!(c1["after_score_0_100"], 100, "{c1}");
+    let c2 = parse_tool_payload(&resps[4]);
+    assert_eq!(c2["clips_slipped"], 0, "{c2}");
+    let b2 = parse_tool_payload(&resps[5]);
+    assert_eq!(b2["boundary_score_0_100"], 100, "{b2}");
 }

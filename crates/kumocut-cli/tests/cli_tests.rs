@@ -2653,3 +2653,91 @@ fn cli_v2138_visual_pacing_and_outro_hold() {
     assert_eq!(vp_good["abrupt_outro"], false, "{vp_good}");
     assert_eq!(vp_good["visual_pacing_score_0_100"], 100, "{vp_good}");
 }
+
+#[test]
+fn cli_v2142_audit_shot_boundaries_and_clean_boundaries() {
+    let dir = TempDir::new().unwrap();
+    let part_a = dir.path().join("a.mp4");
+    let part_b = dir.path().join("b.mp4");
+    let split = dir.path().join("split.mp4");
+    let list_txt = dir.path().join("list.txt");
+    for (p, color, dur) in [(&part_a, "0x1055D8", "1.5"), (&part_b, "0x121418", "4.5")] {
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:size=320x180:rate=24:duration={dur}"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-y",
+                ])
+                .arg(p)
+                .status()
+                .expect("ffmpeg")
+                .success()
+        );
+    }
+    std::fs::write(
+        &list_txt,
+        format!(
+            "file '{}'\nfile '{}'\n",
+            part_a.to_string_lossy().replace('\\', "/"),
+            part_b.to_string_lossy().replace('\\', "/"),
+        ),
+    )
+    .unwrap();
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-f", "concat", "-safe", "0", "-i"])
+            .arg(&list_txt)
+            .args(["-c", "copy", "-y"])
+            .arg(&split)
+            .status()
+            .expect("concat")
+            .success()
+    );
+
+    let proj_path = dir.path().join("v2142_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2142_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &split.to_string_lossy(),
+        "--in",
+        "0.7",
+        "--out",
+        "3.2",
+    ]);
+
+    let b1 = run_cli_json(&["audit", "shot-boundaries", &proj, "--threshold", "0.24"]);
+    assert_eq!(b1["flash_head_count"], 1, "{b1}");
+    assert_eq!(b1["boundary_score_0_100"], 85, "{b1}");
+
+    let c1 = run_cli_json(&["timeline", "clean-boundaries", &proj, "--threshold", "0.24"]);
+    assert_eq!(c1["clips_slipped"], 1, "{c1}");
+    assert_eq!(c1["after_score_0_100"], 100, "{c1}");
+
+    let c2 = run_cli_json(&["timeline", "clean-boundaries", &proj, "--threshold", "0.24"]);
+    assert_eq!(c2["clips_slipped"], 0, "{c2}");
+
+    let b2 = run_cli_json(&["audit", "shot-boundaries", &proj, "--threshold", "0.24"]);
+    assert_eq!(b2["boundary_score_0_100"], 100, "{b2}");
+}
