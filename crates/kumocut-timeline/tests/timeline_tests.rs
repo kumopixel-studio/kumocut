@@ -1620,3 +1620,58 @@ fn v2034_normalize_subtitles_clamps_overlap_and_words() {
     assert!(p.subtitle_track[0].words[0].start_sec >= p.subtitle_track[0].start_sec);
     assert!(p.subtitle_track[0].words[0].end_sec <= p.subtitle_track[0].end_sec);
 }
+
+#[test]
+fn v2065_vertical_safe_margins_and_cinema_contrast() {
+    let mut vp = TimelineProject::new_with_preset("v2065_vert", ProjectPreset::ShortDrama9x16);
+    vp.add_subtitle(
+        0.2,
+        2.4,
+        "竖屏安全区测试",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    let vass = generate_ass(&vp, Some("Microsoft YaHei"));
+    assert!(
+        vass.contains(
+            "Style: Cinema,Microsoft YaHei,65,&H00F4F2EC,&H0068D4FF,&H08080A0C,&H48000000,0,0,0,0,100,100,4,0,1,3,3,2,86,86,307,1"
+        ),
+        "unexpected vertical Cinema style:\n{vass}"
+    );
+    assert!(
+        vass.contains("365,1"),
+        "expected vertical Default MarginV=365 (19% of 1920):\n{vass}"
+    );
+
+    let mut lp = TimelineProject::new_with_preset("v2065_land", ProjectPreset::Landscape16x9);
+    let sid = lp
+        .add_subtitle(
+            0.2,
+            2.4,
+            "浪花与海风",
+            SubtitleStyle::Cinema,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    lp.subtitle_track
+        .iter_mut()
+        .find(|s| s.id == sid)
+        .unwrap()
+        .secondary_text = Some("Waves and ocean wind".into());
+    let lass = generate_ass(&lp, Some("Microsoft YaHei"));
+    assert!(
+        lass.contains(",1,3,3,2,115,115,43,1"),
+        "expected landscape Cinema MarginV=43 & Outline=3:\n{lass}"
+    );
+    assert!(
+        lass.contains(r"\bord3.0\shad2.8\3c&H080A0C&\3a&H00&\4c&H000000&\4a&H38&\blur0.6"),
+        "expected hardened bilingual primary override:\n{lass}"
+    );
+    assert!(
+        lass.contains(
+            r"\4c&H000000&\4a&H38&\blur0.5\c&H00F2F5F8&\3c&H080A0C&\3a&H00&\bord2.5\shad2.4\b0}"
+        ),
+        "expected hardened bilingual secondary override:\n{lass}"
+    );
+}

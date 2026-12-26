@@ -4,7 +4,8 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use kumocut_timeline::{
-    ClipMotion, TimelineProject, TransitionKind, VectorOverlayItem, VectorOverlayKind,
+    ClipMotion, SubtitlePosition, TimelineProject, TransitionKind, VectorOverlayItem,
+    VectorOverlayKind,
 };
 
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
@@ -1236,4 +1237,225 @@ fn round2(v: f64) -> f64 {
 
 fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleContrastSample {
+    pub subtitle_id: String,
+    pub time_sec: f64,
+    pub text_preview: String,
+    pub position: String,
+    pub roi_mean_luma: f64,
+    pub bright_pixel_ratio: f64,
+    pub legibility: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitleReadabilityReport {
+    pub sampled_count: usize,
+    pub bright_count: usize,
+    pub high_glare_count: usize,
+    pub max_roi_luma: f64,
+    pub recommended_scrim: bool,
+    pub vertical_safe_zone_warnings: Vec<String>,
+    pub samples: Vec<SubtitleContrastSample>,
+}
+
+/// Samples background luminance behind subtitles and flags `9:16` vertical UI safe-zone violations.
+pub fn audit_subtitle_readability(
+    project: &TimelineProject,
+    max_samples: usize,
+) -> Result<SubtitleReadabilityReport, RenderError> {
+    let is_vertical = project.canvas.height > project.canvas.width;
+    let mut vertical_safe_zone_warnings = Vec::new();
+    if is_vertical {
+        for item in &project.vector_overlays {
+            if matches!(item.kind, VectorOverlayKind::ProgressTracker { .. }) {
+                continue;
+            }
+            if let Some((_x0, y0, x1, y1)) = estimate_vector_overlay_bbox(item) {
+                if y0 < 0.03 {
+                    vertical_safe_zone_warnings.push(format!(
+                        "overlay {} infringes top status bar (y0={y0:.2} < 0.03)",
+                        item.id
+                    ));
+                }
+                if y1 > 0.84 {
+                    vertical_safe_zone_warnings.push(format!(
+                        "overlay {} infringes bottom platform chrome (y1={y1:.2} > 0.84)",
+                        item.id
+                    ));
+                }
+                if x1 > 0.88 && y1 > 0.48 && y0 < 0.84 {
+                    vertical_safe_zone_warnings.push(format!(
+                        "overlay {} infringes right action rail (x1={x1:.2}, y={y0:.2}..{y1:.2})",
+                        item.id
+                    ));
+                }
+            }
+        }
+    }
+
+    let subs = &project.subtitle_track;
+    let clips = project.inspect().video_clips;
+    if subs.is_empty() || clips.is_empty() {
+        return Ok(SubtitleReadabilityReport {
+            sampled_count: 0,
+            bright_count: 0,
+            high_glare_count: 0,
+            max_roi_luma: 0.0,
+            recommended_scrim: false,
+            vertical_safe_zone_warnings,
+            samples: Vec::new(),
+        });
+    }
+
+    ensure_ffmpeg()?;
+    let limit = max_samples.clamp(1, 16);
+    let mut indices: Vec<usize> = if subs.len() <= limit {
+        (0..subs.len()).collect()
+    } else {
+        (0..limit)
+            .map(|i| (i * (subs.len() - 1)) / (limit - 1).max(1))
+            .collect()
+    };
+    indices.dedup();
+
+    let (fw, fh) = if is_vertical {
+        (90_u32, 160_u32)
+    } else {
+        (160_u32, 90_u32)
+    };
+    let expected_bytes = (fw * fh * 3) as usize;
+    let mut samples = Vec::new();
+    let mut bright_count = 0_usize;
+    let mut high_glare_count = 0_usize;
+    let mut max_roi_luma = 0.0_f64;
+
+    for idx in indices {
+        let sub = &subs[idx];
+        let mid_t = (sub.start_sec + sub.end_sec) * 0.5;
+        let Some((ci, clip)) = clips.iter().enumerate().find(|(_, c)| {
+            mid_t >= c.timeline_start_sec - 0.02 && mid_t <= c.timeline_end_sec + 0.02
+        }) else {
+            continue;
+        };
+        if !Path::new(&clip.source).exists() {
+            continue;
+        }
+        let raw_clip = project.video_track.get(ci);
+        let speed = raw_clip.map(|c| c.effective_speed()).unwrap_or(1.0);
+        let in_sec = raw_clip.map(|c| c.in_sec).unwrap_or(clip.in_sec);
+        let out_sec = raw_clip.map(|c| c.out_sec).unwrap_or(clip.out_sec);
+        let source_t =
+            (in_sec + (mid_t - clip.timeline_start_sec).max(0.0) * speed).clamp(in_sec, out_sec);
+
+        let Ok(out) = run_command(
+            "ffmpeg",
+            &[
+                "-v".to_string(),
+                "error".to_string(),
+                "-ss".to_string(),
+                format!("{source_t:.3}"),
+                "-i".to_string(),
+                clip.source.clone(),
+                "-vf".to_string(),
+                format!("scale={fw}:{fh}:force_original_aspect_ratio=increase,crop={fw}:{fh}"),
+                "-frames:v".to_string(),
+                "1".to_string(),
+                "-f".to_string(),
+                "rawvideo".to_string(),
+                "-pix_fmt".to_string(),
+                "rgb24".to_string(),
+                "-".to_string(),
+            ],
+        ) else {
+            continue;
+        };
+        if !out.status.success() || out.stdout.len() < expected_bytes {
+            continue;
+        }
+        let rgb = &out.stdout[..expected_bytes];
+
+        let (ry0, ry1, pos_name) = match sub.position {
+            SubtitlePosition::Top | SubtitlePosition::TopLeft | SubtitlePosition::TopRight => {
+                (0.04_f64, 0.22_f64, "top")
+            }
+            SubtitlePosition::Center => (0.40_f64, 0.60_f64, "center"),
+            SubtitlePosition::Bottom
+            | SubtitlePosition::BottomLeft
+            | SubtitlePosition::BottomRight => {
+                if is_vertical {
+                    (0.72_f64, 0.88_f64, "bottom")
+                } else {
+                    (0.78_f64, 0.96_f64, "bottom")
+                }
+            }
+        };
+        let (rx0, rx1) = match sub.position {
+            SubtitlePosition::BottomLeft | SubtitlePosition::TopLeft => (0.04_f64, 0.56_f64),
+            SubtitlePosition::BottomRight | SubtitlePosition::TopRight => (0.44_f64, 0.96_f64),
+            _ => (0.12_f64, 0.88_f64),
+        };
+        let y_start = ((fh as f64 * ry0).floor() as u32).min(fh.saturating_sub(1));
+        let y_end = ((fh as f64 * ry1).ceil() as u32).clamp(y_start + 1, fh);
+        let x_start = ((fw as f64 * rx0).floor() as u32).min(fw.saturating_sub(1));
+        let x_end = ((fw as f64 * rx1).ceil() as u32).clamp(x_start + 1, fw);
+
+        let mut sum = 0.0_f64;
+        let mut bright_px = 0_usize;
+        let mut count = 0_usize;
+        for y in y_start..y_end {
+            for x in x_start..x_end {
+                let off = ((y * fw + x) * 3) as usize;
+                let luma = 0.2126 * rgb[off] as f64
+                    + 0.7152 * rgb[off + 1] as f64
+                    + 0.0722 * rgb[off + 2] as f64;
+                sum += luma;
+                if luma >= 200.0 {
+                    bright_px += 1;
+                }
+                count += 1;
+            }
+        }
+        let mean_luma = if count > 0 { sum / count as f64 } else { 0.0 };
+        let bright_ratio = if count > 0 {
+            bright_px as f64 / count as f64
+        } else {
+            0.0
+        };
+        let legibility = if mean_luma >= 195.0 || bright_ratio >= 0.55 {
+            high_glare_count += 1;
+            bright_count += 1;
+            "high_glare"
+        } else if mean_luma >= 165.0 || bright_ratio >= 0.35 {
+            bright_count += 1;
+            "bright_background"
+        } else {
+            "crisp"
+        };
+        if mean_luma > max_roi_luma {
+            max_roi_luma = mean_luma;
+        }
+        samples.push(SubtitleContrastSample {
+            subtitle_id: sub.id.clone(),
+            time_sec: round2(mid_t),
+            text_preview: sub.text.replace("**", "").chars().take(24).collect(),
+            position: pos_name.to_string(),
+            roi_mean_luma: round2(mean_luma),
+            bright_pixel_ratio: round3(bright_ratio),
+            legibility: legibility.to_string(),
+        });
+    }
+
+    let recommended_scrim = bright_count > 0 || high_glare_count > 0;
+    Ok(SubtitleReadabilityReport {
+        sampled_count: samples.len(),
+        bright_count,
+        high_glare_count,
+        max_roi_luma: round2(max_roi_luma),
+        recommended_scrim,
+        vertical_safe_zone_warnings,
+        samples,
+    })
 }

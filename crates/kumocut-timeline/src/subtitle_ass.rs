@@ -40,10 +40,17 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
         .round()
         .clamp(56.0, 210.0) as u32;
 
-    let margin_h = ((w as f32) * 0.06).round().max(48.0) as u32;
-    let margin_v = ((h as f32) * 0.14).round().max(24.0) as u32;
+    let is_portrait = h > w;
+    let margin_h = ((w as f32) * if is_portrait { 0.08 } else { 0.06 })
+        .round()
+        .max(48.0) as u32;
+    let margin_v = ((h as f32) * if is_portrait { 0.19 } else { 0.14 })
+        .round()
+        .max(24.0) as u32;
     let title_margin_v = ((h as f32) * 0.165).round().max(48.0) as u32;
-    let cinema_margin_v = ((h as f32) * 0.040).round().max(24.0) as u32;
+    let cinema_margin_v = ((h as f32) * if is_portrait { 0.16 } else { 0.040 })
+        .round()
+        .max(24.0) as u32;
     let meta_margin_h = ((w as f32) * 0.045).round().max(32.0) as u32;
     let meta_margin_v = ((h as f32) * 0.145).round().max(32.0) as u32;
     let outline = ((base_size as f32) * 0.08).round().clamp(2.0, 8.0) as u32;
@@ -77,7 +84,7 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
     );
     let _ = writeln!(
         out,
-        "Style: Cinema,{font},{cinema_size},&H00F4F2EC,&H0068D4FF,&H20080A0C,&H88000000,0,0,0,0,100,100,4,0,1,2,3,2,{margin_h},{margin_h},{cinema_margin_v},1"
+        "Style: Cinema,{font},{cinema_size},&H00F4F2EC,&H0068D4FF,&H08080A0C,&H48000000,0,0,0,0,100,100,4,0,1,3,3,2,{margin_h},{margin_h},{cinema_margin_v},1"
     );
     let _ = writeln!(
         out,
@@ -184,9 +191,9 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
                 let escaped = sec.replace(['\r', '\n'], " ").replace("**", "");
                 (
                     format!(
-                        "\\N{{\\fs{sec_size}\\c&H00F2F5F8&\\3c&H080A0C&\\3a&H00&\\bord2.5\\shad2.4\\b0}}{escaped}"
+                        "\\N{{\\fs{sec_size}\\4c&H000000&\\4a&H38&\\blur0.5\\c&H00F2F5F8&\\3c&H080A0C&\\3a&H00&\\bord2.5\\shad2.4\\b0}}{escaped}"
                     ),
-                    r"\bord3.0\shad2.8\3c&H080A0C&\3a&H00&\4c&H000000&\4a&H48&",
+                    r"\bord3.0\shad2.8\3c&H080A0C&\3a&H00&\4c&H000000&\4a&H38&\blur0.6",
                 )
             }
             None => (String::new(), ""),

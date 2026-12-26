@@ -8,7 +8,10 @@ use kumocut_timeline::{
     VectorOverlayKind, normalize_subtitles, validate_project,
 };
 
-use crate::audit::{audit_cut_continuity, probe_clip_color_stats, vector_overlays_collide};
+use crate::audit::{
+    audit_cut_continuity, estimate_vector_overlay_bbox, probe_clip_color_stats,
+    vector_overlays_collide,
+};
 use crate::director::DirectorGenre;
 use crate::docu::audit_documentary;
 use crate::ffmpeg::RenderError;
@@ -494,6 +497,7 @@ pub fn resolve_vector_overlay_collisions(project: &mut TimelineProject) -> Overl
                         if i_badge && !j_badge { (i, j) } else { (j, i) }
                     };
 
+                    let is_vertical = project.canvas.height > project.canvas.width;
                     let orig_x = project.vector_overlays[move_idx].x;
                     let orig_y = project.vector_overlays[move_idx].y;
                     let other_is_top_bar = matches!(
@@ -501,7 +505,22 @@ pub fn resolve_vector_overlay_collisions(project: &mut TimelineProject) -> Overl
                         VectorOverlayKind::ChapterBar { .. }
                     ) && project.vector_overlays[other_idx].y < 0.25;
                     let other_y = project.vector_overlays[other_idx].y;
-                    let candidates: Vec<(f64, f64)> = if other_is_top_bar {
+                    let candidates: Vec<(f64, f64)> = if is_vertical {
+                        let mut v = Vec::new();
+                        if other_is_top_bar {
+                            v.push((orig_x.clamp(0.18, 0.82), (other_y + 0.08).clamp(0.14, 0.22)));
+                        }
+                        v.extend([
+                            (0.80, 0.14),
+                            (0.20, 0.14),
+                            (0.50, 0.14),
+                            (0.80, 0.42),
+                            (0.24, 0.38),
+                            (0.76, 0.38),
+                            (0.24, 0.48),
+                        ]);
+                        v
+                    } else if other_is_top_bar {
                         vec![
                             (orig_x, (other_y + 0.10).clamp(0.16, 0.24)),
                             (0.84, 0.16),
@@ -716,18 +735,26 @@ pub fn apply_brand_kit(project: &mut TimelineProject, opts: &BrandKitOptions) ->
             VectorOverlayKind::LocationStamp { location, .. } => location != name,
             _ => true,
         });
-        let x = if opts.badge_corner.eq_ignore_ascii_case("top-left") {
+        let is_vertical = project.canvas.height > project.canvas.width;
+        let x = if is_vertical {
+            if opts.badge_corner.eq_ignore_ascii_case("top-left") {
+                0.20
+            } else {
+                0.80
+            }
+        } else if opts.badge_corner.eq_ignore_ascii_case("top-left") {
             0.16
         } else {
             0.84
         };
+        let y = if is_vertical { 0.14 } else { 0.08 };
         let end_t = (total_dur - 0.5).max(1.0);
         if project
             .add_vector_overlay(
                 0.5,
                 end_t,
                 x,
-                0.08,
+                y,
                 VectorOverlayKind::LocationStamp {
                     location: name.to_string(),
                     detail: String::new(),
@@ -756,5 +783,135 @@ pub fn apply_brand_kit(project: &mut TimelineProject, opts: &BrandKitOptions) ->
         badge_added,
         room_tone_db: project.room_tone_db,
         overlaps_fixed: norm.overlaps_fixed,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SafeZoneAdjustment {
+    pub overlay_id: String,
+    pub old_x: f64,
+    pub old_y: f64,
+    pub new_x: f64,
+    pub new_y: f64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SafeZoneFixReport {
+    pub is_vertical: bool,
+    pub checked_count: usize,
+    pub safe_zone_moved: usize,
+    pub collisions_resolved: usize,
+    pub adjustments: Vec<SafeZoneAdjustment>,
+}
+
+/// Nudges vector overlays into platform safe zones (`9:16` clears top status bar, bottom
+/// caption chrome, and right action rail; `16:9` clamps extreme edge bleeds) and resolves
+/// any resulting spatial collisions.
+pub fn fix_vertical_safe_zones(project: &mut TimelineProject) -> SafeZoneFixReport {
+    let is_vertical = project.canvas.height > project.canvas.width;
+    let checked_count = project.vector_overlays.len();
+    let mut adjustments = Vec::new();
+
+    for item in &mut project.vector_overlays {
+        if matches!(item.kind, VectorOverlayKind::ProgressTracker { .. }) {
+            continue;
+        }
+        let Some((x0, y0, x1, y1)) = estimate_vector_overlay_bbox(item) else {
+            continue;
+        };
+        let hw = ((x1 - x0) * 0.5).max(0.01);
+        let hh = ((y1 - y0) * 0.5).max(0.01);
+        let old_x = item.x;
+        let old_y = item.y;
+        let mut nx = old_x;
+        let mut ny = old_y;
+        let mut reasons: Vec<&str> = Vec::new();
+
+        if is_vertical {
+            if matches!(item.kind, VectorOverlayKind::ChapterBar { .. }) {
+                let clamped = ny.clamp(0.06, 0.11);
+                if (clamped - ny).abs() > 0.002 {
+                    ny = clamped;
+                    reasons.push("clamped ChapterBar to top safe band");
+                }
+            } else {
+                if y0 < 0.05 {
+                    ny = (0.06 + hh).max(ny);
+                    reasons.push("cleared top status bar");
+                }
+                if y1 > 0.80 {
+                    ny = (0.78 - hh).min(ny);
+                    reasons.push("cleared bottom chrome");
+                }
+                let ny0 = ny - hh;
+                let ny1 = ny + hh;
+                if x1 > 0.86 && ny1 > 0.46 && ny0 < 0.84 {
+                    nx = (0.84 - hw).min(nx);
+                    reasons.push("cleared right action rail");
+                }
+                if nx - hw < 0.05 {
+                    nx = 0.05 + hw;
+                    reasons.push("clamped left margin");
+                }
+                if nx + hw > 0.95 {
+                    nx = 0.95 - hw;
+                    reasons.push("clamped right margin");
+                }
+            }
+        } else {
+            if x0 < 0.02 {
+                nx = 0.03 + hw;
+                reasons.push("clamped left edge bleed");
+            }
+            if x1 > 0.98 {
+                nx = 0.97 - hw;
+                reasons.push("clamped right edge bleed");
+            }
+            if y0 < 0.02 {
+                ny = 0.03 + hh;
+                reasons.push("clamped top edge bleed");
+            }
+            if y1 > 0.98 {
+                ny = 0.97 - hh;
+                reasons.push("clamped bottom edge bleed");
+            }
+        }
+
+        nx = (nx.clamp(0.02, 0.98) * 1000.0).round() / 1000.0;
+        ny = (ny.clamp(0.02, 0.98) * 1000.0).round() / 1000.0;
+        if (nx - old_x).abs() > 0.002 || (ny - old_y).abs() > 0.002 {
+            item.x = nx;
+            item.y = ny;
+            adjustments.push(SafeZoneAdjustment {
+                overlay_id: item.id.clone(),
+                old_x,
+                old_y,
+                new_x: nx,
+                new_y: ny,
+                reason: reasons.join("; "),
+            });
+        }
+    }
+
+    let safe_zone_moved = adjustments.len();
+    let col_rep = resolve_vector_overlay_collisions(project);
+    for adj in col_rep.adjustments {
+        adjustments.push(SafeZoneAdjustment {
+            overlay_id: adj.overlay_id,
+            old_x: adj.old_x,
+            old_y: adj.old_y,
+            new_x: adj.new_x,
+            new_y: adj.new_y,
+            reason: adj.reason,
+        });
+    }
+
+    SafeZoneFixReport {
+        is_vertical,
+        checked_count,
+        safe_zone_moved,
+        collisions_resolved: col_rep.adjusted_count,
+        adjustments,
     }
 }

@@ -11,8 +11,8 @@ use kumocut_render_gpu::GpuRenderer;
 use kumocut_text::{TextRenderer, save_overlay_png};
 use kumocut_timeline::{
     AudioBedKind, BlendMode, CinemaLook, ClipMotion, EffectKind, FitMode, Keyframe,
-    KeyframeProperty, OverlayLayer, SidechainSource, TimelineProject, TransitionKind,
-    effective_transition_overlap_sec, generate_ass,
+    KeyframeProperty, OverlayLayer, SidechainSource, SubtitlePosition, SubtitleStyle,
+    TimelineProject, TransitionKind, effective_transition_overlap_sec, generate_ass,
 };
 
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, escape_ffmpeg_filter_path, run_command};
@@ -461,6 +461,38 @@ fn render_project_ffmpeg(
             next_input_idx += 1;
         }
     }
+
+    // 5b. Subtle lower-third gradient scrim behind Cinema bottom subtitles for bright foam/sky legibility
+    let needs_cinema_scrim = project.cinema.is_some()
+        && project.subtitle_track.iter().any(|s| {
+            s.style == SubtitleStyle::Cinema
+                && matches!(
+                    s.position,
+                    SubtitlePosition::Bottom
+                        | SubtitlePosition::BottomLeft
+                        | SubtitlePosition::BottomRight
+                )
+        });
+    let scrim_input = if needs_cinema_scrim {
+        let scrim_h = ((h as f64) * 0.22).round().max(32.0) as u32;
+        let mut scrim_img = image::RgbaImage::new(1, scrim_h);
+        let denom = (scrim_h.saturating_sub(1)).max(1) as f64;
+        for y in 0..scrim_h {
+            let t = y as f64 / denom;
+            let alpha = (68.0 * t * t).round().clamp(0.0, 255.0) as u8;
+            scrim_img.put_pixel(0, y, image::Rgba([0, 0, 0, alpha]));
+        }
+        let scrim_path = temp_dir.path().join("cinema_sub_scrim.png");
+        image::DynamicImage::ImageRgba8(scrim_img)
+            .save(&scrim_path)
+            .map_err(|e| RenderError::Probe(format!("failed to save cinema scrim PNG: {e}")))?;
+        let idx = next_input_idx;
+        args.push("-i".to_string());
+        args.push(scrim_path.to_string_lossy().to_string());
+        Some((idx, scrim_h))
+    } else {
+        None
+    };
 
     // 6. Per-clip video chains (including keyframes)
     let mut v_labels = Vec::with_capacity(project.video_track.len());
@@ -1002,7 +1034,17 @@ fn render_project_ffmpeg(
         v_cur = next_lbl;
     }
 
-    // 12. Optional ASS subtitles
+    // 12. Optional cinema lower-third scrim + ASS subtitles
+    if let Some((s_idx, scrim_h)) = scrim_input {
+        let scrim_y = h.saturating_sub(scrim_h);
+        filter_parts.push(format!(
+            "[{s_idx}:v]scale={w}:{scrim_h},format=rgba[vscrim]"
+        ));
+        filter_parts.push(format!(
+            "[{v_cur}][vscrim]overlay=0:{scrim_y}:eof_action=repeat:shortest=0[vscrimmed]"
+        ));
+        v_cur = "vscrimmed".to_string();
+    }
     if !project.subtitle_track.is_empty() {
         let ass_path = temp_dir.path().join("subtitles.ass");
         let ass_text = generate_ass(project, opts.font_name.as_deref());

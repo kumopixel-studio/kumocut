@@ -719,6 +719,103 @@ pub fn align_cuts_to_speech(
     })
 }
 
+fn clean_chapter_title(raw: &str) -> String {
+    let mut s = raw
+        .replace("**", "")
+        .replace(['\r', '\n'], " ")
+        .trim()
+        .trim_matches(['"', '\'', '“', '”', '‘', '’', '「', '」', '『', '』'])
+        .trim()
+        .to_string();
+
+    let lead_fillers = [
+        "我们可以",
+        "我们看到",
+        "就是说",
+        "其实",
+        "那么",
+        "所以",
+        "但是",
+        "然后",
+        "就是",
+        "嗯",
+        "啊",
+        "哦",
+        "呢",
+        "那",
+        "而",
+    ];
+    loop {
+        let mut stripped = false;
+        for f in lead_fillers {
+            if let Some(rest) = s.strip_prefix(f) {
+                let trimmed = rest.trim_start_matches(['，', ',', '、', ' ']).trim();
+                if trimmed.chars().count() >= 3 {
+                    s = trimmed.to_string();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+
+    let is_ascii_only = s.is_ascii();
+    let clause_seps = [
+        '，', '。', '！', '？', '；', '：', '、', ',', '.', '!', '?', ';', ':',
+    ];
+    let first_clause = s
+        .split(clause_seps)
+        .map(str::trim)
+        .find(|c| !c.is_empty())
+        .unwrap_or(&s);
+    let fc_len = first_clause.chars().count();
+    s = if (!is_ascii_only && (3..=12).contains(&fc_len))
+        || (is_ascii_only && (3..=24).contains(&fc_len))
+    {
+        first_clause.to_string()
+    } else {
+        let limit = if is_ascii_only { 24 } else { 12 };
+        first_clause.chars().take(limit).collect::<String>()
+    };
+
+    let cjk_danglers = [
+        '的', '了', '在', '着', '过', '地', '得', '和', '与', '或', '及', '把', '被', '将', '对',
+        '向', '从', '是', '也', '都', '就', '而', '并', '但', '却', '吗', '呢', '吧', '啊', '呀',
+    ];
+    while s.chars().count() > 2 {
+        if let Some(last) = s.chars().last()
+            && cjk_danglers.contains(&last)
+        {
+            s.pop();
+            s = s.trim_end().to_string();
+        } else {
+            break;
+        }
+    }
+
+    if is_ascii_only {
+        let en_stops = [
+            "the", "a", "an", "of", "in", "on", "to", "and", "for", "with", "is", "are",
+        ];
+        let mut parts: Vec<&str> = s.split_whitespace().collect();
+        while parts.len() > 2 {
+            if let Some(last) = parts.last()
+                && en_stops.contains(&last.to_ascii_lowercase().as_str())
+            {
+                parts.pop();
+            } else {
+                break;
+            }
+        }
+        s = parts.join(" ");
+    }
+
+    s.trim().to_string()
+}
+
 /// Automatically derives logical act chapters from consecutive same-source runs,
 /// adding idempotent timeline markers and optional cut-aligned `ChapterBar` overlays.
 pub fn auto_generate_chapters(
@@ -799,14 +896,8 @@ pub fn auto_generate_chapters(
             .subtitle_track
             .iter()
             .find(|sub| sub.start_sec < *e && sub.end_sec > *s && !sub.text.trim().is_empty())
-            .map(|sub| {
-                sub.text
-                    .trim()
-                    .trim_end_matches(['。', '！', '？', '，', '.', '!', '?', ','])
-                    .chars()
-                    .take(12)
-                    .collect::<String>()
-            });
+            .map(|sub| clean_chapter_title(&sub.text))
+            .filter(|t| !t.is_empty());
         let raw_title = marker_title
             .or(sub_title.clone())
             .unwrap_or_else(|| humanize_stem(src));
@@ -1320,6 +1411,8 @@ pub struct SmartTransitionReport {
     pub l_cuts_applied: usize,
     pub skipped_existing: usize,
     #[serde(default)]
+    pub l_cut_sec: f64,
+    #[serde(default)]
     pub handles_extended: usize,
     #[serde(default)]
     pub timeline_delta_sec: f64,
@@ -1343,7 +1436,34 @@ pub fn apply_smart_transitions(
     max_transitions: usize,
     enable_l_cuts: bool,
 ) -> Result<SmartTransitionReport, RenderError> {
+    apply_smart_transitions_with_l_cut(project, genre, max_transitions, enable_l_cuts, None)
+}
+
+/// Same as [`apply_smart_transitions`], with an optional explicit L-cut tail duration in seconds.
+pub fn apply_smart_transitions_with_l_cut(
+    project: &mut TimelineProject,
+    genre: DirectorGenre,
+    max_transitions: usize,
+    enable_l_cuts: bool,
+    l_cut_sec: Option<f64>,
+) -> Result<SmartTransitionReport, RenderError> {
     let before_total = project.total_duration_sec();
+    let eff_l_cut = if !enable_l_cuts {
+        0.0
+    } else if let Some(sec) = l_cut_sec {
+        sec.clamp(0.0, 1.50)
+    } else {
+        match genre {
+            DirectorGenre::Documentary | DirectorGenre::Vlog | DirectorGenre::ExploreVlog => 0.75,
+            DirectorGenre::PodcastClip
+            | DirectorGenre::ShortDrama
+            | DirectorGenre::KnowledgeTalk
+            | DirectorGenre::Compare
+            | DirectorGenre::Explainer => 0.45,
+            DirectorGenre::HypeMontage | DirectorGenre::Tvc => 0.0,
+        }
+    };
+    let eff_l_cut_round = (eff_l_cut * 100.0).round() / 100.0;
     let insp = project.inspect();
     if insp.video_clips.len() < 2 {
         return Ok(SmartTransitionReport {
@@ -1351,6 +1471,7 @@ pub fn apply_smart_transitions(
             transitions_added: 0,
             l_cuts_applied: 0,
             skipped_existing: 0,
+            l_cut_sec: eff_l_cut_round,
             handles_extended: 0,
             timeline_delta_sec: 0.0,
             placements: Vec::new(),
@@ -1376,7 +1497,7 @@ pub fn apply_smart_transitions(
         }
     }
 
-    let (base_dur, min_spacing, is_docu, is_hype) = match genre {
+    let (base_dur, min_spacing, _is_docu, is_hype) = match genre {
         DirectorGenre::Documentary | DirectorGenre::Vlog | DirectorGenre::ExploreVlog => {
             (0.45_f64, 2.2_f64, true, false)
         }
@@ -1509,18 +1630,20 @@ pub fn apply_smart_transitions(
             at_sec: (cut_t * 100.0).round() / 100.0,
         });
 
-        if is_docu
-            && enable_l_cuts
+        if eff_l_cut >= 0.05
             && let Some(raw_a) = project.video_track.get(after_idx)
             && !raw_a.mute
             && raw_a.volume > 0.05
             && raw_a.audio_lag_sec == 0.0
-            && (raw_a.out_sec - raw_a.in_sec) >= 2.8
-            && dur_b >= 2.0
+            && (raw_a.out_sec - raw_a.in_sec) >= (eff_l_cut + 1.5).max(2.0)
+            && dur_b >= (eff_l_cut + 0.8).max(1.4)
         {
             let clip_id = raw_a.id.clone();
             let lead = raw_a.audio_lead_sec;
-            if project.set_clip_audio_overlap(&clip_id, lead, 0.75).is_ok() {
+            if project
+                .set_clip_audio_overlap(&clip_id, lead, eff_l_cut_round)
+                .is_ok()
+            {
                 l_cuts_applied += 1;
             }
         }
@@ -1537,6 +1660,7 @@ pub fn apply_smart_transitions(
         transitions_added: placements.len(),
         l_cuts_applied,
         skipped_existing,
+        l_cut_sec: eff_l_cut_round,
         handles_extended,
         timeline_delta_sec,
         placements,

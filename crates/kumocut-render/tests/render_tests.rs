@@ -4433,11 +4433,11 @@ fn v209_source_overshoot_audit_warning_and_xfade_safe_clamp() {
         probed.duration_sec
     );
 
-    // 3. Cinema ASS style uses hardened outline/shadow over bright daylight shots
+    // 3. Cinema ASS style uses hardened outline/shadow over bright daylight shots (upgraded in v2.0.65)
     let ass = kumocut_timeline::generate_ass(&proj, Some("Microsoft YaHei"));
     assert!(
         ass.contains("Style: Cinema,Microsoft YaHei,")
-            && ass.contains("&H20080A0C,&H88000000,0,0,0,0,100,100,4,0,1,2,3,2,"),
+            && ass.contains("&H08080A0C,&H48000000,0,0,0,0,100,100,4,0,1,3,3,2,"),
         "expected hardened Cinema ASS style, got:\n{ass}"
     );
 }
@@ -7123,4 +7123,152 @@ fn v2062_align_cuts_to_speech_and_idempotency() {
     let rep2 = align_cuts_to_speech(&mut proj, 1.4).unwrap();
     assert_eq!(rep2.aligned_count, 0, "{rep2:?}");
     assert!(rep2.skipped_already_aligned >= 1, "{rep2:?}");
+}
+
+#[test]
+fn v2065_lcut_config_chapter_cleanup_contrast_audit_and_vertical_safe_zone() {
+    use kumocut_render::{
+        DirectorGenre, RenderOptions, apply_smart_transitions_with_l_cut,
+        audit_subtitle_readability, auto_generate_chapters, fix_vertical_safe_zones,
+        render_project,
+    };
+    use kumocut_timeline::{
+        CinemaLook, CinemaStyleConfig, FitMode, ProjectPreset, SubtitlePosition, SubtitleStyle,
+        TimelineProject, VectorOverlayKind,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let c_bright = tmp.path().join("bright_foam.mp4");
+    let c_dark = tmp.path().join("dark_room.mp4");
+    for (p, col) in [(&c_bright, "0xf4f4f4"), (&c_dark, "0x18202c")] {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={col}:size=360x640:rate=24:duration=6.0"),
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=6.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    }
+
+    let mut proj = TimelineProject::new_with_preset("v2065_pod", ProjectPreset::ShortDrama9x16);
+    proj.add_video_clip(
+        c_bright.to_string_lossy().to_string(),
+        0.5,
+        4.5,
+        0.5,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_video_clip(
+        c_dark.to_string_lossy().to_string(),
+        0.5,
+        4.5,
+        0.5,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_subtitle(
+        0.2,
+        3.5,
+        "其实我们可以先聊一聊AI剪辑的。",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    proj.add_subtitle(
+        4.3,
+        7.5,
+        "然后这就是关于节奏和留白在",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    proj.cinema = Some(CinemaStyleConfig {
+        look: CinemaLook::Filmic,
+        letterbox_ratio: None,
+        vignette_strength: 0.15,
+        film_grain: 0.04,
+    });
+
+    // 1. Configurable L-cut duration (0.45s on PodcastClip)
+    let tr_rep = apply_smart_transitions_with_l_cut(
+        &mut proj,
+        DirectorGenre::PodcastClip,
+        4,
+        true,
+        Some(0.45),
+    )
+    .unwrap();
+    assert_eq!(tr_rep.transitions_added, 1, "{tr_rep:?}");
+    assert_eq!(tr_rep.l_cuts_applied, 1, "{tr_rep:?}");
+    assert!((tr_rep.l_cut_sec - 0.45).abs() < 1e-3, "{tr_rep:?}");
+    assert!((proj.video_track[0].audio_lag_sec - 0.45).abs() < 1e-3);
+
+    // 2. Non-ExploreVlog filler-word cleanup in auto_generate_chapters
+    let ch_rep = auto_generate_chapters(&mut proj, false, 4).unwrap();
+    assert_eq!(ch_rep.chapters_added, 2, "{ch_rep:?}");
+    assert!(
+        !ch_rep.chapters[0].title.starts_with("其实") && !ch_rep.chapters[0].title.ends_with('的'),
+        "chapter 0 filler not stripped: {:?}",
+        ch_rep.chapters[0].title
+    );
+    assert!(
+        !ch_rep.chapters[1].title.starts_with("然后") && !ch_rep.chapters[1].title.ends_with('在'),
+        "chapter 1 filler not stripped: {:?}",
+        ch_rep.chapters[1].title
+    );
+
+    // 3. Out-of-safe-zone overlay audit & auto-fix on 9:16 canvas
+    proj.add_vector_overlay(
+        0.5,
+        5.0,
+        0.92,
+        0.90,
+        VectorOverlayKind::LocationStamp {
+            location: "SAFE".into(),
+            detail: String::new(),
+            coords_or_time: None,
+            accent_color: "#F59E0B".into(),
+        },
+    )
+    .unwrap();
+    let rd_before = audit_subtitle_readability(&proj, 4).unwrap();
+    assert_eq!(rd_before.sampled_count, 2, "{rd_before:?}");
+    assert!(rd_before.bright_count >= 1, "{rd_before:?}");
+    assert!(rd_before.recommended_scrim, "{rd_before:?}");
+    assert!(
+        !rd_before.vertical_safe_zone_warnings.is_empty(),
+        "expected 9:16 safe-zone warnings: {rd_before:?}"
+    );
+
+    let fix_rep = fix_vertical_safe_zones(&mut proj);
+    assert!(
+        fix_rep.is_vertical && fix_rep.safe_zone_moved >= 1,
+        "{fix_rep:?}"
+    );
+    let rd_after = audit_subtitle_readability(&proj, 4).unwrap();
+    assert!(
+        rd_after.vertical_safe_zone_warnings.is_empty(),
+        "expected 0 safe-zone warnings after fix: {rd_after:?}"
+    );
+
+    // 4. Real FFmpeg render with lower-third Cinema gradient scrim succeeds
+    let out_mp4 = tmp.path().join("v2065_scrim_out.mp4");
+    let res = render_project(&proj, &RenderOptions::new(&out_mp4)).unwrap();
+    assert!(out_mp4.exists() && res.duration_sec > 5.0);
 }
