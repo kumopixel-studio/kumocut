@@ -154,9 +154,12 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 67);
+    assert_eq!(tools.len(), 70);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"timeline_add_callout"));
+    assert!(tool_names.contains(&"timeline_add_highlight_box"));
+    assert!(tool_names.contains(&"asset_synth_luts"));
     assert!(tool_names.contains(&"audio_remix_bgm"));
     assert!(tool_names.contains(&"audio_enhance_speech"));
     assert!(tool_names.contains(&"media_download_face_model"));

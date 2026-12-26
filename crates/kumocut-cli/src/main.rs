@@ -13,7 +13,7 @@ use tempfile::TempDir;
 use kumocut_assets::{
     AssetCatalog, AssetQuery, AssetTier, AssetType, LicenseKind, SplitVariationsOptions,
     analyze_wav, fetch_bigsoundbank_cc0_starter, install_pack_from_source, split_audio_variations,
-    synthesize_cinema_sfx, synthesize_starter_sfx,
+    synthesize_cinema_luts, synthesize_cinema_sfx, synthesize_starter_sfx,
 };
 use kumocut_mcp::run_stdio_server;
 use kumocut_render::{
@@ -828,6 +828,106 @@ enum TimelineCommands {
         #[arg(long, value_enum, default_value_t = CliWeChatTheme::Dark)]
         theme: CliWeChatTheme,
     },
+    /// Add an animated CalloutPointer arrow + label badge pointing at a normalized target coordinate.
+    AddCallout {
+        project: PathBuf,
+        #[arg(long)]
+        start: f64,
+        #[arg(long)]
+        end: f64,
+        #[arg(long, default_value_t = 0.30)]
+        x: f64,
+        #[arg(long, default_value_t = 0.30)]
+        y: f64,
+        #[arg(long)]
+        target_x: f32,
+        #[arg(long)]
+        target_y: f32,
+        #[arg(long)]
+        label: String,
+        #[arg(long, default_value = "")]
+        sublabel: String,
+        #[arg(long, default_value = "#2DD4BF")]
+        accent_color: String,
+        #[arg(long, value_enum, default_value_t = CliWeChatTheme::Dark)]
+        theme: CliWeChatTheme,
+    },
+    /// Add an animated dashed HighlightBox focus rectangle with optional tag label.
+    AddHighlightBox {
+        project: PathBuf,
+        #[arg(long)]
+        start: f64,
+        #[arg(long)]
+        end: f64,
+        #[arg(long)]
+        box_x: f32,
+        #[arg(long)]
+        box_y: f32,
+        #[arg(long)]
+        box_w: f32,
+        #[arg(long)]
+        box_h: f32,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long, default_value = "#D6A35D")]
+        accent_color: String,
+    },
+    /// Add a minimal retention ProgressTracker bar across the video.
+    AddProgressTracker {
+        project: PathBuf,
+        #[arg(long)]
+        start: f64,
+        #[arg(long)]
+        end: f64,
+        #[arg(long)]
+        total_duration: f64,
+        #[arg(long)]
+        label: Option<String>,
+        #[arg(long, default_value = "#2DD4BF")]
+        accent_color: String,
+        #[arg(long, default_value_t = true)]
+        top: bool,
+    },
+    /// Add a full-bleed editorial HookTitleCard overlay for strong 0–3s openings.
+    AddHookCard {
+        project: PathBuf,
+        #[arg(long)]
+        start: f64,
+        #[arg(long)]
+        end: f64,
+        #[arg(long, default_value_t = 0.5)]
+        x: f64,
+        #[arg(long, default_value_t = 0.36)]
+        y: f64,
+        #[arg(long)]
+        headline: String,
+        #[arg(long, default_value = "")]
+        subheadline: String,
+        #[arg(long, default_value = "")]
+        badge: String,
+        #[arg(long, default_value = "#D6A35D")]
+        accent_color: String,
+    },
+    /// Add a restrained documentary LocationStamp corner card.
+    AddLocationStamp {
+        project: PathBuf,
+        #[arg(long)]
+        start: f64,
+        #[arg(long)]
+        end: f64,
+        #[arg(long, default_value_t = 0.06)]
+        x: f64,
+        #[arg(long, default_value_t = 0.12)]
+        y: f64,
+        #[arg(long)]
+        location: String,
+        #[arg(long, default_value = "")]
+        detail: String,
+        #[arg(long)]
+        coords_or_time: Option<String>,
+        #[arg(long, default_value = "#D6A35D")]
+        accent_color: String,
+    },
     /// Enable or clear the native FFmpeg AudioVisualizer (waveform, spectrum-bars, or none).
     SetAudioVisualizer {
         project: PathBuf,
@@ -1373,6 +1473,8 @@ enum AssetCommands {
     SynthStarter { dir: PathBuf },
     /// Synthesize 6 original CC0 theatrical cinema SFX WAV files (riser, sub-drop, soft/heavy whoosh, heartbeat, shutter).
     SynthCinema { dir: PathBuf },
+    /// Synthesize 6 original CC0 procedural 17x17x17 `.cube` 3D LUTs for film/tech/documentary grading.
+    SynthLuts { dir: PathBuf },
     /// Download real curated BigSoundBank CC0-1.0 SFX, normalize to -14 LUFS, extract hit points, and build catalog.json.
     FetchCc0Starter {
         dir: PathBuf,
@@ -2715,6 +2817,150 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
             let payload = json!({ "added_id": id, "timeline": p.inspect() });
             emit(json_mode, &payload, &format!("Added bar chart {id}"))
         }
+        TimelineCommands::AddCallout {
+            project,
+            start,
+            end,
+            x,
+            y,
+            target_x,
+            target_y,
+            label,
+            sublabel,
+            accent_color,
+            theme,
+        } => {
+            let (id, p) = mutate_and_save(&project, |p| {
+                Ok(p.add_vector_overlay(
+                    start,
+                    end,
+                    x,
+                    y,
+                    VectorOverlayKind::CalloutPointer {
+                        target_x,
+                        target_y,
+                        label,
+                        sublabel,
+                        accent_color,
+                        theme: theme.into(),
+                    },
+                )?)
+            })?;
+            let payload = json!({ "added_id": id, "timeline": p.inspect() });
+            emit(json_mode, &payload, &format!("Added callout pointer {id}"))
+        }
+        TimelineCommands::AddHighlightBox {
+            project,
+            start,
+            end,
+            box_x,
+            box_y,
+            box_w,
+            box_h,
+            label,
+            accent_color,
+        } => {
+            let (id, p) = mutate_and_save(&project, |p| {
+                Ok(p.add_vector_overlay(
+                    start,
+                    end,
+                    box_x as f64,
+                    box_y as f64,
+                    VectorOverlayKind::HighlightBox {
+                        box_x,
+                        box_y,
+                        box_w,
+                        box_h,
+                        label,
+                        accent_color,
+                    },
+                )?)
+            })?;
+            let payload = json!({ "added_id": id, "timeline": p.inspect() });
+            emit(json_mode, &payload, &format!("Added highlight box {id}"))
+        }
+        TimelineCommands::AddProgressTracker {
+            project,
+            start,
+            end,
+            total_duration,
+            label,
+            accent_color,
+            top,
+        } => {
+            let (id, p) = mutate_and_save(&project, |p| {
+                Ok(p.add_vector_overlay(
+                    start,
+                    end,
+                    0.5,
+                    if top { 0.02 } else { 0.98 },
+                    VectorOverlayKind::ProgressTracker {
+                        total_duration_sec: total_duration,
+                        label,
+                        accent_color,
+                        position_top: top,
+                    },
+                )?)
+            })?;
+            let payload = json!({ "added_id": id, "timeline": p.inspect() });
+            emit(json_mode, &payload, &format!("Added progress tracker {id}"))
+        }
+        TimelineCommands::AddHookCard {
+            project,
+            start,
+            end,
+            x,
+            y,
+            headline,
+            subheadline,
+            badge,
+            accent_color,
+        } => {
+            let (id, p) = mutate_and_save(&project, |p| {
+                Ok(p.add_vector_overlay(
+                    start,
+                    end,
+                    x,
+                    y,
+                    VectorOverlayKind::HookTitleCard {
+                        headline,
+                        subheadline,
+                        badge,
+                        accent_color,
+                    },
+                )?)
+            })?;
+            let payload = json!({ "added_id": id, "timeline": p.inspect() });
+            emit(json_mode, &payload, &format!("Added hook title card {id}"))
+        }
+        TimelineCommands::AddLocationStamp {
+            project,
+            start,
+            end,
+            x,
+            y,
+            location,
+            detail,
+            coords_or_time,
+            accent_color,
+        } => {
+            let (id, p) = mutate_and_save(&project, |p| {
+                Ok(p.add_vector_overlay(
+                    start,
+                    end,
+                    x,
+                    y,
+                    VectorOverlayKind::LocationStamp {
+                        location,
+                        detail,
+                        coords_or_time,
+                        accent_color,
+                    },
+                )?)
+            })?;
+            let payload = json!({ "added_id": id, "timeline": p.inspect() });
+            emit(json_mode, &payload, &format!("Added location stamp {id}"))
+        }
         TimelineCommands::SetAudioVisualizer {
             project,
             style,
@@ -3203,6 +3449,19 @@ fn handle_asset(json_mode: bool, action: AssetCommands) -> Result<()> {
                 json_mode,
                 &payload,
                 &format!("Synthesized {} cinema CC0 SFX files", paths.len()),
+            )
+        }
+        AssetCommands::SynthLuts { dir } => {
+            let files = synthesize_cinema_luts(&dir)?;
+            let paths: Vec<String> = files
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            let payload = json!({ "created": paths });
+            emit(
+                json_mode,
+                &payload,
+                &format!("Synthesized {} CC0 procedural 3D LUT files", paths.len()),
             )
         }
         AssetCommands::FetchCc0Starter { dir, catalog } => {

@@ -529,3 +529,100 @@ fn v11_creator_cards_chapter_bar_compare_label_and_quote_card() {
     assert!(qt.width > 500 && qt.height > 150);
     assert!(count_opaque_or_visible(&qt) > 20_000);
 }
+
+#[test]
+fn v205_motion_graphics_callout_highlight_progress_hook_and_location() {
+    let mut renderer = TextRenderer::new();
+    let w = 1280;
+    let h = 720;
+
+    let cases = [
+        VectorOverlayItem {
+            id: "v_callout".to_string(),
+            start_sec: 0.0,
+            end_sec: 4.0,
+            x: 0.25,
+            y: 0.30,
+            kind: VectorOverlayKind::CalloutPointer {
+                target_x: 0.65,
+                target_y: 0.55,
+                label: "关键线索".to_string(),
+                sublabel: "地下排水口入口".to_string(),
+                accent_color: "#2DD4BF".to_string(),
+                theme: WeChatTheme::Dark,
+            },
+            keyframes: vec![],
+        },
+        VectorOverlayItem {
+            id: "v_box".to_string(),
+            start_sec: 0.0,
+            end_sec: 4.0,
+            x: 0.35,
+            y: 0.30,
+            kind: VectorOverlayKind::HighlightBox {
+                box_x: 0.35,
+                box_y: 0.30,
+                box_w: 0.28,
+                box_h: 0.32,
+                label: Some("TARGET".to_string()),
+                accent_color: "#D6A35D".to_string(),
+            },
+            keyframes: vec![],
+        },
+        VectorOverlayItem {
+            id: "v_prog".to_string(),
+            start_sec: 0.0,
+            end_sec: 10.0,
+            x: 0.5,
+            y: 0.02,
+            kind: VectorOverlayKind::ProgressTracker {
+                total_duration_sec: 10.0,
+                label: Some("CHAPTER 01".to_string()),
+                accent_color: "#2DD4BF".to_string(),
+                position_top: true,
+            },
+            keyframes: vec![],
+        },
+        VectorOverlayItem {
+            id: "v_hook".to_string(),
+            start_sec: 0.0,
+            end_sec: 3.5,
+            x: 0.5,
+            y: 0.38,
+            kind: VectorOverlayKind::HookTitleCard {
+                headline: "全美国最**孤独**的城市".to_string(),
+                subheadline: "一场零下二十度的边境纪实".to_string(),
+                badge: "2026 EXPLORE".to_string(),
+                accent_color: "#D6A35D".to_string(),
+            },
+            keyframes: vec![],
+        },
+        VectorOverlayItem {
+            id: "v_loc".to_string(),
+            start_sec: 0.0,
+            end_sec: 4.0,
+            x: 0.06,
+            y: 0.12,
+            kind: VectorOverlayKind::LocationStamp {
+                location: "拉斯维加斯 · 地下隧道".to_string(),
+                detail: "内华达州 · Flood Channels".to_string(),
+                coords_or_time: Some("36.11°N 115.17°W · 23:40".to_string()),
+                accent_color: "#D6A35D".to_string(),
+            },
+            keyframes: vec![],
+        },
+    ];
+
+    for item in &cases {
+        let ov = renderer
+            .rasterize_vector_overlay(item, w, h, 1.5)
+            .unwrap_or_else(|e| panic!("failed to render {}: {e}", item.id));
+        assert!(ov.width > 40 && ov.height > 8, "bad size for {}", item.id);
+        let vis = count_opaque_or_visible(&ov);
+        assert!(
+            vis > 400,
+            "expected visible pixels for {}, got {vis}",
+            item.id
+        );
+    }
+}

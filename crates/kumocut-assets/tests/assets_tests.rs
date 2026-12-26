@@ -748,3 +748,32 @@ fn synthesize_and_analyze_cinema_sfx_pack() {
         assert!(a.hit_point_sec >= 0.0 && a.hit_point_sec <= a.duration_sec);
     }
 }
+
+#[test]
+fn synthesize_cinema_luts_generates_six_valid_17x17x17_cubes() {
+    use kumocut_assets::synthesize_cinema_luts;
+
+    let dir = TempDir::new().unwrap();
+    let files = synthesize_cinema_luts(dir.path()).unwrap();
+    assert_eq!(files.len(), 6);
+
+    let expected_names = [
+        "kodak_2383_warm.cube",
+        "fuji_eterna_soft.cube",
+        "teal_orange_blockbuster.cube",
+        "tokyo_cyber_night.cube",
+        "apple_clean_tech.cube",
+        "bleach_bypass_drama.cube",
+    ];
+    for name in expected_names {
+        let p = dir.path().join(name);
+        assert!(p.is_file(), "missing LUT file {name}");
+        let body = fs::read_to_string(&p).unwrap();
+        assert!(body.contains("LUT_3D_SIZE 17"));
+        let triplet_lines = body
+            .lines()
+            .filter(|l| l.split_whitespace().count() == 3 && l.as_bytes()[0].is_ascii_digit())
+            .count();
+        assert_eq!(triplet_lines, 17 * 17 * 17, "bad LUT row count in {name}");
+    }
+}

@@ -321,3 +321,112 @@ pub fn synthesize_cinema_sfx(out_dir: &Path) -> Result<Vec<PathBuf>, AssetError>
 
     Ok(created)
 }
+
+/// Generates 6 original CC0-1.0 procedural 17x17x17 `.cube` 3D LUTs for film/tech/documentary grading.
+pub fn synthesize_cinema_luts(out_dir: &Path) -> Result<Vec<PathBuf>, AssetError> {
+    type LutGradeFn = fn(f32, f32, f32) -> (f32, f32, f32);
+    type LutSpec = (&'static str, &'static str, LutGradeFn);
+
+    fs::create_dir_all(out_dir)?;
+    let n = 17_usize;
+    let specs: [LutSpec; 6] = [
+        (
+            "kodak_2383_warm.cube",
+            "Kodak 2383 Warm (CC0)",
+            |r, g, b| {
+                let s = |x: f32| (x * x * (3.0 - 2.0 * x)).clamp(0.0, 1.0);
+                let l = 0.299 * r + 0.587 * g + 0.114 * b;
+                let nr = s(r) * 1.05 + 0.015 * l;
+                let ng = s(g) * 1.00 + 0.005 * (1.0 - l);
+                let nb = s(b) * 0.91 + 0.025 * (1.0 - l);
+                (nr.clamp(0.0, 1.0), ng.clamp(0.0, 1.0), nb.clamp(0.0, 1.0))
+            },
+        ),
+        (
+            "fuji_eterna_soft.cube",
+            "Fuji Eterna Soft (CC0)",
+            |r, g, b| {
+                let lift = |x: f32| (0.04 + x * 0.92).powf(0.96);
+                let l = 0.299 * r + 0.587 * g + 0.114 * b;
+                let desat = |x: f32| l + (x - l) * 0.86;
+                (
+                    lift(desat(r) * 0.99).clamp(0.0, 1.0),
+                    lift(desat(g) * 1.01).clamp(0.0, 1.0),
+                    lift(desat(b) * 1.02).clamp(0.0, 1.0),
+                )
+            },
+        ),
+        (
+            "teal_orange_blockbuster.cube",
+            "Teal & Orange Blockbuster (CC0)",
+            |r, g, b| {
+                let l = 0.299 * r + 0.587 * g + 0.114 * b;
+                let hi = l.clamp(0.0, 1.0);
+                let lo = 1.0 - hi;
+                let c = |x: f32| (x * x * (3.0 - 2.0 * x)).clamp(0.0, 1.0);
+                let nr = c(r) + 0.06 * hi - 0.05 * lo;
+                let ng = c(g) + 0.01 * lo;
+                let nb = c(b) + 0.08 * lo - 0.06 * hi;
+                (nr.clamp(0.0, 1.0), ng.clamp(0.0, 1.0), nb.clamp(0.0, 1.0))
+            },
+        ),
+        (
+            "tokyo_cyber_night.cube",
+            "Tokyo Cyber Night (CC0)",
+            |r, g, b| {
+                let l = 0.299 * r + 0.587 * g + 0.114 * b;
+                let nr = (r.powf(1.08) + 0.03 * l).clamp(0.0, 1.0);
+                let ng = (g.powf(1.04) * 0.96 + 0.02 * (1.0 - l)).clamp(0.0, 1.0);
+                let nb = (b.powf(0.90) * 1.08 + 0.04 * (1.0 - l)).clamp(0.0, 1.0);
+                (nr, ng, nb)
+            },
+        ),
+        (
+            "apple_clean_tech.cube",
+            "Apple Clean Tech (CC0)",
+            |r, g, b| {
+                let s = |x: f32| ((x - 0.5) * 1.06 + 0.5).clamp(0.0, 1.0);
+                let l = 0.299 * r + 0.587 * g + 0.114 * b;
+                let crisp = |x: f32| l + (s(x) - l) * 1.04;
+                (
+                    crisp(r).clamp(0.0, 1.0),
+                    (crisp(g) * 1.01).clamp(0.0, 1.0),
+                    (crisp(b) * 1.03).clamp(0.0, 1.0),
+                )
+            },
+        ),
+        (
+            "bleach_bypass_drama.cube",
+            "Bleach Bypass Drama (CC0)",
+            |r, g, b| {
+                let l = 0.299 * r + 0.587 * g + 0.114 * b;
+                let lc = (l * l * (3.0 - 2.0 * l)).clamp(0.0, 1.0);
+                let mix = |x: f32| (x * 0.58 + lc * 0.42).clamp(0.0, 1.0);
+                (mix(r), mix(g), (mix(b) * 1.02).clamp(0.0, 1.0))
+            },
+        ),
+    ];
+
+    let mut created = Vec::with_capacity(specs.len());
+    for (filename, title, grade_fn) in specs {
+        let mut body = String::with_capacity(n * n * n * 28 + 128);
+        body.push_str(&format!(
+            "TITLE \"{title}\"\nLUT_3D_SIZE {n}\nDOMAIN_MIN 0.0 0.0 0.0\nDOMAIN_MAX 1.0 1.0 1.0\n"
+        ));
+        for bi in 0..n {
+            let b = bi as f32 / (n - 1) as f32;
+            for gi in 0..n {
+                let g = gi as f32 / (n - 1) as f32;
+                for ri in 0..n {
+                    let r = ri as f32 / (n - 1) as f32;
+                    let (or, og, ob) = grade_fn(r, g, b);
+                    body.push_str(&format!("{or:.6} {og:.6} {ob:.6}\n"));
+                }
+            }
+        }
+        let path = out_dir.join(filename);
+        fs::write(&path, body)?;
+        created.push(path);
+    }
+    Ok(created)
+}

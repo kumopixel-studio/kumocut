@@ -1066,6 +1066,54 @@ pub enum VectorOverlayKind {
         #[serde(default)]
         theme: WeChatTheme,
     },
+    CalloutPointer {
+        target_x: f32,
+        target_y: f32,
+        label: String,
+        #[serde(default)]
+        sublabel: String,
+        #[serde(default = "default_accent_color")]
+        accent_color: String,
+        #[serde(default)]
+        theme: WeChatTheme,
+    },
+    HighlightBox {
+        box_x: f32,
+        box_y: f32,
+        box_w: f32,
+        box_h: f32,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default = "default_accent_color")]
+        accent_color: String,
+    },
+    ProgressTracker {
+        total_duration_sec: f64,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default = "default_accent_color")]
+        accent_color: String,
+        #[serde(default = "default_true")]
+        position_top: bool,
+    },
+    HookTitleCard {
+        headline: String,
+        #[serde(default)]
+        subheadline: String,
+        #[serde(default)]
+        badge: String,
+        #[serde(default = "default_accent_color")]
+        accent_color: String,
+    },
+    LocationStamp {
+        location: String,
+        #[serde(default)]
+        detail: String,
+        #[serde(default)]
+        coords_or_time: Option<String>,
+        #[serde(default = "default_accent_color")]
+        accent_color: String,
+    },
 }
 
 fn default_accent_color() -> String {

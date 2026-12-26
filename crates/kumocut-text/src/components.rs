@@ -282,6 +282,105 @@ pub(crate) fn rasterize_item(
             local_t,
             total_dur,
         ),
+        VectorOverlayKind::CalloutPointer {
+            target_x,
+            target_y,
+            label,
+            sublabel,
+            accent_color,
+            theme,
+        } => render_callout_pointer(
+            font_system,
+            swash_cache,
+            *target_x,
+            *target_y,
+            label,
+            sublabel,
+            accent_color,
+            *theme,
+            canvas_w,
+            canvas_h,
+            norm_x,
+            norm_y,
+            (local_t / total_dur.max(0.1)).clamp(0.0, 1.0) as f32,
+            kf_opacity as f32,
+        ),
+        VectorOverlayKind::HighlightBox {
+            box_x,
+            box_y,
+            box_w,
+            box_h,
+            label,
+            accent_color,
+        } => render_highlight_box(
+            font_system,
+            swash_cache,
+            *box_x,
+            *box_y,
+            *box_w,
+            *box_h,
+            label.as_deref(),
+            accent_color,
+            canvas_w,
+            canvas_h,
+            (local_t / total_dur.max(0.1)).clamp(0.0, 1.0) as f32,
+            kf_opacity as f32,
+        ),
+        VectorOverlayKind::ProgressTracker {
+            total_duration_sec,
+            label,
+            accent_color,
+            position_top,
+        } => render_progress_tracker(
+            font_system,
+            swash_cache,
+            *total_duration_sec,
+            label.as_deref(),
+            accent_color,
+            *position_top,
+            canvas_w,
+            canvas_h,
+            time_sec,
+            kf_opacity as f32,
+        ),
+        VectorOverlayKind::HookTitleCard {
+            headline,
+            subheadline,
+            badge,
+            accent_color,
+        } => render_hook_title_card(
+            font_system,
+            swash_cache,
+            headline,
+            subheadline,
+            badge,
+            accent_color,
+            canvas_w,
+            canvas_h,
+            norm_x,
+            norm_y,
+            (local_t / total_dur.max(0.1)).clamp(0.0, 1.0) as f32,
+            kf_opacity as f32,
+        ),
+        VectorOverlayKind::LocationStamp {
+            location,
+            detail,
+            coords_or_time,
+            accent_color,
+        } => render_location_stamp(
+            font_system,
+            swash_cache,
+            location,
+            detail,
+            coords_or_time.as_deref(),
+            accent_color,
+            canvas_w,
+            canvas_h,
+            norm_x,
+            norm_y,
+            (local_t / total_dur.max(0.1)).clamp(0.0, 1.0) as f32,
+            kf_opacity as f32,
+        ),
     }
 }
 
@@ -1713,8 +1812,12 @@ fn render_info_card(
         );
     }
 
-    let x_px = (norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;
-    let y_px = (norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+    let max_x = (canvas_w as i32 - pix_w as i32 - 12).max(0);
+    let max_y = (canvas_h as i32 - pix_h as i32 - 12).max(0);
+    let x_px = ((norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32)
+        .clamp(12.min(max_x), max_x);
+    let y_px = ((norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32)
+        .clamp(12.min(max_y), max_y);
     Ok(RasterizedOverlay {
         width: pix_w,
         height: pix_h,
@@ -1855,8 +1958,12 @@ fn render_stat_callout(
         );
     }
 
-    let x_px = (norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;
-    let y_px = (norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+    let max_x = (canvas_w as i32 - pix_w as i32 - 12).max(0);
+    let max_y = (canvas_h as i32 - pix_h as i32 - 12).max(0);
+    let x_px = ((norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32)
+        .clamp(12.min(max_x), max_x);
+    let y_px = ((norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32)
+        .clamp(12.min(max_y), max_y);
     Ok(RasterizedOverlay {
         width: pix_w,
         height: pix_h,
@@ -1978,8 +2085,12 @@ fn render_chapter_bar(
         );
     }
 
-    let x_px = (norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;
-    let y_px = (norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+    let max_x = (canvas_w as i32 - pix_w as i32 - 12).max(0);
+    let max_y = (canvas_h as i32 - pix_h as i32 - 12).max(0);
+    let x_px = ((norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32)
+        .clamp(12.min(max_x), max_x);
+    let y_px = ((norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32)
+        .clamp(12.min(max_y), max_y);
     Ok(RasterizedOverlay {
         width: pix_w,
         height: pix_h,
@@ -2078,8 +2189,12 @@ fn render_compare_label(
         );
     }
 
-    let x_px = (norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;
-    let y_px = (norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+    let max_x = (canvas_w as i32 - pix_w as i32 - 12).max(0);
+    let max_y = (canvas_h as i32 - pix_h as i32 - 12).max(0);
+    let x_px = ((norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32)
+        .clamp(12.min(max_x), max_x);
+    let y_px = ((norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32)
+        .clamp(12.min(max_y), max_y);
     Ok(RasterizedOverlay {
         width: pix_w,
         height: pix_h,
@@ -2268,8 +2383,12 @@ fn render_quote_card(
         );
     }
 
-    let x_px = (norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;
-    let y_px = (norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+    let max_x = (canvas_w as i32 - pix_w as i32 - 12).max(0);
+    let max_y = (canvas_h as i32 - pix_h as i32 - 12).max(0);
+    let x_px = ((norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32)
+        .clamp(12.min(max_x), max_x);
+    let y_px = ((norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32)
+        .clamp(12.min(max_y), max_y);
     Ok(RasterizedOverlay {
         width: pix_w,
         height: pix_h,
@@ -2485,14 +2604,718 @@ fn render_bar_chart(
         cur_y += row_h + row_gap;
     }
 
-    let x_px = (norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32;
-    let y_px = (norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+    let max_x = (canvas_w as i32 - pix_w as i32 - 12).max(0);
+    let max_y = (canvas_h as i32 - pix_h as i32 - 12).max(0);
+    let x_px = ((norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32)
+        .clamp(12.min(max_x), max_x);
+    let y_px = ((norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32)
+        .clamp(12.min(max_y), max_y);
     Ok(RasterizedOverlay {
         width: pix_w,
         height: pix_h,
         x_px,
         y_px,
         rgba: pixmap_to_straight_rgba(&pixmap, kf_opacity),
+    })
+}
+
+fn draw_line(pixmap: &mut Pixmap, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, rgba: [u8; 4]) {
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y0);
+    pb.line_to(x1, y1);
+    if let Some(path) = pb.finish() {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+        paint.anti_alias = true;
+        let stroke = Stroke {
+            width: width.max(1.0),
+            line_cap: tiny_skia::LineCap::Round,
+            line_join: tiny_skia::LineJoin::Round,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+    }
+}
+
+fn ease_out_back(t: f32) -> f32 {
+    let x = t.clamp(0.0, 1.0);
+    let c1 = 1.70158_f32;
+    let c3 = c1 + 1.0;
+    1.0 + c3 * (x - 1.0).powi(3) + c1 * (x - 1.0).powi(2)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_callout_pointer(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    target_x: f32,
+    target_y: f32,
+    label: &str,
+    sublabel: &str,
+    accent_hex: &str,
+    theme: WeChatTheme,
+    canvas_w: u32,
+    canvas_h: u32,
+    norm_x: f64,
+    norm_y: f64,
+    progress: f32,
+    kf_opacity: f32,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    let mut pixmap = new_pixmap(canvas_w, canvas_h)?;
+    let s = (canvas_w.min(canvas_h) as f32 / 1080.0).clamp(0.32, 2.0);
+    let accent = parse_hex_color(accent_hex, [45, 212, 191, 255]);
+    let ease = 1.0 - (1.0 - progress.clamp(0.0, 1.0)).powi(3);
+
+    let tx = (target_x.clamp(0.03, 0.97)) * canvas_w as f32;
+    let ty = (target_y.clamp(0.03, 0.97)) * canvas_h as f32;
+    let lx = (norm_x.clamp(0.12, 0.88) as f32) * canvas_w as f32;
+    let ly = (norm_y.clamp(0.10, 0.90) as f32) * canvas_h as f32;
+
+    let pulse_r = (11.0 + 7.0 * ((progress * 10.0).sin().abs())) * s;
+    draw_circle(
+        &mut pixmap,
+        tx,
+        ty,
+        pulse_r,
+        [accent[0], accent[1], accent[2], 78],
+    );
+    draw_circle(&mut pixmap, tx, ty, 6.0 * s, accent);
+    draw_circle(&mut pixmap, tx, ty, 2.5 * s, [255, 255, 255, 255]);
+
+    let ex = tx + (lx - tx) * ease;
+    let ey = ty + (ly - ty) * ease;
+    draw_line(&mut pixmap, tx, ty, ex, ey, 3.0 * s, accent);
+
+    let (bg, fg, sub_fg) = match theme {
+        WeChatTheme::Dark => (
+            [19, 23, 25, 224],
+            [244, 246, 248, 255],
+            [168, 180, 190, 255],
+        ),
+        WeChatTheme::Light => ([248, 250, 252, 235], [18, 24, 30, 255], [75, 85, 99, 255]),
+    };
+    let title_fs = (26.0 * s).max(12.0);
+    let sub_fs = (17.0 * s).max(9.0);
+    let mut t_buf = Buffer::new(font_system, Metrics::new(title_fs, title_fs * 1.25));
+    t_buf.set_text(
+        label,
+        &Attrs::new().family(Family::SansSerif).weight(Weight::BOLD),
+        Shaping::Advanced,
+        None,
+    );
+    let (tw, th) = measure_buffer(font_system, &mut t_buf, title_fs * 1.25);
+
+    let has_sub = !sublabel.trim().is_empty();
+    let mut s_buf = Buffer::new(font_system, Metrics::new(sub_fs, sub_fs * 1.25));
+    let (sw, sh) = if has_sub {
+        s_buf.set_text(
+            sublabel,
+            &Attrs::new().family(Family::SansSerif),
+            Shaping::Advanced,
+            None,
+        );
+        measure_buffer(font_system, &mut s_buf, sub_fs * 1.25)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let pad_x = 18.0 * s;
+    let pad_y = 12.0 * s;
+    let card_w = (tw.max(sw) + pad_x * 2.0 + 10.0 * s).min(canvas_w as f32 * 0.44);
+    let card_h = th + (if has_sub { sh + 4.0 * s } else { 0.0 }) + pad_y * 2.0;
+    let card_x = (lx - card_w * 0.5).clamp(8.0 * s, canvas_w as f32 - card_w - 8.0 * s);
+    let card_y = (ly - card_h * 0.5).clamp(8.0 * s, canvas_h as f32 - card_h - 8.0 * s);
+
+    draw_soft_shadow(
+        &mut pixmap,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        10.0 * s,
+        8.0 * s,
+        4.0 * s,
+        120,
+    );
+    fill_rounded_rect(&mut pixmap, card_x, card_y, card_w, card_h, 10.0 * s, bg);
+    stroke_rounded_rect(
+        &mut pixmap,
+        card_x,
+        card_y,
+        card_w,
+        card_h,
+        10.0 * s,
+        2.0 * s,
+        [accent[0], accent[1], accent[2], 170],
+    );
+    fill_rounded_rect(
+        &mut pixmap,
+        card_x,
+        card_y + 8.0 * s,
+        4.5 * s,
+        card_h - 16.0 * s,
+        2.0 * s,
+        accent,
+    );
+
+    draw_buffer(
+        font_system,
+        swash_cache,
+        &mut t_buf,
+        &mut pixmap,
+        card_x + pad_x + 4.0 * s,
+        card_y + pad_y,
+        fg,
+    );
+    if has_sub {
+        draw_buffer(
+            font_system,
+            swash_cache,
+            &mut s_buf,
+            &mut pixmap,
+            card_x + pad_x + 4.0 * s,
+            card_y + pad_y + th + 4.0 * s,
+            sub_fg,
+        );
+    }
+
+    Ok(RasterizedOverlay {
+        width: canvas_w,
+        height: canvas_h,
+        x_px: 0,
+        y_px: 0,
+        rgba: pixmap_to_straight_rgba(&pixmap, kf_opacity),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_highlight_box(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    box_x: f32,
+    box_y: f32,
+    box_w: f32,
+    box_h: f32,
+    label: Option<&str>,
+    accent_hex: &str,
+    canvas_w: u32,
+    canvas_h: u32,
+    progress: f32,
+    kf_opacity: f32,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    let mut pixmap = new_pixmap(canvas_w, canvas_h)?;
+    let s = (canvas_w.min(canvas_h) as f32 / 1080.0).clamp(0.32, 2.0);
+    let accent = parse_hex_color(accent_hex, [45, 212, 191, 255]);
+    let ease = ease_out_back((progress * 2.2).clamp(0.0, 1.0)).clamp(0.6, 1.05);
+
+    let full_w = (box_w.clamp(0.03, 0.96)) * canvas_w as f32;
+    let full_h = (box_h.clamp(0.03, 0.96)) * canvas_h as f32;
+    let cx = (box_x.clamp(0.0, 1.0) + box_w * 0.5) * canvas_w as f32;
+    let cy = (box_y.clamp(0.0, 1.0) + box_h * 0.5) * canvas_h as f32;
+    let rw = full_w * ease;
+    let rh = full_h * ease;
+    let rx = (cx - rw * 0.5).clamp(4.0, canvas_w as f32 - rw - 4.0);
+    let ry = (cy - rh * 0.5).clamp(4.0, canvas_h as f32 - rh - 4.0);
+    let radius = (12.0 * s).min(rw * 0.25).min(rh * 0.25);
+
+    fill_rounded_rect(
+        &mut pixmap,
+        rx,
+        ry,
+        rw,
+        rh,
+        radius,
+        [accent[0], accent[1], accent[2], 32],
+    );
+    stroke_rounded_rect(
+        &mut pixmap,
+        rx - 3.0 * s,
+        ry - 3.0 * s,
+        rw + 6.0 * s,
+        rh + 6.0 * s,
+        radius + 2.0 * s,
+        8.0 * s,
+        [accent[0], accent[1], accent[2], 70],
+    );
+    stroke_rounded_rect(&mut pixmap, rx, ry, rw, rh, radius, 3.5 * s, accent);
+
+    if let Some(txt) = label.filter(|t| !t.trim().is_empty()) {
+        let fs = (20.0 * s).max(10.0);
+        let mut buf = Buffer::new(font_system, Metrics::new(fs, fs * 1.2));
+        buf.set_text(
+            txt,
+            &Attrs::new().family(Family::SansSerif).weight(Weight::BOLD),
+            Shaping::Advanced,
+            None,
+        );
+        let (tw, th) = measure_buffer(font_system, &mut buf, fs * 1.2);
+        let pill_w = tw + 22.0 * s;
+        let pill_h = th + 10.0 * s;
+        let px = rx;
+        let py = (ry - pill_h - 6.0 * s).max(6.0 * s);
+        fill_rounded_rect(&mut pixmap, px, py, pill_w, pill_h, 6.0 * s, accent);
+        draw_buffer(
+            font_system,
+            swash_cache,
+            &mut buf,
+            &mut pixmap,
+            px + 11.0 * s,
+            py + 5.0 * s,
+            [16, 20, 24, 255],
+        );
+    }
+
+    Ok(RasterizedOverlay {
+        width: canvas_w,
+        height: canvas_h,
+        x_px: 0,
+        y_px: 0,
+        rgba: pixmap_to_straight_rgba(&pixmap, kf_opacity),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_progress_tracker(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    total_duration_sec: f64,
+    label: Option<&str>,
+    accent_hex: &str,
+    position_top: bool,
+    canvas_w: u32,
+    canvas_h: u32,
+    time_sec: f64,
+    kf_opacity: f32,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    let s = (canvas_w.min(canvas_h) as f32 / 1080.0).clamp(0.32, 2.0);
+    let bar_h = (6.0 * s).max(4.0);
+    let pill_h = if label.is_some() {
+        (34.0 * s).max(20.0)
+    } else {
+        bar_h + 4.0
+    };
+    let pix_h = pill_h.ceil() as u32;
+    let mut pixmap = new_pixmap(canvas_w, pix_h)?;
+    let accent = parse_hex_color(accent_hex, [45, 212, 191, 255]);
+    let frac = (time_sec / total_duration_sec.max(0.1)).clamp(0.0, 1.0) as f32;
+
+    let by = if position_top {
+        0.0
+    } else {
+        pix_h as f32 - bar_h
+    };
+    fill_rounded_rect(
+        &mut pixmap,
+        0.0,
+        by,
+        canvas_w as f32,
+        bar_h,
+        0.0,
+        [255, 255, 255, 42],
+    );
+    let fill_w = (canvas_w as f32 * frac).max(bar_h);
+    fill_rounded_rect(&mut pixmap, 0.0, by, fill_w, bar_h, 0.0, accent);
+    draw_circle(
+        &mut pixmap,
+        fill_w.min(canvas_w as f32 - bar_h),
+        by + bar_h * 0.5,
+        bar_h * 0.9,
+        [255, 255, 255, 240],
+    );
+
+    if let Some(lbl) = label.filter(|t| !t.trim().is_empty()) {
+        let fs = (16.0 * s).max(10.0);
+        let mut buf = Buffer::new(font_system, Metrics::new(fs, fs * 1.15));
+        buf.set_text(
+            lbl,
+            &Attrs::new()
+                .family(Family::SansSerif)
+                .weight(Weight::MEDIUM),
+            Shaping::Advanced,
+            None,
+        );
+        buf.shape_until_scroll(font_system, false);
+        let ly = if position_top {
+            bar_h + 6.0 * s
+        } else {
+            2.0 * s
+        };
+        draw_buffer(
+            font_system,
+            swash_cache,
+            &mut buf,
+            &mut pixmap,
+            20.0 * s,
+            ly,
+            [235, 240, 245, 220],
+        );
+    }
+
+    let y_px = if position_top {
+        0
+    } else {
+        (canvas_h - pix_h) as i32
+    };
+    Ok(RasterizedOverlay {
+        width: canvas_w,
+        height: pix_h,
+        x_px: 0,
+        y_px,
+        rgba: pixmap_to_straight_rgba(&pixmap, kf_opacity),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_hook_title_card(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    headline: &str,
+    subheadline: &str,
+    badge: &str,
+    accent_hex: &str,
+    canvas_w: u32,
+    canvas_h: u32,
+    norm_x: f64,
+    norm_y: f64,
+    progress: f32,
+    kf_opacity: f32,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    let s = (canvas_w.min(canvas_h) as f32 / 1080.0).clamp(0.32, 2.0);
+    let accent = parse_hex_color(accent_hex, [214, 163, 93, 255]);
+    let pop = ease_out_back((progress * 3.0).clamp(0.0, 1.0)).clamp(0.75, 1.08);
+    let fade_out = if progress > 0.82 {
+        ((1.0 - progress) / 0.18).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+
+    let h_fs = (56.0 * s * pop).max(20.0);
+    let sub_fs = (24.0 * s).max(11.0);
+    let badge_fs = (18.0 * s).max(9.0);
+
+    let mut h_buf = Buffer::new(font_system, Metrics::new(h_fs, h_fs * 1.18));
+    let base_h_attrs = Attrs::new()
+        .family(Family::SansSerif)
+        .weight(Weight::BOLD)
+        .color(to_cosmic_color([250, 250, 250, 255]));
+    let accent_h_attrs = Attrs::new()
+        .family(Family::SansSerif)
+        .weight(Weight::EXTRA_BOLD)
+        .color(to_cosmic_color(accent));
+    let h_spans = parse_fancy_spans(headline);
+    if h_spans.is_empty() {
+        h_buf.set_text(headline, &base_h_attrs, Shaping::Advanced, None);
+    } else {
+        let rich_iter = h_spans.iter().map(|(txt, is_accent)| {
+            let attrs = if *is_accent {
+                accent_h_attrs.clone()
+            } else {
+                base_h_attrs.clone()
+            };
+            (*txt, attrs)
+        });
+        h_buf.set_rich_text(rich_iter, &base_h_attrs, Shaping::Advanced, None);
+    }
+    let (hw, hh) = measure_buffer(font_system, &mut h_buf, h_fs * 1.18);
+
+    let has_sub = !subheadline.trim().is_empty();
+    let mut s_buf = Buffer::new(font_system, Metrics::new(sub_fs, sub_fs * 1.25));
+    let (sw, sh) = if has_sub {
+        s_buf.set_text(
+            subheadline,
+            &Attrs::new().family(Family::SansSerif),
+            Shaping::Advanced,
+            None,
+        );
+        measure_buffer(font_system, &mut s_buf, sub_fs * 1.25)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let has_badge = !badge.trim().is_empty();
+    let mut b_buf = Buffer::new(font_system, Metrics::new(badge_fs, badge_fs * 1.2));
+    let (bw, bh) = if has_badge {
+        b_buf.set_text(
+            badge,
+            &Attrs::new().family(Family::SansSerif).weight(Weight::BOLD),
+            Shaping::Advanced,
+            None,
+        );
+        measure_buffer(font_system, &mut b_buf, badge_fs * 1.2)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let pad_x = 42.0 * s;
+    let pad_y = 28.0 * s;
+    let margin = 20.0 * s;
+    let card_w = (hw.max(sw).max(bw + 24.0 * s) + pad_x * 2.0).min(canvas_w as f32 * 0.88);
+    let card_h = (if has_badge { bh + 20.0 * s } else { 0.0 })
+        + hh
+        + (if has_sub { sh + 12.0 * s } else { 0.0 })
+        + pad_y * 2.0;
+
+    let pix_w = (card_w + margin * 2.0).ceil() as u32;
+    let pix_h = (card_h + margin * 2.0).ceil() as u32;
+    let mut pixmap = new_pixmap(pix_w, pix_h)?;
+
+    draw_soft_shadow(
+        &mut pixmap,
+        margin,
+        margin,
+        card_w,
+        card_h,
+        16.0 * s,
+        12.0 * s,
+        6.0 * s,
+        155,
+    );
+    fill_rounded_rect(
+        &mut pixmap,
+        margin,
+        margin,
+        card_w,
+        card_h,
+        16.0 * s,
+        [19, 23, 25, 228],
+    );
+    stroke_rounded_rect(
+        &mut pixmap,
+        margin,
+        margin,
+        card_w,
+        card_h,
+        16.0 * s,
+        2.5 * s,
+        [accent[0], accent[1], accent[2], 185],
+    );
+    fill_rounded_rect(
+        &mut pixmap,
+        margin + 28.0 * s,
+        margin,
+        (card_w - 56.0 * s).max(20.0),
+        4.5 * s,
+        2.0 * s,
+        accent,
+    );
+
+    let mut cy = margin + pad_y;
+    if has_badge {
+        let bp_w = bw + 24.0 * s;
+        let bp_h = bh + 10.0 * s;
+        let bx = margin + (card_w - bp_w) * 0.5;
+        fill_rounded_rect(&mut pixmap, bx, cy, bp_w, bp_h, bp_h * 0.5, accent);
+        draw_buffer(
+            font_system,
+            swash_cache,
+            &mut b_buf,
+            &mut pixmap,
+            bx + 12.0 * s,
+            cy + 5.0 * s,
+            [19, 23, 25, 255],
+        );
+        cy += bp_h + 12.0 * s;
+    }
+    let hx = margin + (card_w - hw) * 0.5;
+    draw_buffer(
+        font_system,
+        swash_cache,
+        &mut h_buf,
+        &mut pixmap,
+        hx,
+        cy,
+        [250, 250, 250, 255],
+    );
+    cy += hh + 12.0 * s;
+    if has_sub {
+        let sx = margin + (card_w - sw) * 0.5;
+        draw_buffer(
+            font_system,
+            swash_cache,
+            &mut s_buf,
+            &mut pixmap,
+            sx,
+            cy,
+            [202, 212, 220, 255],
+        );
+    }
+
+    let max_x = (canvas_w as i32 - pix_w as i32 - 12).max(0);
+    let max_y = (canvas_h as i32 - pix_h as i32 - 12).max(0);
+    let x_px = ((norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32)
+        .clamp(12.min(max_x), max_x);
+    let y_px = ((norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32)
+        .clamp(12.min(max_y), max_y);
+    Ok(RasterizedOverlay {
+        width: pix_w,
+        height: pix_h,
+        x_px,
+        y_px,
+        rgba: pixmap_to_straight_rgba(&pixmap, kf_opacity * fade_out),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_location_stamp(
+    font_system: &mut FontSystem,
+    swash_cache: &mut SwashCache,
+    location: &str,
+    detail: &str,
+    coords_or_time: Option<&str>,
+    accent_hex: &str,
+    canvas_w: u32,
+    canvas_h: u32,
+    norm_x: f64,
+    norm_y: f64,
+    progress: f32,
+    kf_opacity: f32,
+) -> Result<RasterizedOverlay, TextRenderError> {
+    let s = (canvas_w.min(canvas_h) as f32 / 1080.0).clamp(0.32, 2.0);
+    let accent = parse_hex_color(accent_hex, [45, 212, 191, 255]);
+    let slide = 1.0 - (1.0 - (progress * 3.2).clamp(0.0, 1.0)).powi(3);
+    let alpha = (progress * 4.0).clamp(0.0, 1.0)
+        * (if progress > 0.85 {
+            ((1.0 - progress) / 0.15).clamp(0.0, 1.0)
+        } else {
+            1.0
+        })
+        * kf_opacity;
+
+    let loc_fs = (30.0 * s).max(14.0);
+    let det_fs = (19.0 * s).max(10.0);
+    let meta_fs = (15.0 * s).max(9.0);
+
+    let mut l_buf = Buffer::new(font_system, Metrics::new(loc_fs, loc_fs * 1.2));
+    l_buf.set_text(
+        location,
+        &Attrs::new().family(Family::SansSerif).weight(Weight::BOLD),
+        Shaping::Advanced,
+        None,
+    );
+    let (lw, lh) = measure_buffer(font_system, &mut l_buf, loc_fs * 1.2);
+
+    let has_det = !detail.trim().is_empty();
+    let mut d_buf = Buffer::new(font_system, Metrics::new(det_fs, det_fs * 1.22));
+    let (dw, dh) = if has_det {
+        d_buf.set_text(
+            detail,
+            &Attrs::new().family(Family::SansSerif),
+            Shaping::Advanced,
+            None,
+        );
+        measure_buffer(font_system, &mut d_buf, det_fs * 1.22)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let has_meta = coords_or_time.is_some_and(|m| !m.trim().is_empty());
+    let mut m_buf = Buffer::new(font_system, Metrics::new(meta_fs, meta_fs * 1.2));
+    let (mw, mh) = if let Some(m) = coords_or_time.filter(|t| !t.trim().is_empty()) {
+        m_buf.set_text(
+            m,
+            &Attrs::new().family(Family::Monospace),
+            Shaping::Advanced,
+            None,
+        );
+        measure_buffer(font_system, &mut m_buf, meta_fs * 1.2)
+    } else {
+        (0.0, 0.0)
+    };
+
+    let margin = 14.0 * s;
+    let pad_x = 20.0 * s;
+    let pad_y = 14.0 * s;
+    let pin_w = 24.0 * s;
+    let card_w = (lw.max(dw).max(mw) + pad_x * 2.0 + pin_w).min(canvas_w as f32 * 0.56);
+    let card_h = (if has_meta { mh + 4.0 * s } else { 0.0 })
+        + lh
+        + (if has_det { dh + 4.0 * s } else { 0.0 })
+        + pad_y * 2.0;
+
+    let pix_w = (card_w + margin * 2.0).ceil() as u32;
+    let pix_h = (card_h + margin * 2.0).ceil() as u32;
+    let mut pixmap = new_pixmap(pix_w, pix_h)?;
+
+    draw_soft_shadow(
+        &mut pixmap,
+        margin,
+        margin,
+        card_w,
+        card_h,
+        10.0 * s,
+        8.0 * s,
+        4.0 * s,
+        110,
+    );
+    fill_rounded_rect(
+        &mut pixmap,
+        margin,
+        margin,
+        card_w,
+        card_h,
+        10.0 * s,
+        [19, 23, 25, 206],
+    );
+    fill_rounded_rect(
+        &mut pixmap,
+        margin,
+        margin + 8.0 * s,
+        4.0 * s,
+        card_h - 16.0 * s,
+        2.0 * s,
+        accent,
+    );
+
+    let px = margin + pad_x * 0.8 + 6.0 * s;
+    let py = margin + card_h * 0.44;
+    draw_circle(&mut pixmap, px, py, 7.5 * s, accent);
+    draw_circle(&mut pixmap, px, py, 3.0 * s, [19, 23, 25, 255]);
+
+    let tx = margin + pad_x + pin_w * 0.85;
+    let mut ty = margin + pad_y;
+    if has_meta {
+        draw_buffer(
+            font_system,
+            swash_cache,
+            &mut m_buf,
+            &mut pixmap,
+            tx,
+            ty,
+            accent,
+        );
+        ty += mh + 4.0 * s;
+    }
+    draw_buffer(
+        font_system,
+        swash_cache,
+        &mut l_buf,
+        &mut pixmap,
+        tx,
+        ty,
+        [246, 248, 250, 255],
+    );
+    ty += lh + 4.0 * s;
+    if has_det {
+        draw_buffer(
+            font_system,
+            swash_cache,
+            &mut d_buf,
+            &mut pixmap,
+            tx,
+            ty,
+            [186, 196, 204, 255],
+        );
+    }
+
+    let slide_offset = ((1.0 - slide) * -28.0 * s).round() as i32;
+    let x_px = (norm_x * canvas_w as f64 - pix_w as f64 * 0.5).round() as i32 + slide_offset;
+    let y_px = (norm_y * canvas_h as f64 - pix_h as f64 * 0.5).round() as i32;
+    Ok(RasterizedOverlay {
+        width: pix_w,
+        height: pix_h,
+        x_px,
+        y_px,
+        rgba: pixmap_to_straight_rgba(&pixmap, alpha),
     })
 }
 

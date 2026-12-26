@@ -51,6 +51,7 @@
       <aside class="left-pane">
         <div class="tab-bar">
           <button class="tab-btn active" data-tab="director">AI 导演</button>
+          <button class="tab-btn" data-tab="transcript">文字剪辑</button>
           <button class="tab-btn" data-tab="library">素材库</button>
           <button class="tab-btn" data-tab="pack">包装</button>
           <button class="tab-btn" data-tab="collab">协作 <span id="marker-count" class="pill-mini">0</span></button>
@@ -90,6 +91,29 @@
             <button id="btn-dir-beats" type="button" class="chip-btn">自动踩点对齐</button>
             <button id="btn-dir-polish" type="button" class="chip-btn btn-primary-outline">导演一键精修</button>
           </div>
+          <div class="section-label">音频精修与智能配乐</div>
+          <div class="stack-form">
+            <div class="row-2">
+              <select id="dir-voice-preset">
+                <option value="broadcast-warm">广播暖声</option>
+                <option value="podcast-studio">播客棚录</option>
+                <option value="voice-isolation">人声隔离</option>
+                <option value="standard">标准降噪</option>
+              </select>
+              <button id="btn-dir-enhance" type="button" class="chip-btn">人声精修</button>
+            </div>
+            <button id="btn-dir-remix" type="button" class="chip-btn btn-primary-outline btn-block">BGM 自动重混（匹配片长收尾）</button>
+          </div>
+        </div>
+
+        <div id="tab-transcript" class="tab-body">
+          <div class="row-2">
+            <button id="btn-tr-refresh" type="button" class="btn btn-sm">刷新文稿</button>
+            <button id="btn-tr-trim" type="button" class="btn btn-accent btn-sm">去气口/口癖</button>
+          </div>
+          <div id="tr-summary" class="muted mono">点击刷新加载时间线字幕与词级停顿</div>
+          <div id="tr-tokens" class="token-flow"></div>
+          <button id="btn-tr-apply" type="button" class="btn btn-primary btn-sm btn-block" disabled>应用选中删除</button>
         </div>
 
         <div id="tab-library" class="tab-body">

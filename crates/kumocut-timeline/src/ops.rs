@@ -1150,6 +1150,43 @@ impl TimelineProject {
                     }
                 }
             }
+            VectorOverlayKind::CalloutPointer { label, .. } => {
+                if label.trim().is_empty() {
+                    return Err(TimelineError::InvalidParam(
+                        "callout_pointer label cannot be empty".to_string(),
+                    ));
+                }
+            }
+            VectorOverlayKind::HighlightBox { box_w, box_h, .. } => {
+                if *box_w <= 0.0 || *box_h <= 0.0 {
+                    return Err(TimelineError::InvalidParam(
+                        "highlight_box width and height must be positive".to_string(),
+                    ));
+                }
+            }
+            VectorOverlayKind::ProgressTracker {
+                total_duration_sec, ..
+            } => {
+                if !total_duration_sec.is_finite() || *total_duration_sec <= 0.0 {
+                    return Err(TimelineError::InvalidParam(
+                        "progress_tracker total_duration_sec must be positive".to_string(),
+                    ));
+                }
+            }
+            VectorOverlayKind::HookTitleCard { headline, .. } => {
+                if headline.trim().is_empty() {
+                    return Err(TimelineError::InvalidParam(
+                        "hook_title_card headline cannot be empty".to_string(),
+                    ));
+                }
+            }
+            VectorOverlayKind::LocationStamp { location, .. } => {
+                if location.trim().is_empty() {
+                    return Err(TimelineError::InvalidParam(
+                        "location_stamp location cannot be empty".to_string(),
+                    ));
+                }
+            }
         }
 
         let id = self.alloc_id("vec");

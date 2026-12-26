@@ -492,26 +492,47 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
     }
 
     for vec_ov in &project.vector_overlays {
-        if let crate::model::VectorOverlayKind::BarChart { items, .. } = &vec_ov.kind {
-            if items.is_empty() {
-                issues.push(ValidationIssue {
-                    severity: IssueSeverity::Error,
-                    item_id: Some(vec_ov.id.clone()),
-                    message: "bar_chart overlay requires at least one item".to_string(),
-                });
-            }
-            for bi in items {
-                if !bi.value.is_finite() || bi.value < 0.0 {
+        match &vec_ov.kind {
+            crate::model::VectorOverlayKind::BarChart { items, .. } => {
+                if items.is_empty() {
                     issues.push(ValidationIssue {
                         severity: IssueSeverity::Error,
                         item_id: Some(vec_ov.id.clone()),
-                        message: format!(
-                            "bar_chart item '{}' value must be finite and >= 0 (got {})",
-                            bi.label, bi.value
-                        ),
+                        message: "bar_chart overlay requires at least one item".to_string(),
                     });
                 }
+                for bi in items {
+                    if !bi.value.is_finite() || bi.value < 0.0 {
+                        issues.push(ValidationIssue {
+                            severity: IssueSeverity::Error,
+                            item_id: Some(vec_ov.id.clone()),
+                            message: format!(
+                                "bar_chart item '{}' value must be finite and >= 0 (got {})",
+                                bi.label, bi.value
+                            ),
+                        });
+                    }
+                }
             }
+            crate::model::VectorOverlayKind::HighlightBox { box_w, box_h, .. }
+                if !box_w.is_finite() || !box_h.is_finite() || *box_w <= 0.0 || *box_h <= 0.0 =>
+            {
+                issues.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    item_id: Some(vec_ov.id.clone()),
+                    message: "highlight_box box_w and box_h must be > 0".to_string(),
+                });
+            }
+            crate::model::VectorOverlayKind::ProgressTracker {
+                total_duration_sec, ..
+            } if !total_duration_sec.is_finite() || *total_duration_sec <= 0.0 => {
+                issues.push(ValidationIssue {
+                    severity: IssueSeverity::Error,
+                    item_id: Some(vec_ov.id.clone()),
+                    message: "progress_tracker total_duration_sec must be > 0".to_string(),
+                });
+            }
+            _ => {}
         }
     }
 

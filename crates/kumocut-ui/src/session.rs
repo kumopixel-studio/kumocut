@@ -14,19 +14,21 @@ use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
 use kumocut_assets::{analyze_wav, synthesize_starter_sfx};
 use kumocut_render::{
     AsrOptions, DirectorAutoEditOptions, DirectorGenre, RenderError, RenderOptions, RenderResult,
-    TranscriptImportBackend, apply_transcript_to_project, audit_cut_continuity, auto_grade_project,
-    auto_reframe_project, director_auto_edit, director_polish, probe_media, render_frame_rgba,
-    render_project, snap_timeline_to_beats, transcribe_media,
+    TextEditOptions, TranscriptImportBackend, apply_text_edits, apply_transcript_to_project,
+    audit_cut_continuity, auto_grade_project, auto_reframe_project,
+    build_editable_transcript_from_subtitles, director_auto_edit, director_polish,
+    enhance_speech_file, probe_media, remix_bgm_to_duration, render_frame_rgba, render_project,
+    snap_timeline_to_beats, transcribe_media,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
 use kumocut_timeline::{
     ClipMotion, EffectKind, FitMode, LutConfig, MacroParams, OverlayKind, OverlayParams,
     PreviewState, SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimelineError,
-    TimelineInspection, TimelineProject, TransitionKind, WeChatTheme, apply_macro,
-    load_or_init_preview_state, load_preview_state, load_project, mutate_preview_state_locked,
-    redo as redo_timeline, save_preview_state, save_project, undo as undo_timeline,
-    update_project_locked, with_project_lock,
+    TimelineInspection, TimelineProject, TransitionKind, VoicePolishPreset, WeChatTheme,
+    apply_macro, load_or_init_preview_state, load_preview_state, load_project,
+    mutate_preview_state_locked, redo as redo_timeline, save_preview_state, save_project,
+    undo as undo_timeline, update_project_locked, with_project_lock,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -1852,6 +1854,134 @@ impl SessionCore {
         Ok(serde_json::json!({ "report": report, "snapshot": snap }))
     }
 
+    fn get_transcript(&self, min_pause_sec: f64) -> Result<serde_json::Value, UiError> {
+        let project = with_project_lock(&self.project_path, || load_project(&self.project_path))?;
+        let tr = build_editable_transcript_from_subtitles(&project, min_pause_sec);
+        Ok(serde_json::to_value(tr)?)
+    }
+
+    fn apply_transcript_edit(
+        &self,
+        opts: TextEditOptions,
+        min_pause_sec: f64,
+        emit_event: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let mut rep_opt = None;
+        let mut next_tr = None;
+        update_project_locked(&self.project_path, "ui", |project| {
+            let tr = build_editable_transcript_from_subtitles(project, min_pause_sec);
+            let rep = apply_text_edits(project, &tr, &opts)
+                .map_err(|e| TimelineError::InvalidParam(e.to_string()))?;
+            next_tr = Some(build_editable_transcript_from_subtitles(
+                project,
+                min_pause_sec,
+            ));
+            rep_opt = Some(rep);
+            Ok(())
+        })?;
+        let snap = self.reload_and_render(emit_event)?;
+        Ok(serde_json::json!({
+            "report": rep_opt,
+            "transcript": next_tr,
+            "snapshot": snap
+        }))
+    }
+
+    fn run_remix_bgm(
+        &self,
+        bgm_path: Option<String>,
+        target_duration_sec: Option<f64>,
+        volume_db: f32,
+        emit_event: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let cur = with_project_lock(&self.project_path, || load_project(&self.project_path))?;
+        let src_path = bgm_path
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| cur.bgm_track.first().map(|b| b.source.clone()))
+            .ok_or_else(|| {
+                UiError::Http("no BGM path provided and timeline has no existing BGM".to_string())
+            })?;
+        let target_dur = target_duration_sec
+            .unwrap_or_else(|| cur.total_duration_sec().max(1.0))
+            .max(1.0);
+        let parent = self
+            .project_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = self
+            .project_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("kumocut");
+        let out_wav = parent.join(format!("{stem}_bgm_remix.wav"));
+        let report = remix_bgm_to_duration(Path::new(&src_path), target_dur, &out_wav)?;
+        update_project_locked(&self.project_path, "ui", |project| {
+            project.bgm_track.clear();
+            project.add_bgm(
+                &report.output_path,
+                0.0,
+                Some(report.output_duration_sec),
+                volume_db,
+                false,
+                0.8,
+                1.4,
+                None,
+            )?;
+            Ok(())
+        })?;
+        let snap = self.reload_metadata_only(emit_event)?;
+        Ok(serde_json::json!({ "report": report, "snapshot": snap }))
+    }
+
+    fn run_enhance_speech(
+        &self,
+        input_path: Option<String>,
+        preset_str: &str,
+        emit_event: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let preset: VoicePolishPreset = preset_str.parse().map_err(UiError::Http)?;
+        let cur = with_project_lock(&self.project_path, || load_project(&self.project_path))?;
+        let src_path = input_path
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| cur.audio_beds.first().map(|b| b.source.clone()))
+            .or_else(|| cur.video_track.first().map(|v| v.source.clone()))
+            .ok_or_else(|| {
+                UiError::Http(
+                    "no input path provided and timeline has no audio beds or video clips"
+                        .to_string(),
+                )
+            })?;
+        let parent = self
+            .project_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = self
+            .project_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("kumocut");
+        let safe_preset = preset_str.replace(['/', '\\', ' '], "_");
+        let out_wav = parent.join(format!("{stem}_voice_{safe_preset}.wav"));
+        let report = enhance_speech_file(Path::new(&src_path), &out_wav, preset)?;
+        update_project_locked(&self.project_path, "ui", |project| {
+            for bed in &mut project.audio_beds {
+                if bed.source == src_path {
+                    bed.source = report.output_path.clone();
+                    bed.voice_polish = true;
+                    bed.voice_preset = preset;
+                }
+            }
+            Ok(())
+        })?;
+        let snap = self.reload_metadata_only(emit_event)?;
+        Ok(serde_json::json!({ "report": report, "snapshot": snap }))
+    }
+
     fn update_clip_props(
         &self,
         req: ClipPropsUpdate,
@@ -2416,6 +2546,98 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                             .and_then(|x| x.as_bool())
                             .unwrap_or(true);
                         match core.run_director_polish(sb, ar, ag, true) {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Get, "/transcript") => {
+                        let min_pause = query_map
+                            .get("min_pause_sec")
+                            .and_then(|s| s.parse::<f64>().ok())
+                            .unwrap_or(0.35);
+                        match core.get_transcript(min_pause) {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                500,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/transcript/trim-fillers") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let min_pause = v
+                            .get("min_pause_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.35);
+                        let max_pause = v
+                            .get("max_pause_sec")
+                            .and_then(|x| x.as_f64())
+                            .or(Some(0.40));
+                        let breath_pad = v
+                            .get("breath_pad_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.14);
+                        let opts = TextEditOptions {
+                            remove_fillers: true,
+                            max_pause_sec: max_pause,
+                            breath_pad_sec: breath_pad,
+                            ..Default::default()
+                        };
+                        match core.apply_transcript_edit(opts, min_pause, true) {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/transcript/apply") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let min_pause = v
+                            .get("min_pause_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.35);
+                        let opts: TextEditOptions = serde_json::from_value(v).unwrap_or_default();
+                        match core.apply_transcript_edit(opts, min_pause, true) {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/remix-bgm") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let bgm_path = v.get("bgm_path").and_then(|x| x.as_str()).map(String::from);
+                        let target_dur = v.get("target_duration_sec").and_then(|x| x.as_f64());
+                        let vol_db =
+                            v.get("volume_db").and_then(|x| x.as_f64()).unwrap_or(-14.0) as f32;
+                        match core.run_remix_bgm(bgm_path, target_dur, vol_db, true) {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/enhance-speech") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let input_path = v
+                            .get("input_path")
+                            .and_then(|x| x.as_str())
+                            .map(String::from);
+                        let preset = v
+                            .get("preset")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("broadcast-warm");
+                        match core.run_enhance_speech(input_path, preset, true) {
                             Ok(val) => json_response(200, &val),
                             Err(err) => json_response(
                                 400,

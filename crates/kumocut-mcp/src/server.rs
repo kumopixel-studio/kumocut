@@ -11,7 +11,7 @@ use tempfile::TempDir;
 use kumocut_assets::{
     AssetCatalog, AssetQuery, AssetTier, AssetType, SplitVariationsOptions, analyze_wav,
     fetch_bigsoundbank_cc0_starter, install_pack_from_source, split_audio_variations,
-    synthesize_cinema_sfx,
+    synthesize_cinema_luts, synthesize_cinema_sfx,
 };
 use kumocut_render::{
     AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions,
@@ -1852,6 +1852,80 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             })?;
             Ok(json!({ "added_id": id, "timeline": inspection }))
         }
+        "timeline_add_callout" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let start_sec = req_f64(args, "start_sec")?;
+            let end_sec = req_f64(args, "end_sec")?;
+            let x = opt_f64(args, "x").unwrap_or(0.30);
+            let y = opt_f64(args, "y").unwrap_or(0.30);
+            let target_x = req_f64(args, "target_x")? as f32;
+            let target_y = req_f64(args, "target_y")? as f32;
+            let label = req_str(args, "label")?.to_string();
+            let sublabel = opt_str(args, "sublabel").unwrap_or("").to_string();
+            let accent_color = opt_str(args, "accent_color")
+                .unwrap_or("#2DD4BF")
+                .to_string();
+            let theme = match opt_str(args, "theme").unwrap_or("dark") {
+                "light" => WeChatTheme::Light,
+                _ => WeChatTheme::Dark,
+            };
+            let (id, inspection) = mutate_project(proj_path, |p| {
+                Ok(p.add_vector_overlay(
+                    start_sec,
+                    end_sec,
+                    x,
+                    y,
+                    VectorOverlayKind::CalloutPointer {
+                        target_x,
+                        target_y,
+                        label,
+                        sublabel,
+                        accent_color,
+                        theme,
+                    },
+                )?)
+            })?;
+            Ok(json!({ "added_id": id, "timeline": inspection }))
+        }
+        "timeline_add_highlight_box" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let start_sec = req_f64(args, "start_sec")?;
+            let end_sec = req_f64(args, "end_sec")?;
+            let box_x = req_f64(args, "box_x")? as f32;
+            let box_y = req_f64(args, "box_y")? as f32;
+            let box_w = req_f64(args, "box_w")? as f32;
+            let box_h = req_f64(args, "box_h")? as f32;
+            let label = opt_str(args, "label").map(ToString::to_string);
+            let accent_color = opt_str(args, "accent_color")
+                .unwrap_or("#D6A35D")
+                .to_string();
+            let (id, inspection) = mutate_project(proj_path, |p| {
+                Ok(p.add_vector_overlay(
+                    start_sec,
+                    end_sec,
+                    box_x as f64,
+                    box_y as f64,
+                    VectorOverlayKind::HighlightBox {
+                        box_x,
+                        box_y,
+                        box_w,
+                        box_h,
+                        label,
+                        accent_color,
+                    },
+                )?)
+            })?;
+            Ok(json!({ "added_id": id, "timeline": inspection }))
+        }
+        "asset_synth_luts" => {
+            let dir = Path::new(req_str(args, "dir")?);
+            let files = synthesize_cinema_luts(dir)?;
+            let paths: Vec<String> = files
+                .iter()
+                .map(|p| p.to_string_lossy().to_string())
+                .collect();
+            Ok(json!({ "created": paths }))
+        }
         "timeline_set_audio_visualizer" => {
             let proj_path = Path::new(req_str(args, "project")?);
             let style = opt_str(args, "style").unwrap_or("spectrum_bars");
@@ -3045,6 +3119,57 @@ fn tool_definitions() -> Value {
                     "theme": { "type": "string", "enum": ["dark", "light"] }
                 },
                 "required": ["project", "start_sec", "end_sec", "title", "items"]
+            }
+        }),
+        json!({
+            "name": "timeline_add_callout",
+            "description": "Add an animated CalloutPointer arrow + label card pointing at normalized (target_x, target_y).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "start_sec": { "type": "number" },
+                    "end_sec": { "type": "number" },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "target_x": { "type": "number" },
+                    "target_y": { "type": "number" },
+                    "label": { "type": "string" },
+                    "sublabel": { "type": "string" },
+                    "accent_color": { "type": "string" },
+                    "theme": { "type": "string", "enum": ["dark", "light"] }
+                },
+                "required": ["project", "start_sec", "end_sec", "target_x", "target_y", "label"]
+            }
+        }),
+        json!({
+            "name": "timeline_add_highlight_box",
+            "description": "Add an animated dashed HighlightBox focus rectangle with optional tag label.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "start_sec": { "type": "number" },
+                    "end_sec": { "type": "number" },
+                    "box_x": { "type": "number" },
+                    "box_y": { "type": "number" },
+                    "box_w": { "type": "number" },
+                    "box_h": { "type": "number" },
+                    "label": { "type": "string" },
+                    "accent_color": { "type": "string" }
+                },
+                "required": ["project", "start_sec", "end_sec", "box_x", "box_y", "box_w", "box_h"]
+            }
+        }),
+        json!({
+            "name": "asset_synth_luts",
+            "description": "Synthesize 6 original CC0-1.0 procedural 17x17x17 .cube 3D LUTs for film/tech/documentary grading.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string" }
+                },
+                "required": ["dir"]
             }
         }),
         json!({

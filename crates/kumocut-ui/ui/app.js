@@ -28,6 +28,14 @@
     btnDirGrade: document.getElementById("btn-dir-grade"),
     btnDirBeats: document.getElementById("btn-dir-beats"),
     btnDirPolish: document.getElementById("btn-dir-polish"),
+    dirVoicePreset: document.getElementById("dir-voice-preset"),
+    btnDirEnhance: document.getElementById("btn-dir-enhance"),
+    btnDirRemix: document.getElementById("btn-dir-remix"),
+    btnTrRefresh: document.getElementById("btn-tr-refresh"),
+    btnTrTrim: document.getElementById("btn-tr-trim"),
+    btnTrApply: document.getElementById("btn-tr-apply"),
+    trSummary: document.getElementById("tr-summary"),
+    trTokens: document.getElementById("tr-tokens"),
     toast: document.getElementById("toast-banner"),
     dropOverlay: document.getElementById("drop-overlay"),
     dropSubtitle: document.getElementById("drop-subtitle"),
@@ -91,6 +99,8 @@
   let bridgeUrl = window.location?.origin?.startsWith("http") ? window.location.origin : "";
   let selectedGenre = "explainer";
   let lastAudit = null;
+  let lastTranscript = null;
+  let deletedTokenIds = new Set();
   let pxPerSec = 80;
   let previewMode = "live"; // "live" | "gpu"
   let masterVolume = 0.9;
@@ -1163,6 +1173,47 @@
     }
   }
 
+  function renderTranscriptTokens(tr) {
+    lastTranscript = tr;
+    if (!els.trTokens || !els.trSummary) return;
+    const tokens = tr?.tokens || [];
+    els.trSummary.textContent = tokens.length === 0
+      ? "暂无字幕词级数据（先导入字幕或执行 AI 一键成片）"
+      : `${tokens.length} 词段 · 口癖 ${tr.filler_count || 0} · 停顿 ${tr.long_pause_count || 0} · 总长 ${Number(tr.total_duration_sec || 0).toFixed(2)}s`;
+    els.trTokens.innerHTML = "";
+    for (const tok of tokens) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const cls = ["tok-pill"];
+      if (tok.is_filler) cls.push("tok-filler");
+      if (tok.kind === "pause") cls.push("tok-pause");
+      if (deletedTokenIds.has(tok.id)) cls.push("tok-deleted");
+      btn.className = cls.join(" ");
+      btn.textContent = tok.text;
+      btn.title = `${Number(tok.start_sec).toFixed(2)}s–${Number(tok.end_sec).toFixed(2)}s（点击标记删除）`;
+      btn.addEventListener("click", () => {
+        if (deletedTokenIds.has(tok.id)) deletedTokenIds.delete(tok.id);
+        else deletedTokenIds.add(tok.id);
+        btn.classList.toggle("tok-deleted", deletedTokenIds.has(tok.id));
+        if (els.btnTrApply) els.btnTrApply.disabled = deletedTokenIds.size === 0;
+      });
+      els.trTokens.appendChild(btn);
+    }
+    if (els.btnTrApply) els.btnTrApply.disabled = deletedTokenIds.size === 0;
+  }
+
+  async function refreshTranscript() {
+    if (!els.trTokens) return;
+    if (els.trSummary) els.trSummary.textContent = "正在加载文稿…";
+    try {
+      const tr = await rpc("get_transcript", "GET", "/transcript?min_pause_sec=0.35", null);
+      deletedTokenIds.clear();
+      renderTranscriptTokens(tr);
+    } catch (err) {
+      if (els.trSummary) els.trSummary.textContent = `加载文稿失败：${err}`;
+    }
+  }
+
   function renderHealthPopover() {
     if (!els.healthPopover) return;
     els.healthPopover.innerHTML = "";
@@ -1269,6 +1320,7 @@
         const target = btn.dataset.tab;
         document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
         document.querySelectorAll(".tab-body").forEach((p) => p.classList.toggle("active", p.id === `tab-${target}`));
+        if (target === "transcript") refreshTranscript();
       });
     });
 
@@ -1368,6 +1420,70 @@
         if (res?.snapshot) applySnapshot(res.snapshot, false);
         showToast(`导演精修完成：告警 ${res?.report?.before_warnings ?? "-"} → ${res?.report?.after_warnings ?? "-"}`, "ok");
       } catch (err) { showToast(`精修失败：${err}`, "error"); }
+    });
+
+    els.btnDirRemix?.addEventListener("click", async () => {
+      els.btnDirRemix.disabled = true;
+      showToast("正在按音乐小节智能重混 BGM 以匹配片长收尾…");
+      try {
+        const payload = {
+          bgm_path: els.dirBgmPath?.value?.trim() || null,
+          target_duration_sec: totalDuration() > 0 ? totalDuration() : null,
+          volume_db: -14.0,
+        };
+        const res = await rpc("director_remix_bgm", "POST", "/director/remix-bgm", payload);
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        showToast(`BGM 重混完成（${res?.report?.method || "-"}）：${Number(res?.report?.output_duration_sec || 0).toFixed(2)}s`, "ok");
+      } catch (err) { showToast(`BGM 重混失败：${err}`, "error"); }
+      finally { els.btnDirRemix.disabled = false; }
+    });
+
+    els.btnDirEnhance?.addEventListener("click", async () => {
+      els.btnDirEnhance.disabled = true;
+      const preset = els.dirVoicePreset?.value || "broadcast-warm";
+      showToast(`正在执行广播级人声精修（${preset}）…`);
+      try {
+        const res = await rpc("director_enhance_speech", "POST", "/director/enhance-speech", { preset });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        showToast(`人声精修完成：${res?.report?.preset || preset} (${Number(res?.report?.duration_sec || 0).toFixed(2)}s)`, "ok");
+      } catch (err) { showToast(`人声精修失败：${err}`, "error"); }
+      finally { els.btnDirEnhance.disabled = false; }
+    });
+
+    els.btnTrRefresh?.addEventListener("click", refreshTranscript);
+    els.btnTrTrim?.addEventListener("click", async () => {
+      els.btnTrTrim.disabled = true;
+      showToast("正在自动去除口癖与过长气口停顿…");
+      try {
+        const res = await rpc("transcript_trim_fillers", "POST", "/transcript/trim-fillers", {
+          min_pause_sec: 0.35,
+          max_pause_sec: 0.40,
+          breath_pad_sec: 0.14,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, true);
+        deletedTokenIds.clear();
+        if (res?.transcript) renderTranscriptTokens(res.transcript);
+        showToast(`去气口完成：移除 ${res?.report?.fillers_removed ?? 0} 个口癖，压缩 ${res?.report?.pauses_trimmed ?? 0} 处停顿`, "ok");
+      } catch (err) { showToast(`去气口失败：${err}`, "error"); }
+      finally { els.btnTrTrim.disabled = false; }
+    });
+    els.btnTrApply?.addEventListener("click", async () => {
+      if (deletedTokenIds.size === 0) return;
+      els.btnTrApply.disabled = true;
+      showToast("正在应用文字剪辑删除…");
+      try {
+        const res = await rpc("transcript_apply", "POST", "/transcript/apply", {
+          min_pause_sec: 0.35,
+          remove_fillers: false,
+          max_pause_sec: null,
+          delete_ids: Array.from(deletedTokenIds),
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, true);
+        deletedTokenIds.clear();
+        if (res?.transcript) renderTranscriptTokens(res.transcript);
+        showToast(`文字剪辑完成：时长 ${Number(res?.report?.original_duration_sec || 0).toFixed(2)}s → ${Number(res?.report?.new_duration_sec || 0).toFixed(2)}s`, "ok");
+      } catch (err) { showToast(`文字剪辑失败：${err}`, "error"); }
+      finally { els.btnTrApply.disabled = deletedTokenIds.size === 0; }
     });
 
     els.btnHealth?.addEventListener("click", () => {

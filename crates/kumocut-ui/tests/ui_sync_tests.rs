@@ -624,3 +624,108 @@ fn v15_web_studio_static_audit_and_director_http_routes() {
     );
     assert_eq!(sc, 200, "subtitle add failed: {sub_resp}");
 }
+
+#[test]
+fn v205_transcript_and_studio_audio_http_routes() {
+    use kumocut_timeline::TimedWord;
+
+    let dir = TempDir::new().unwrap();
+    let video_path = dir.path().join("talk_clip.mp4");
+    let project_path = dir.path().join("v205.timeline.json");
+    create_synthetic_video(&video_path);
+
+    let bgm_wav = dir.path().join("bgm_long.wav");
+    let bgm_status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:duration=6:sample_rate=48000",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+        ])
+        .arg(&bgm_wav)
+        .status()
+        .expect("ffmpeg bgm synth");
+    assert!(bgm_status.success());
+
+    let mut project = TimelineProject::new_with_preset("v205_ui", ProjectPreset::Landscape16x9);
+    project
+        .add_video_clip(
+            video_path.to_string_lossy().as_ref(),
+            0.0,
+            2.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_subtitle_with_words(
+            0.1,
+            1.6,
+            "嗯 你好世界",
+            SubtitleStyle::Default,
+            SubtitlePosition::Bottom,
+            kumocut_timeline::SubtitleAnimation::KaraokePop,
+            vec![
+                TimedWord {
+                    text: "嗯".to_string(),
+                    start_sec: 0.1,
+                    end_sec: 0.4,
+                    confidence: None,
+                    is_filler: true,
+                },
+                TimedWord {
+                    text: "你好世界".to_string(),
+                    start_sec: 0.9,
+                    end_sec: 1.6,
+                    confidence: None,
+                    is_filler: false,
+                },
+            ],
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (tc, tr) = http_request(&base, "GET", "/transcript?min_pause_sec=0.35", None);
+    assert_eq!(tc, 200, "GET /transcript failed: {tr}");
+    assert_eq!(tr["filler_count"], 1);
+    assert!(!tr["tokens"].as_array().unwrap().is_empty());
+
+    let (trc, trim_res) = http_request(
+        &base,
+        "POST",
+        "/transcript/trim-fillers",
+        Some(r#"{"min_pause_sec":0.35,"max_pause_sec":0.40,"breath_pad_sec":0.14}"#),
+    );
+    assert_eq!(trc, 200, "POST /transcript/trim-fillers failed: {trim_res}");
+    assert_eq!(trim_res["report"]["fillers_removed"], 1);
+
+    let (rc, remix) = http_request(
+        &base,
+        "POST",
+        "/director/remix-bgm",
+        Some(
+            &json!({ "bgm_path": bgm_wav.to_string_lossy(), "target_duration_sec": 3.0 })
+                .to_string(),
+        ),
+    );
+    assert_eq!(rc, 200, "POST /director/remix-bgm failed: {remix}");
+    assert!(remix["report"]["output_duration_sec"].as_f64().unwrap() > 2.0);
+
+    let (ec, enh) = http_request(
+        &base,
+        "POST",
+        "/director/enhance-speech",
+        Some(r#"{"preset":"broadcast-warm"}"#),
+    );
+    assert_eq!(ec, 200, "POST /director/enhance-speech failed: {enh}");
+    assert_eq!(enh["report"]["preset"], "broadcast_warm");
+}
