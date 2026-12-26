@@ -2807,3 +2807,118 @@ fn v2087_http_emphasize_subtitles_and_riser_impacts() {
     assert_eq!(rc2, 200);
     assert_eq!(rrep2["report"]["combos_added"], 0, "{rrep2}");
 }
+
+#[test]
+fn v2091_http_climax_stings_and_speed_ramps() {
+    let tmp = TempDir::new().unwrap();
+    let clip = tmp.path().join("src16.mp4");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1d2633:size=320x180:r=24:d=16.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let bgm = tmp.path().join("bgm.wav");
+    let bst = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=110:duration=16.0",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            "-y",
+            bgm.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(bst.success());
+
+    let project_path = tmp.path().join("qa_v2091.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "qa_v2091",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    for i in 0..4 {
+        project
+            .add_video_clip(
+                clip.to_string_lossy().to_string(),
+                (i * 4) as f64,
+                ((i + 1) * 4) as f64,
+                0.0,
+                true,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    project
+        .add_bgm(
+            bgm.to_string_lossy().to_string(),
+            0.0,
+            Some(16.0),
+            -12.0,
+            false,
+            0.2,
+            0.8,
+            None,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (sc1, srep1) = http_request(
+        &base,
+        "POST",
+        "/director/climax-stings",
+        Some(
+            &json!({ "genre": "hype-montage", "max_stings": 2, "include_visual_fx": true })
+                .to_string(),
+        ),
+    );
+    assert_eq!(sc1, 200, "climax-stings failed: {srep1}");
+    assert!(
+        srep1["report"]["stings_added"].as_u64().unwrap() >= 1,
+        "{srep1}"
+    );
+
+    let (sc2, srep2) = http_request(&base, "POST", "/director/climax-stings", Some("{}"));
+    assert_eq!(sc2, 200);
+    assert_eq!(srep2["report"]["stings_added"], 0, "{srep2}");
+
+    let (rc1, rrep1) = http_request(
+        &base,
+        "POST",
+        "/director/speed-ramps",
+        Some(&json!({ "genre": "hype-montage", "max_ramps": 3 }).to_string()),
+    );
+    assert_eq!(rc1, 200, "speed-ramps failed: {rrep1}");
+    assert!(
+        rrep1["report"]["ramps_applied"].as_u64().unwrap() >= 2,
+        "{rrep1}"
+    );
+
+    let (rc2, rrep2) = http_request(&base, "POST", "/director/speed-ramps", Some("{}"));
+    assert_eq!(rc2, 200);
+    assert_eq!(rrep2["report"]["ramps_applied"], 0, "{rrep2}");
+}

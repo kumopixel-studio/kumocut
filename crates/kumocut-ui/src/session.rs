@@ -16,20 +16,20 @@ use kumocut_render::{
     AsrOptions, BrandKitOptions, DirectorAutoEditOptions, DirectorGenre, GifExportOptions,
     HwEncoderInfo, ProviderRegistry, RenderBackend, RenderError, RenderOptions, RenderResult,
     TextEditOptions, ThumbnailLayout, TranscriptImportBackend, align_cuts_to_speech,
-    apply_brand_kit, apply_dialogue_j_cuts, apply_edge_safe_blur_fill, apply_genre_cinema_look,
-    apply_smart_transitions_with_l_cut, apply_text_edits, apply_transcript_to_project,
-    audit_audio_mix_balance, audit_cut_continuity, audit_documentary, audit_retention_pacing,
-    audit_subtitle_readability, auto_balance_audio_mix, auto_fix_quality_gate,
-    auto_generate_chapters, auto_grade_project, auto_punch_in_project, auto_reframe_project,
-    auto_sfx_project, build_cold_open_hook, build_editable_transcript_from_subtitles,
-    build_short_project_from_candidate, detect_available_hw_encoders, detect_framing_bars,
-    detect_media_baked_text, director_auto_edit, director_polish, duck_clip_ambience_for_voiceover,
-    emphasize_subtitle_keywords, enhance_speech_file, evaluate_quality_gate,
-    export_animated_preview, export_documentary_bundle, export_multi_aspect,
-    export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
-    generate_project_proxies, inject_music_breath_dropouts, inject_pattern_interrupts,
-    inject_riser_impact_combos, plan_documentary_gaps, probe_media, probe_provider_account,
-    remix_bgm_to_duration, render_frame_rgba, render_project,
+    apply_brand_kit, apply_choreographed_speed_ramps, apply_dialogue_j_cuts,
+    apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions_with_l_cut,
+    apply_text_edits, apply_transcript_to_project, audit_audio_mix_balance, audit_cut_continuity,
+    audit_documentary, audit_retention_pacing, audit_subtitle_readability, auto_balance_audio_mix,
+    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
+    auto_reframe_project, auto_sfx_project, build_cold_open_hook,
+    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
+    detect_available_hw_encoders, detect_framing_bars, detect_media_baked_text, director_auto_edit,
+    director_polish, duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords,
+    enhance_speech_file, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
+    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
+    generate_project_proxies, inject_climax_stings, inject_music_breath_dropouts,
+    inject_pattern_interrupts, inject_riser_impact_combos, plan_documentary_gaps, probe_media,
+    probe_provider_account, remix_bgm_to_duration, render_frame_rgba, render_project,
     render_project_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
     snap_dialogue_cuts_to_silence, snap_timeline_to_beats, synth_narration_segment,
     transcribe_media, try_auto_transcribe_for_shorts,
@@ -3812,6 +3812,135 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                         None => json_response(
                                             500,
                                             &serde_json::json!({ "ok": false, "error": "missing report" }),
+                                        ),
+                                    },
+                                    Err(err) => json_response(
+                                        400,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                    (Method::Post, "/director/climax-stings") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let genre_str = v
+                            .get("genre")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("hype-montage");
+                        let max_stings = v
+                            .get("max_stings")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(2)
+                            .clamp(1, 4) as usize;
+                        let include_visual_fx = v
+                            .get("include_visual_fx")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(true);
+                        match genre_str.parse::<DirectorGenre>() {
+                            Err(msg) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": msg }),
+                            ),
+                            Ok(genre) => {
+                                let sfx_dir = core
+                                    .project_path
+                                    .parent()
+                                    .filter(|p| !p.as_os_str().is_empty())
+                                    .unwrap_or_else(|| Path::new("."))
+                                    .join("auto_sfx");
+                                let mut rep_res: Option<Result<_, String>> = None;
+                                let update_res = {
+                                    let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                                    update_project_locked(&core.project_path, "ui", |project| {
+                                        rep_res = Some(
+                                            inject_climax_stings(
+                                                project,
+                                                &sfx_dir,
+                                                genre,
+                                                max_stings,
+                                                include_visual_fx,
+                                            )
+                                            .map_err(|e| e.to_string()),
+                                        );
+                                        Ok(())
+                                    })
+                                };
+                                match update_res {
+                                    Ok(_) => match rep_res {
+                                        Some(Ok(rep)) => match core.reload_metadata_only(true) {
+                                            Ok(snapshot) => json_response(
+                                                200,
+                                                &serde_json::json!({
+                                                    "ok": true,
+                                                    "report": rep,
+                                                    "snapshot": snapshot
+                                                }),
+                                            ),
+                                            Err(err) => json_response(
+                                                500,
+                                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                            ),
+                                        },
+                                        Some(Err(msg)) => json_response(
+                                            400,
+                                            &serde_json::json!({ "ok": false, "error": msg }),
+                                        ),
+                                        None => json_response(
+                                            500,
+                                            &serde_json::json!({ "ok": false, "error": "missing report" }),
+                                        ),
+                                    },
+                                    Err(err) => json_response(
+                                        400,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                    (Method::Post, "/director/speed-ramps") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let genre_str = v
+                            .get("genre")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("hype-montage");
+                        let max_ramps = v
+                            .get("max_ramps")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(3)
+                            .clamp(1, 6) as usize;
+                        match genre_str.parse::<DirectorGenre>() {
+                            Err(msg) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": msg }),
+                            ),
+                            Ok(genre) => {
+                                let mut rep_opt = None;
+                                let update_res = {
+                                    let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                                    update_project_locked(&core.project_path, "ui", |project| {
+                                        rep_opt = Some(apply_choreographed_speed_ramps(
+                                            project, genre, max_ramps,
+                                        ));
+                                        Ok(())
+                                    })
+                                };
+                                match update_res {
+                                    Ok(_) => match core.reload_metadata_only(true) {
+                                        Ok(snapshot) => json_response(
+                                            200,
+                                            &serde_json::json!({
+                                                "ok": true,
+                                                "report": rep_opt,
+                                                "snapshot": snapshot
+                                            }),
+                                        ),
+                                        Err(err) => json_response(
+                                            500,
+                                            &serde_json::json!({ "ok": false, "error": err.to_string() }),
                                         ),
                                     },
                                     Err(err) => json_response(

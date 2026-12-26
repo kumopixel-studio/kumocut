@@ -55,6 +55,8 @@
     btnMusicBreath: document.getElementById("btn-music-breath"),
     btnEmphasizeSubtitles: document.getElementById("btn-emphasize-subtitles"),
     btnRiserImpacts: document.getElementById("btn-riser-impacts"),
+    btnClimaxStings: document.getElementById("btn-climax-stings"),
+    btnSpeedRamps: document.getElementById("btn-speed-ramps"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2126,6 +2128,49 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`渐强组合注入失败：${err}`, "error"); }
       finally { els.btnRiserImpacts.disabled = false; }
+    });
+
+    els.btnClimaxStings?.addEventListener("click", async () => {
+      els.btnClimaxStings.disabled = true;
+      showToast(`正在按 [${selectedGenre}] 同步注入高潮三联爆发…`);
+      try {
+        const res = await rpc("climax_stings", "POST", "/director/climax-stings", {
+          genre: selectedGenre,
+          max_stings: 2,
+          include_visual_fx: true,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `高潮三联爆发：新增 ${r.stings_added ?? 0} 组（抽离 ${r.breath_dropouts_added ?? 0} · 音效 ${r.sfx_combos_added ?? 0} · 冲击 ${r.visual_fx_added ?? 0}）`;
+        if (els.mixStatus) {
+          els.mixStatus.textContent = msg;
+          els.mixStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.stings_added ?? 0) > 0 ? "ok" : "info");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`高潮三联注入失败：${err}`, "error"); }
+      finally { els.btnClimaxStings.disabled = false; }
+    });
+
+    els.btnSpeedRamps?.addEventListener("click", async () => {
+      els.btnSpeedRamps.disabled = true;
+      showToast(`正在按 [${selectedGenre}] 应用曲线变速卡点…`);
+      try {
+        const res = await rpc("speed_ramps", "POST", "/director/speed-ramps", {
+          genre: selectedGenre,
+          max_ramps: 3,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `曲线变速：应用 ${r.ramps_applied ?? 0} 段（跳过对白 ${r.skipped_dialogue ?? 0} · 时长 ${r.total_duration_before_sec ?? 0}s→${r.total_duration_after_sec ?? 0}s）`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.ramps_applied ?? 0) > 0 ? "ok" : "info");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`曲线变速应用失败：${err}`, "error"); }
+      finally { els.btnSpeedRamps.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {
