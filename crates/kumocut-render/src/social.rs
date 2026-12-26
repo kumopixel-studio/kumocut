@@ -6181,7 +6181,17 @@ pub fn upgrade_closing_hero_shot(
     } else {
         prev_motions.iter().sum::<f64>() / prev_motions.len() as f64
     };
-    let static_tail = project.video_track.len() >= 2 && old_motion < 2.2 && avg_prev_motion >= 6.0;
+    let last_clip_ref = &project.video_track[last_idx];
+    let has_cam_motion = last_clip_ref.motion != ClipMotion::None
+        || last_clip_ref.keyframes.iter().any(|k| {
+            matches!(
+                k.property,
+                KeyframeProperty::Scale | KeyframeProperty::X | KeyframeProperty::Y
+            )
+        });
+    let static_thr = if has_cam_motion { 1.25 } else { 2.2 };
+    let static_tail =
+        project.video_track.len() >= 2 && old_motion < static_thr && avg_prev_motion >= 6.0;
     let needs_upgrade = old_intr
         || old_score < 16.0
         || static_tail
@@ -6315,7 +6325,7 @@ pub fn upgrade_closing_hero_shot(
     };
 
     let clears_intr = old_intr && !best_intr;
-    let lifts_static = old_motion < 2.2 && best_motion >= 4.0;
+    let lifts_static = old_motion < static_thr && best_motion >= 4.0;
     let beats_score = best_rank > old_score + 4.0;
     if !clears_intr && !lifts_static && !beats_score {
         let fade_out_added = ensure_closing_fade_out(project);

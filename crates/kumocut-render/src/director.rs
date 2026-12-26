@@ -2866,15 +2866,36 @@ pub fn director_master_finish(
         steps_applied.push("upgraded closing hero shot".to_string());
     }
 
-    // 3.30. Slip clip handles past internal flash heads/tails (zero drift, portrait dynamic recenter)
-    if !project.video_track.is_empty()
-        && let Ok(sb) = crate::social::clean_shot_boundaries(project, 0.24)
-        && sb.clips_slipped > 0
+    // 3.30. Slip clip handles past internal flash heads/tails (zero drift, portrait dynamic recenter, gate-monotonic)
+    if matches!(
+        genre,
+        DirectorGenre::Documentary
+            | DirectorGenre::Vlog
+            | DirectorGenre::ExploreVlog
+            | DirectorGenre::Explainer
+            | DirectorGenre::KnowledgeTalk
+            | DirectorGenre::PodcastClip
+    ) && !project.video_track.is_empty()
     {
-        steps_applied.push(format!(
-            "cleaned {} shot-boundary flash head/tail(s) (portrait_recentered={})",
-            sb.clips_slipped, sb.portrait_recentered
-        ));
+        let saved_track = project.video_track.clone();
+        let pre_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+            .map(|g| g.score_0_100)
+            .unwrap_or(100);
+        if let Ok(sb) = crate::social::clean_shot_boundaries(project, 0.24)
+            && sb.clips_slipped > 0
+        {
+            let post_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+                .map(|g| g.score_0_100)
+                .unwrap_or(pre_gate);
+            if post_gate >= pre_gate {
+                steps_applied.push(format!(
+                    "cleaned {} shot-boundary flash head/tail(s) (portrait_recentered={})",
+                    sb.clips_slipped, sb.portrait_recentered
+                ));
+            } else {
+                project.video_track = saved_track;
+            }
+        }
     }
 
     // 3.35. Rebalance genre transitions (upgrade chromatic crossfade clashes to BurnBlack, enforce restraint)

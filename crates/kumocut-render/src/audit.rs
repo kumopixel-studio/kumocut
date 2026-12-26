@@ -2562,13 +2562,21 @@ pub fn audit_clip_framing(
         } else {
             prev_motions.iter().sum::<f64>() / prev_motions.len() as f64
         };
-        let static_drop = last_motion < 2.2 && avg_prev_motion >= 6.0;
+        let last_clip = &project.video_track[last_idx];
+        let has_cam_motion = last_clip.motion != kumocut_timeline::ClipMotion::None
+            || last_clip.keyframes.iter().any(|k| {
+                matches!(
+                    k.property,
+                    KeyframeProperty::Scale | KeyframeProperty::X | KeyframeProperty::Y
+                )
+            });
+        let static_thr = if has_cam_motion { 1.25 } else { 2.2 };
+        let static_drop = last_motion < static_thr && avg_prev_motion >= 6.0;
         if last_energy < 14.0
             || (last_energy < 24.0 && avg_prev > 1.0 && last_energy < avg_prev * 0.62)
             || static_drop
         {
             weak_closing_shot = true;
-            let last_clip = &project.video_track[last_idx];
             let ts = insp_clips
                 .get(last_idx)
                 .map(|c| c.timeline_start_sec)
