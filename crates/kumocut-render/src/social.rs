@@ -193,7 +193,7 @@ fn humanize_stem(source: &str) -> String {
     } else {
         words.join(" ")
     };
-    joined.chars().take(18).collect()
+    joined.chars().take(28).collect()
 }
 
 fn fmt_mmss(sec: f64) -> String {
@@ -350,7 +350,12 @@ pub fn auto_generate_chapters(
         let max_end = (total_dur - 0.35).max(0.5);
         for (ci, ch) in chapters.iter().enumerate() {
             let s = ch.start_sec.max(0.15).min(max_end - 0.4);
-            let e = ch.end_sec.min(max_end);
+            let next_s = chapters
+                .get(ci + 1)
+                .map(|next| next.start_sec.max(0.15).min(max_end - 0.4));
+            let e = next_s
+                .map_or(ch.end_sec, |ns| ch.end_sec.min(ns))
+                .min(max_end);
             if e > s + 0.4
                 && project
                     .add_vector_overlay(
@@ -369,6 +374,9 @@ pub fn auto_generate_chapters(
             {
                 chapter_bars_added += 1;
             }
+        }
+        if chapter_bars_added > 0 {
+            crate::grade::resolve_vector_overlay_collisions(project);
         }
     }
 
@@ -586,8 +594,13 @@ pub fn export_project_storyboard_with_cover(
         let subtitle_snippet = project
             .subtitle_track
             .iter()
-            .find(|s| s.start_sec < clip.timeline_end_sec && s.end_sec > clip.timeline_start_sec)
-            .map(|s| s.text.chars().take(48).collect::<String>());
+            .filter_map(|s| {
+                let ov =
+                    s.end_sec.min(clip.timeline_end_sec) - s.start_sec.max(clip.timeline_start_sec);
+                (ov > 0.05).then_some((ov, s))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, s)| s.text.chars().take(48).collect::<String>());
 
         let dur = (clip.timeline_end_sec - clip.timeline_start_sec).max(0.0);
         shots.push(StoryboardShot {
@@ -624,7 +637,9 @@ pub fn export_project_storyboard_with_cover(
         // Decode midpoint frame
         let mid = in_sec + (out_sec - in_sec).max(0.0) * 0.5;
         let src_path = Path::new(&clip.source);
-        let scale_vf = if fit_cover {
+        let use_cover =
+            fit_cover || raw_clip.is_some_and(|c| c.fit_mode == kumocut_timeline::FitMode::Cover);
+        let scale_vf = if use_cover {
             format!("scale={tw}:{th}:force_original_aspect_ratio=increase,crop={tw}:{th}")
         } else {
             format!(
@@ -805,7 +820,7 @@ pub fn apply_smart_transitions(
 
     let (base_dur, min_spacing, is_docu, is_hype) = match genre {
         DirectorGenre::Documentary | DirectorGenre::Vlog | DirectorGenre::ExploreVlog => {
-            (0.45_f64, 4.5_f64, true, false)
+            (0.45_f64, 2.2_f64, true, false)
         }
         DirectorGenre::HypeMontage | DirectorGenre::Tvc => (0.18_f64, 5.0_f64, false, true),
         _ => (0.25_f64, 6.0_f64, false, false),

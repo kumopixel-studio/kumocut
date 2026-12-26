@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use kumocut_timeline::{ClipMotion, TimelineProject, TransitionKind};
+use kumocut_timeline::{
+    ClipMotion, TimelineProject, TransitionKind, VectorOverlayItem, VectorOverlayKind,
+};
 
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
 use crate::probe::probe_media;
@@ -845,7 +847,78 @@ pub struct CutContinuityReport {
     pub cut_jumps: Vec<CutJumpInfo>,
     pub pacing_warnings: Vec<String>,
     pub subtitle_warnings: Vec<String>,
+    #[serde(default)]
+    pub overlay_warnings: Vec<String>,
     pub probe_warnings: Vec<String>,
+}
+
+/// Estimates the normalized screen-space bounding box `(x0, y0, x1, y1)` of a vector overlay
+/// for spatial collision detection (`None` for pointer/highlight annotations).
+pub fn estimate_vector_overlay_bbox(item: &VectorOverlayItem) -> Option<(f64, f64, f64, f64)> {
+    let (x0, y0, x1, y1) = match &item.kind {
+        VectorOverlayKind::ChapterBar { .. } => {
+            (item.x - 0.44, item.y - 0.032, item.x + 0.44, item.y + 0.032)
+        }
+        VectorOverlayKind::LocationStamp { detail, .. } => {
+            let hw = if detail.trim().is_empty() { 0.11 } else { 0.15 };
+            let hh = if detail.trim().is_empty() {
+                0.032
+            } else {
+                0.046
+            };
+            (item.x - hw, item.y - hh, item.x + hw, item.y + hh)
+        }
+        VectorOverlayKind::LowerThird { .. } | VectorOverlayKind::CharacterNameplate { .. } => {
+            (item.x - 0.19, item.y - 0.05, item.x + 0.19, item.y + 0.05)
+        }
+        VectorOverlayKind::HookTitleCard { .. } => {
+            (item.x - 0.36, item.y - 0.08, item.x + 0.36, item.y + 0.08)
+        }
+        VectorOverlayKind::QuoteCard { .. }
+        | VectorOverlayKind::InfoCard { .. }
+        | VectorOverlayKind::BarChart { .. } => {
+            (item.x - 0.27, item.y - 0.11, item.x + 0.27, item.y + 0.11)
+        }
+        VectorOverlayKind::StatCallout { .. } | VectorOverlayKind::CompareLabel { .. } => {
+            (item.x - 0.14, item.y - 0.05, item.x + 0.14, item.y + 0.05)
+        }
+        VectorOverlayKind::WeChatPopup { .. } | VectorOverlayKind::FancyCaption { .. } => {
+            (item.x - 0.21, item.y - 0.055, item.x + 0.21, item.y + 0.055)
+        }
+        VectorOverlayKind::ProgressTracker { position_top, .. } => {
+            if *position_top {
+                (0.02, 0.0, 0.98, 0.032)
+            } else {
+                (0.02, 0.968, 0.98, 1.0)
+            }
+        }
+        VectorOverlayKind::CalloutPointer { .. } | VectorOverlayKind::HighlightBox { .. } => {
+            return None;
+        }
+    };
+    Some((
+        x0.clamp(0.0, 1.0),
+        y0.clamp(0.0, 1.0),
+        x1.clamp(0.0, 1.0),
+        y1.clamp(0.0, 1.0),
+    ))
+}
+
+/// Returns `true` when two vector overlays overlap substantially in both time and screen space.
+pub fn vector_overlays_collide(a: &VectorOverlayItem, b: &VectorOverlayItem) -> bool {
+    let time_ov = a.end_sec.min(b.end_sec) - a.start_sec.max(b.start_sec);
+    if time_ov <= 0.15 {
+        return false;
+    }
+    let (Some((ax0, ay0, ax1, ay1)), Some((bx0, by0, bx1, by1))) = (
+        estimate_vector_overlay_bbox(a),
+        estimate_vector_overlay_bbox(b),
+    ) else {
+        return false;
+    };
+    let ix = ax1.min(bx1) - ax0.max(bx0);
+    let iy = ay1.min(by1) - ay0.max(by0);
+    ix > 0.025 && iy > 0.015
 }
 
 /// Audits rendered audio health, cut-boundary luma/color jumps, shot pacing rhythm, and subtitle density.
@@ -862,6 +935,7 @@ pub fn audit_cut_continuity(
     let mut probe_warnings = Vec::new();
     let mut pacing_warnings = Vec::new();
     let mut subtitle_warnings = Vec::new();
+    let mut overlay_warnings = Vec::new();
 
     // Cache tail/head probes when clips share identical source/range.
     let mut tail_cache: HashMap<(String, u64, u64), ClipColorStats> = HashMap::new();
@@ -1041,6 +1115,68 @@ pub fn audit_cut_continuity(
         }
     }
 
+    // Consecutive same-source repetition check when multiple non-still sources exist.
+    let is_still_src = |src: &str| {
+        let ext = Path::new(src)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "bmp")
+    };
+    let distinct_sources: HashSet<&str> = clips
+        .iter()
+        .filter(|c| !is_still_src(&c.source))
+        .map(|c| c.source.as_str())
+        .collect();
+    if distinct_sources.len() >= 2 {
+        let mut r_start = 0_usize;
+        while r_start < clips.len() {
+            if is_still_src(&clips[r_start].source) {
+                r_start += 1;
+                continue;
+            }
+            let src = clips[r_start].source.as_str();
+            let mut r_end = r_start + 1;
+            let mut run_dur = clips[r_start].duration_sec();
+            while r_end < clips.len()
+                && !is_still_src(&clips[r_end].source)
+                && clips[r_end].source == src
+            {
+                run_dur += clips[r_end].duration_sec();
+                r_end += 1;
+            }
+            let r_len = r_end - r_start;
+            if r_len >= 3 && run_dur >= 9.0 {
+                let fname = Path::new(src)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(src);
+                pacing_warnings.push(format!(
+                    "repetitive source run: {r_len} consecutive clips ({}..{}, {run_dur:.1}s) repeat {fname}",
+                    clips[r_start].id,
+                    clips[r_end - 1].id
+                ));
+            }
+            r_start = r_end;
+        }
+    }
+
+    // Spatial/temporal vector overlay collision checks.
+    for i in 0..project.vector_overlays.len() {
+        let a = &project.vector_overlays[i];
+        for b in &project.vector_overlays[(i + 1)..] {
+            if vector_overlays_collide(a, b) {
+                let ov_s = a.start_sec.max(b.start_sec);
+                let ov_e = a.end_sec.min(b.end_sec);
+                overlay_warnings.push(format!(
+                    "vector overlay collision: {} overlaps {} during {:.2}–{:.2}s",
+                    a.id, b.id, ov_s, ov_e
+                ));
+            }
+        }
+    }
+
     // Subtitle density & overlap checks.
     let is_vertical = project.canvas.height > project.canvas.width;
     let max_units = if is_vertical { 14.0 } else { 22.0 };
@@ -1083,6 +1219,7 @@ pub fn audit_cut_continuity(
         cut_jumps,
         pacing_warnings,
         subtitle_warnings,
+        overlay_warnings,
         probe_warnings,
     })
 }

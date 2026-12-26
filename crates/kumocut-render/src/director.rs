@@ -723,13 +723,107 @@ pub fn director_auto_edit(
                 }
                 (best >= req_len).then_some(best)
             };
-            if max_unused_gap(chosen_idx, tentative_len).is_none() {
-                let best_alt = (0..probed.len())
-                    .filter(|&alt| alt != chosen_idx)
+            let prev_src_idx = project.video_track.last().and_then(|last| {
+                probed
+                    .iter()
+                    .position(|(pp, _)| pp.to_string_lossy() == last.source)
+            });
+            let chosen_exhausted = max_unused_gap(chosen_idx, tentative_len).is_none();
+            let chosen_vis_ok = has_vis_cand(chosen_idx, &mut hl_cache);
+            if chosen_exhausted {
+                let best_vis_diff = (0..probed.len())
+                    .filter(|&alt| {
+                        alt != chosen_idx
+                            && Some(alt) != prev_src_idx
+                            && has_vis_cand(alt, &mut hl_cache)
+                    })
                     .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
                     .max_by(|a, b| a.1.total_cmp(&b.1));
+                let best_diff = best_vis_diff.or_else(|| {
+                    (0..probed.len())
+                        .filter(|&alt| alt != chosen_idx && Some(alt) != prev_src_idx)
+                        .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                });
+                let best_alt = best_diff.or_else(|| {
+                    (0..probed.len())
+                        .filter(|&alt| alt != chosen_idx)
+                        .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                });
                 if let Some((alt, _)) = best_alt {
                     chosen_idx = alt;
+                }
+            } else if !chronological_montage
+                && prev_src_idx == Some(chosen_idx)
+                && !chosen_vis_ok
+                && probed.len() >= 2
+            {
+                let req_alt = tentative_len.min(2.2);
+                let best_vis_alt = (0..probed.len())
+                    .filter(|&alt| alt != chosen_idx && has_vis_cand(alt, &mut hl_cache))
+                    .filter_map(|alt| max_unused_gap(alt, req_alt).map(|g| (alt, g)))
+                    .max_by(|a, b| a.1.total_cmp(&b.1));
+                let best_alt = best_vis_alt.or_else(|| {
+                    (0..probed.len())
+                        .filter(|&alt| alt != chosen_idx)
+                        .filter_map(|alt| max_unused_gap(alt, req_alt).map(|g| (alt, g)))
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                });
+                if let Some((alt, _)) = best_alt {
+                    chosen_idx = alt;
+                }
+            }
+            if prev_src_idx == Some(chosen_idx) && !has_vis_cand(chosen_idx, &mut hl_cache) {
+                let target_src = probed[chosen_idx].0.to_string_lossy();
+                let consec = project
+                    .video_track
+                    .iter()
+                    .rev()
+                    .take_while(|c| c.source == target_src.as_ref())
+                    .count();
+                let max_d = probed[chosen_idx].1.duration_sec;
+                if consec >= 2
+                    && max_d > 0.25
+                    && let Some(prev) = project.video_track.last_mut()
+                {
+                    let prev_dur = (prev.out_sec - prev.in_sec).max(0.0);
+                    if prev_dur < 8.5 {
+                        let mut safe_min_in = 0.0_f64;
+                        let mut safe_max_out = max_d;
+                        if used_windows[chosen_idx].len() > 1 {
+                            let prev_count = used_windows[chosen_idx].len() - 1;
+                            for &(us, ue) in &used_windows[chosen_idx][..prev_count] {
+                                if ue <= prev.in_sec + 0.01 {
+                                    safe_min_in = safe_min_in.max((ue + 0.25).min(prev.in_sec));
+                                }
+                                if us >= prev.out_sec - 0.01 {
+                                    safe_max_out = safe_max_out.min((us - 0.25).max(prev.out_sec));
+                                }
+                            }
+                        }
+                        let ext_target = tentative_len.min((8.5 - prev_dur).max(0.0));
+                        let add_out = (safe_max_out - prev.out_sec).max(0.0).min(ext_target);
+                        let pull = (ext_target - add_out)
+                            .max(0.0)
+                            .min((prev.in_sec - safe_min_in).max(0.0));
+                        let added = add_out + pull;
+                        if added > 0.01 {
+                            prev.in_sec =
+                                ((prev.in_sec - pull).max(safe_min_in) * 100.0).round() / 100.0;
+                            prev.out_sec = ((prev.out_sec + add_out).min(safe_max_out) * 100.0)
+                                .round()
+                                / 100.0;
+                            if let Some(last_w) = used_windows[chosen_idx].last_mut() {
+                                *last_w = (prev.in_sec, prev.out_sec);
+                            }
+                            if prev.out_sec - prev.in_sec > 3.5 {
+                                prev.motion = ClipMotion::SlowZoomIn;
+                            }
+                            cur_t += added;
+                            continue;
+                        }
+                    }
                 }
             }
         }
@@ -776,6 +870,18 @@ pub fn director_auto_edit(
                 });
             if let Some(best_seg_end) = snapped_end {
                 shot_len = best_seg_end - cur_t;
+            } else if !is_still
+                && info.duration_sec > shot_len + 0.5
+                && info.duration_sec <= 7.5
+                && let Some(next_sent) = sentence_ends
+                    .iter()
+                    .copied()
+                    .find(|&e| e > cur_t + shot_len + 0.35)
+            {
+                shot_len = (next_sent - cur_t)
+                    .min(info.duration_sec - 0.10)
+                    .min(max_allowed_len)
+                    .max(shot_len);
             }
         }
         let (in_s, out_s) = if is_still {

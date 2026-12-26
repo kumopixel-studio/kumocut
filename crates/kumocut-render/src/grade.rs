@@ -4,11 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use kumocut_timeline::{
     CinemaLook, CinemaStyleConfig, ClipMotion, DocuEditMode, IssueSeverity, LutConfig,
-    SubtitleAnimation, SubtitleStyle, TimelineProject, TransitionKind, VectorOverlayKind,
-    normalize_subtitles, validate_project,
+    SubtitleAnimation, SubtitleStyle, TimelineProject, TransitionKind, VectorOverlayItem,
+    VectorOverlayKind, normalize_subtitles, validate_project,
 };
 
-use crate::audit::{audit_cut_continuity, probe_clip_color_stats};
+use crate::audit::{audit_cut_continuity, probe_clip_color_stats, vector_overlays_collide};
 use crate::director::DirectorGenre;
 use crate::docu::audit_documentary;
 use crate::ffmpeg::RenderError;
@@ -265,6 +265,15 @@ pub fn evaluate_quality_gate(
         }
         warnings.push(format!("subtitle: {w}"));
     }
+    for w in &cut_rep.overlay_warnings {
+        warnings.push(format!("overlay: {w}"));
+    }
+    if !cut_rep.overlay_warnings.is_empty() {
+        suggestions.push(
+            "Run `timeline resolve-overlays` or `audit fix` to separate overlapping vector graphics."
+                .to_string(),
+        );
+    }
     for w in &cut_rep.probe_warnings {
         warnings.push(format!("probe: {w}"));
     }
@@ -389,6 +398,157 @@ pub fn clamp_tracks_to_timeline_duration(project: &mut TimelineProject) -> usize
     fixed
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayAdjustment {
+    pub overlay_id: String,
+    pub old_x: f64,
+    pub old_y: f64,
+    pub new_x: f64,
+    pub new_y: f64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlayCollisionReport {
+    pub checked_count: usize,
+    pub collisions_before: usize,
+    pub collisions_after: usize,
+    pub adjusted_count: usize,
+    pub adjustments: Vec<OverlayAdjustment>,
+}
+
+fn is_overlay_anchor(item: &VectorOverlayItem) -> bool {
+    matches!(
+        item.kind,
+        VectorOverlayKind::ChapterBar { .. } | VectorOverlayKind::ProgressTracker { .. }
+    )
+}
+
+fn count_overlay_collisions(overlays: &[VectorOverlayItem]) -> usize {
+    let mut count = 0_usize;
+    for i in 0..overlays.len() {
+        for j in (i + 1)..overlays.len() {
+            if vector_overlays_collide(&overlays[i], &overlays[j]) {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// Automatically repositions colliding movable vector overlays (e.g. corner Brand Kit badges
+/// sitting underneath a full-width top `ChapterBar`) into clear safe-zone slots.
+pub fn resolve_vector_overlay_collisions(project: &mut TimelineProject) -> OverlayCollisionReport {
+    let checked_count = project.vector_overlays.len();
+    let collisions_before = count_overlay_collisions(&project.vector_overlays);
+    let mut adjustments = Vec::new();
+
+    if collisions_before > 0 {
+        for _pass in 0..2 {
+            let mut moved_any = false;
+            let n = project.vector_overlays.len();
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    if !vector_overlays_collide(
+                        &project.vector_overlays[i],
+                        &project.vector_overlays[j],
+                    ) {
+                        continue;
+                    }
+                    let i_anchor = is_overlay_anchor(&project.vector_overlays[i]);
+                    let j_anchor = is_overlay_anchor(&project.vector_overlays[j]);
+                    if i_anchor && j_anchor {
+                        continue;
+                    }
+                    let (move_idx, other_idx) = if i_anchor {
+                        (j, i)
+                    } else if j_anchor {
+                        (i, j)
+                    } else {
+                        let i_badge = matches!(
+                            &project.vector_overlays[i].kind,
+                            VectorOverlayKind::LocationStamp { detail, .. } if detail.trim().is_empty()
+                        );
+                        let j_badge = matches!(
+                            &project.vector_overlays[j].kind,
+                            VectorOverlayKind::LocationStamp { detail, .. } if detail.trim().is_empty()
+                        );
+                        if i_badge && !j_badge { (i, j) } else { (j, i) }
+                    };
+
+                    let orig_x = project.vector_overlays[move_idx].x;
+                    let orig_y = project.vector_overlays[move_idx].y;
+                    let other_is_top_bar = matches!(
+                        project.vector_overlays[other_idx].kind,
+                        VectorOverlayKind::ChapterBar { .. }
+                    ) && project.vector_overlays[other_idx].y < 0.25;
+                    let other_y = project.vector_overlays[other_idx].y;
+                    let candidates: Vec<(f64, f64)> = if other_is_top_bar {
+                        vec![
+                            (orig_x, (other_y + 0.10).clamp(0.16, 0.24)),
+                            (0.84, 0.16),
+                            (0.18, 0.16),
+                            (0.84, 0.26),
+                            (0.18, 0.26),
+                            (0.84, 0.76),
+                        ]
+                    } else {
+                        vec![
+                            ((1.0 - orig_x).clamp(0.16, 0.84), orig_y),
+                            (orig_x, (orig_y + 0.12).min(0.78)),
+                            ((1.0 - orig_x).clamp(0.16, 0.84), (orig_y + 0.12).min(0.78)),
+                            (0.84, 0.16),
+                            (0.18, 0.26),
+                        ]
+                    };
+
+                    let found = candidates.into_iter().find(|&(cx, cy)| {
+                        let nx = (cx * 1000.0).round() / 1000.0;
+                        let ny = (cy * 1000.0).round() / 1000.0;
+                        let mut probe = project.vector_overlays[move_idx].clone();
+                        probe.x = nx;
+                        probe.y = ny;
+                        !project
+                            .vector_overlays
+                            .iter()
+                            .enumerate()
+                            .any(|(k, ov)| k != move_idx && vector_overlays_collide(&probe, ov))
+                    });
+                    if let Some((cx, cy)) = found {
+                        let nx = (cx * 1000.0).round() / 1000.0;
+                        let ny = (cy * 1000.0).round() / 1000.0;
+                        let move_id = project.vector_overlays[move_idx].id.clone();
+                        let other_id = project.vector_overlays[other_idx].id.clone();
+                        project.vector_overlays[move_idx].x = nx;
+                        project.vector_overlays[move_idx].y = ny;
+                        adjustments.push(OverlayAdjustment {
+                            overlay_id: move_id.clone(),
+                            old_x: orig_x,
+                            old_y: orig_y,
+                            new_x: nx,
+                            new_y: ny,
+                            reason: format!("separated {move_id} from {other_id}"),
+                        });
+                        moved_any = true;
+                    }
+                }
+            }
+            if !moved_any {
+                break;
+            }
+        }
+    }
+
+    let collisions_after = count_overlay_collisions(&project.vector_overlays);
+    OverlayCollisionReport {
+        checked_count,
+        collisions_before,
+        collisions_after,
+        adjusted_count: adjustments.len(),
+        adjustments,
+    }
+}
+
 pub fn auto_fix_quality_gate(
     project: &mut TimelineProject,
     apply_grade: bool,
@@ -438,6 +598,14 @@ pub fn auto_fix_quality_gate(
     if tail_clamped > 0 {
         fixes_applied.push(format!(
             "clamped {tail_clamped} trailing track item(s) to timeline duration"
+        ));
+    }
+
+    let ov_rep = resolve_vector_overlay_collisions(project);
+    if ov_rep.adjusted_count > 0 {
+        fixes_applied.push(format!(
+            "resolved {} vector overlay collision(s)",
+            ov_rep.adjusted_count
         ));
     }
 
@@ -558,6 +726,8 @@ pub fn apply_brand_kit(project: &mut TimelineProject, opts: &BrandKitOptions) ->
     if opts.enable_room_tone && project.room_tone_db.is_none() {
         project.room_tone_db = Some(-46.0);
     }
+
+    resolve_vector_overlay_collisions(project);
 
     let norm = normalize_subtitles(project, 0.02, 0.0);
     BrandKitReport {

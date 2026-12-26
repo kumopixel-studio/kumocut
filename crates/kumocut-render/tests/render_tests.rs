@@ -6608,3 +6608,185 @@ fn v2054_auto_chapters_and_visual_profile() {
     let gate = evaluate_quality_gate(&proj, None, 0).unwrap();
     assert_eq!(gate.score_0_100, 100, "expected 100/100 gate: {gate:?}");
 }
+
+#[test]
+fn v2057_overlay_collision_audit_resolve_and_storyboard_parity() {
+    use kumocut_render::{
+        BrandKitOptions, DirectorGenre, apply_brand_kit, audit_cut_continuity,
+        auto_fix_quality_gate, auto_generate_chapters, evaluate_quality_gate,
+        export_project_storyboard,
+    };
+    use kumocut_timeline::{
+        FitMode, ProjectPreset, SubtitlePosition, SubtitleStyle, TimelineProject, TransitionKind,
+        VectorOverlayKind, WeChatTheme,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let c1 = tmp.path().join("scene_one.mp4");
+    let c2 = tmp.path().join("scene_two.mp4");
+    for (p, col) in [(&c1, "0x1e293b"), (&c2, "0x263244")] {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={col}:size=640x360:rate=24:duration=12.0"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    }
+
+    // 1. Manual ChapterBar + Brand badge collision -> 93/100 -> auto-fix -> 100/100.
+    let mut proj = TimelineProject::new_with_preset("ov_col", ProjectPreset::Landscape16x9);
+    proj.add_video_clip(
+        c1.to_string_lossy().to_string(),
+        0.0,
+        4.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_video_clip(
+        c2.to_string_lossy().to_string(),
+        0.0,
+        4.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_vector_overlay(
+        0.15,
+        7.5,
+        0.50,
+        0.06,
+        VectorOverlayKind::ChapterBar {
+            chapters: vec!["Act 1".into(), "Act 2".into()],
+            active_index: 0,
+            accent_color: "#D6A35D".into(),
+            theme: WeChatTheme::Dark,
+        },
+    )
+    .unwrap();
+    let badge_id = proj
+        .add_vector_overlay(
+            0.5,
+            7.4,
+            0.84,
+            0.08,
+            VectorOverlayKind::LocationStamp {
+                location: "KumoCut".into(),
+                detail: String::new(),
+                coords_or_time: None,
+                accent_color: "#F59E0B".into(),
+            },
+        )
+        .unwrap();
+    let before_audit = audit_cut_continuity(&proj, None).unwrap();
+    assert_eq!(before_audit.overlay_warnings.len(), 1, "{before_audit:?}");
+    let before_gate = evaluate_quality_gate(&proj, None, 0).unwrap();
+    assert_eq!(before_gate.score_0_100, 93, "{before_gate:?}");
+
+    let fix = auto_fix_quality_gate(&mut proj, false).unwrap();
+    assert_eq!(fix.after_score, 100, "{fix:?}");
+    let moved = proj
+        .vector_overlays
+        .iter()
+        .find(|v| v.id == badge_id)
+        .unwrap();
+    assert!(moved.y >= 0.15, "badge should clear ChapterBar: {moved:?}");
+
+    // 2. Brand Kit -> Auto Chapters stays collision-free at 100/100.
+    let mut bk_proj = TimelineProject::new_with_preset("bk_ch", ProjectPreset::Landscape16x9);
+    for p in [&c1, &c2] {
+        bk_proj
+            .add_video_clip(
+                p.to_string_lossy().to_string(),
+                0.0,
+                4.0,
+                0.0,
+                true,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    apply_brand_kit(
+        &mut bk_proj,
+        &BrandKitOptions {
+            genre: DirectorGenre::ExploreVlog,
+            brand_name: Some("KumoCut Docu".into()),
+            ..BrandKitOptions::default()
+        },
+    );
+    auto_generate_chapters(&mut bk_proj, true, 4).unwrap();
+    let bk_gate = evaluate_quality_gate(&bk_proj, None, 0).unwrap();
+    assert_eq!(bk_gate.score_0_100, 100, "bk_gate={bk_gate:?}");
+
+    // 3. Storyboard picks max-overlap subtitle across a crossfade boundary.
+    bk_proj
+        .add_transition(0, TransitionKind::Crossfade, 0.45)
+        .unwrap();
+    bk_proj
+        .add_subtitle(
+            0.3,
+            3.85,
+            "First Scene Line",
+            SubtitleStyle::Cinema,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    bk_proj
+        .add_subtitle(
+            4.0,
+            7.2,
+            "Second Scene Line",
+            SubtitleStyle::Cinema,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    let sb = export_project_storyboard(&bk_proj, &tmp.path().join("sb"), 2, 240).unwrap();
+    assert_eq!(
+        sb.shots[1].subtitle_snippet.as_deref(),
+        Some("Second Scene Line"),
+        "expected max-overlap subtitle on shot 2: {sb:?}"
+    );
+
+    // 4. Consecutive repetitive source run (>= 3 clips & >= 9.0s) triggers pacing warning.
+    let mut rep_proj = TimelineProject::new_with_preset("rep_run", ProjectPreset::Landscape16x9);
+    rep_proj
+        .add_video_clip(
+            c1.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    for (s, e) in [(0.0, 3.2), (3.5, 6.7), (7.0, 10.5)] {
+        rep_proj
+            .add_video_clip(
+                c2.to_string_lossy().to_string(),
+                s,
+                e,
+                0.0,
+                true,
+                FitMode::Cover,
+            )
+            .unwrap();
+    }
+    let rep_audit = audit_cut_continuity(&rep_proj, None).unwrap();
+    assert!(
+        rep_audit
+            .pacing_warnings
+            .iter()
+            .any(|w| w.contains("repetitive source run")),
+        "expected repetitive source run warning: {rep_audit:?}"
+    );
+}

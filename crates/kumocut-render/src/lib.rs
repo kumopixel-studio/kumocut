@@ -35,7 +35,8 @@ pub use audit::{
     AudioAuditReport, AudioEnergyReport, AudioSection, BeatSnapAdjustment, BeatSnapReport,
     ClipColorStats, CutContinuityReport, CutJumpInfo, EnergyPoint, SilentSpan,
     analyze_audio_energy, analyze_audio_energy_with_spacing, audit_audio, audit_cut_continuity,
-    probe_clip_color_stats, snap_timeline_to_beats,
+    estimate_vector_overlay_bbox, probe_clip_color_stats, snap_timeline_to_beats,
+    vector_overlays_collide,
 };
 pub use autocut::{
     AutoCutMode, SceneCutReport, SilenceCutReport, TimeRange, auto_cut_into_project,
@@ -66,9 +67,9 @@ pub use ffmpeg::{
 };
 pub use grade::{
     AutoFixReport, AutoGradeClipResult, AutoGradeReport, BrandKitOptions, BrandKitReport,
-    CinemaLookReport, QualityGateReport, apply_brand_kit, apply_genre_cinema_look,
-    auto_fix_quality_gate, auto_grade_project, clamp_tracks_to_timeline_duration,
-    evaluate_quality_gate,
+    CinemaLookReport, OverlayAdjustment, OverlayCollisionReport, QualityGateReport,
+    apply_brand_kit, apply_genre_cinema_look, auto_fix_quality_gate, auto_grade_project,
+    clamp_tracks_to_timeline_duration, evaluate_quality_gate, resolve_vector_overlay_collisions,
 };
 pub use highlight::{
     HighlightSelectionReport, HighlightWindow, ShotSimilarityReport, compare_media_shots,
