@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 156);
+    assert_eq!(tools.len(), 158);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"audit_subtitle_hygiene"));
+    assert!(tool_names.contains(&"timeline_heal_subtitles"));
     assert!(tool_names.contains(&"audit_visual_pacing"));
     assert!(tool_names.contains(&"timeline_apply_outro_hold"));
     assert!(tool_names.contains(&"audit_transition_harmony"));
@@ -2097,4 +2099,58 @@ fn v2154_eyetrace_audit_and_optimize_mcp() {
     assert_eq!(o1["after_score_0_100"], 100, "{o1}");
     let o2 = parse_tool_payload(&resps[4]);
     assert_eq!(o2["clips_optimized"], 0, "{o2}");
+}
+
+#[test]
+fn mcp_v2158_subtitle_hygiene_tools() {
+    let dir = TempDir::new().unwrap();
+    let bright = dir.path().join("bright_mcp_v2158.mp4");
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=white:size=320x180:rate=24:duration=2.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&bright)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let project_path = dir.path().join("v2158.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2158","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":bright.to_string_lossy(),"in_sec":0.0,"out_sec":2.0}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_subtitle","arguments":{"project":proj,"start_sec":0.1,"end_sec":1.9,"text":"(拍摄)明亮测试","style":"default","position":"bottom"}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"audit_subtitle_hygiene","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_heal_subtitles","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_heal_subtitles","arguments":{"project":proj}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    parse_tool_payload(&resps[0]);
+    parse_tool_payload(&resps[1]);
+    parse_tool_payload(&resps[2]);
+    let bad = parse_tool_payload(&resps[3]);
+    assert_eq!(bad["asr_noise_count"], 1, "{bad}");
+    assert_eq!(bad["unscrimmed_glare_count"], 1, "{bad}");
+    assert_eq!(bad["hygiene_score_0_100"], 70, "{bad}");
+    let h1 = parse_tool_payload(&resps[4]);
+    assert_eq!(h1["texts_cleaned"], 1, "{h1}");
+    assert_eq!(h1["scrim_enabled"], true, "{h1}");
+    assert_eq!(h1["after_score_0_100"], 100, "{h1}");
+    let h2 = parse_tool_payload(&resps[5]);
+    assert_eq!(h2["texts_cleaned"], 0, "{h2}");
+    assert_eq!(h2["scrim_enabled"], false, "{h2}");
 }

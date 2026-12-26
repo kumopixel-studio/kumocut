@@ -2961,3 +2961,82 @@ fn v2154_eyetrace_audit_and_optimize_cli() {
     let o2 = run_cli_json(&["timeline", "optimize-eyetrace", &proj]);
     assert_eq!(o2["clips_optimized"], 0, "{o2}");
 }
+
+#[test]
+fn cli_v2158_subtitle_hygiene_audit_and_heal() {
+    let dir = TempDir::new().unwrap();
+    let bright = dir.path().join("bright_v2158.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=white:size=320x180:rate=24:duration=2.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&bright)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let proj_path = dir.path().join("v2158_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2158_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &bright.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "2.0",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-subtitle",
+        &proj,
+        "--start",
+        "0.1",
+        "--end",
+        "1.9",
+        "--text",
+        "(拍摄)明亮测试",
+        "--style",
+        "default",
+        "--position",
+        "bottom",
+    ]);
+
+    let bad = run_cli_json(&["audit", "subtitle-hygiene", &proj]);
+    assert_eq!(bad["asr_noise_count"], 1, "{bad}");
+    assert_eq!(bad["unscrimmed_glare_count"], 1, "{bad}");
+    assert_eq!(bad["hygiene_score_0_100"], 70, "{bad}");
+
+    let h1 = run_cli_json(&["timeline", "heal-subtitles", &proj]);
+    assert_eq!(h1["texts_cleaned"], 1, "{h1}");
+    assert_eq!(h1["scrim_enabled"], true, "{h1}");
+    assert_eq!(h1["after_score_0_100"], 100, "{h1}");
+
+    let h2 = run_cli_json(&["timeline", "heal-subtitles", &proj]);
+    assert_eq!(h2["texts_cleaned"], 0, "{h2}");
+    assert_eq!(h2["scrim_enabled"], false, "{h2}");
+}

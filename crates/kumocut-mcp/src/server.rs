@@ -28,11 +28,11 @@ use kumocut_render::{
     audit_audio_mix_balance, audit_baked_text_collisions, audit_clip_framing,
     audit_color_consistency, audit_cut_continuity, audit_documentary, audit_eyetrace_framing,
     audit_publish_readiness, audit_retention_pacing, audit_shot_boundaries, audit_story_coherence,
-    audit_subtitle_readability, audit_transition_harmony, audit_visual_overlays,
-    audit_visual_pacing, auto_balance_audio_mix, auto_cut_into_project, auto_fix_quality_gate,
-    auto_generate_chapters, auto_grade_project, auto_punch_in_project, auto_reframe_project,
-    auto_sfx_project, balance_live_ambience, build_chapter_cards, build_cold_open_hook,
-    build_editable_transcript, build_editable_transcript_from_subtitles,
+    audit_subtitle_hygiene, audit_subtitle_readability, audit_transition_harmony,
+    audit_visual_overlays, audit_visual_pacing, auto_balance_audio_mix, auto_cut_into_project,
+    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
+    auto_reframe_project, auto_sfx_project, balance_live_ambience, build_chapter_cards,
+    build_cold_open_hook, build_editable_transcript, build_editable_transcript_from_subtitles,
     build_short_project_from_candidate, build_social_delivery_pack, clean_baked_text_windows,
     clean_shot_boundaries, compare_media_shots, detect_available_hw_encoders, detect_faces_in_clip,
     detect_framing_bars, detect_media_baked_text, detect_scene_cuts, detect_silence_gaps,
@@ -41,13 +41,13 @@ use kumocut_render::{
     emphasize_subtitle_keywords, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
     export_animated_preview, export_documentary_bundle, export_multi_aspect,
     export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
-    generate_contact_sheet, generate_project_proxies, ingest_media, inject_climax_stings,
-    inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
-    match_broll_to_script, match_shot_color_consistency, optimize_eyetrace_framing,
-    parse_chapter_list, plan_documentary_gaps, polish_subtitles, probe_clip_color_stats,
-    probe_media, probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
-    rebalance_genre_transitions, rebalance_subtitle_phrasing, remix_bgm_to_duration,
-    render_project, render_project_thumbnail_poster_with_layout,
+    generate_contact_sheet, generate_project_proxies, heal_subtitle_hygiene, ingest_media,
+    inject_climax_stings, inject_music_breath_dropouts, inject_pattern_interrupts,
+    inject_riser_impact_combos, match_broll_to_script, match_shot_color_consistency,
+    optimize_eyetrace_framing, parse_chapter_list, plan_documentary_gaps, polish_subtitles,
+    probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
+    probe_subject_trajectory, rebalance_genre_transitions, rebalance_subtitle_phrasing,
+    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
     render_thumbnail_poster_with_layout, reposition_overlays_for_subject,
     resolve_vector_overlay_collisions, select_best_clip_segment, shape_pacing_curve,
     smooth_cut_luminance_seams, snap_dialogue_cuts_to_silence, snap_overlays_to_cuts,
@@ -2374,6 +2374,16 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
         "timeline_optimize_eyetrace" => {
             let proj_path = Path::new(req_str(args, "project")?);
             let (report, _) = mutate_project(proj_path, |p| Ok(optimize_eyetrace_framing(p)?))?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "audit_subtitle_hygiene" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let proj = load_project(proj_path)?;
+            Ok(serde_json::to_value(audit_subtitle_hygiene(&proj)?)?)
+        }
+        "timeline_heal_subtitles" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let (report, _) = mutate_project(proj_path, |p| Ok(heal_subtitle_hygiene(p)?))?;
             Ok(serde_json::to_value(report)?)
         }
         "timeline_apply_look" => {
@@ -4862,6 +4872,28 @@ fn tool_definitions() -> Value {
         json!({
             "name": "timeline_optimize_eyetrace",
             "description": "Idempotently frames portrait 2-shots cleanly via exact crop_x math and slips opening clips off fast foreground obstructions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "audit_subtitle_hygiene",
+            "description": "Read-only audit of Whisper bracket/CC noise, double-subtitle collisions against burned-in lower_center captions, and un-scrimmed bright-background glare.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_heal_subtitles",
+            "description": "Idempotently strips Whisper stage-direction/CC noise, suppresses duplicate LiveDialogue subtitles over burned-in text (lifting narration to Top), and enables explicit lower-third glare scrim.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
