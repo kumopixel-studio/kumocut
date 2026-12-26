@@ -4770,3 +4770,96 @@ fn ui_v2159_subtitle_hygiene_routes_and_buttons() {
     assert_eq!(ac2, 200, "{arep2}");
     assert_eq!(arep2["report"]["hygiene_score_0_100"], 100, "{arep2}");
 }
+
+#[test]
+fn ui_v2163_blank_frames_routes_and_buttons() {
+    let dir = TempDir::new().unwrap();
+    let slate = dir.path().join("slate_v2163.mp4");
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:size=320x180:rate=24:duration=3.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24:duration=3.0",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&slate)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let project_path = dir.path().join("v2163_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2163_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            slate.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            slate.to_string_lossy().to_string(),
+            3.2,
+            5.8,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let html = std::process::Command::new("curl")
+        .args(["-s", &format!("{base}/")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    assert!(html.contains("btn-audit-blank-frames"));
+    assert!(html.contains("btn-clean-blanks"));
+
+    let (ac1, arep1) = http_request(&base, "POST", "/audit/blank-frames", Some("{}"));
+    assert_eq!(ac1, 200, "{arep1}");
+    assert_eq!(arep1["report"]["dead_black_clips"], 1, "{arep1}");
+    assert_eq!(arep1["report"]["blank_frame_score_0_100"], 75, "{arep1}");
+
+    let (cc1, crep1) = http_request(&base, "POST", "/director/clean-blanks", Some("{}"));
+    assert_eq!(cc1, 200, "{crep1}");
+    assert_eq!(crep1["report"]["after_score_0_100"], 100, "{crep1}");
+
+    let (cc2, crep2) = http_request(&base, "POST", "/director/clean-blanks", Some("{}"));
+    assert_eq!(cc2, 200, "{crep2}");
+    assert_eq!(
+        crep2["report"]["clips_trimmed"].as_u64().unwrap()
+            + crep2["report"]["clips_relocated"].as_u64().unwrap()
+            + crep2["report"]["clips_removed"].as_u64().unwrap(),
+        0,
+        "{crep2}"
+    );
+}

@@ -91,6 +91,8 @@
     btnOptimizeEyetrace: document.getElementById("btn-optimize-eyetrace"),
     btnAuditSubtitleHygiene: document.getElementById("btn-audit-subtitle-hygiene"),
     btnHealSubtitles: document.getElementById("btn-heal-subtitles"),
+    btnAuditBlankFrames: document.getElementById("btn-audit-blank-frames"),
+    btnCleanBlanks: document.getElementById("btn-clean-blanks"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2888,6 +2890,40 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`字幕净化底幕精修失败：${err}`, "error"); }
       finally { els.btnHealSubtitles.disabled = false; }
+    });
+
+    els.btnAuditBlankFrames?.addEventListener("click", async () => {
+      els.btnAuditBlankFrames.disabled = true;
+      showToast("正在体检死黑空帧、黑场片头与黑场片尾…");
+      try {
+        const res = await rpc("audit_blank_frames", "POST", "/audit/blank-frames", {});
+        const r = res?.report || {};
+        const msg = `黑场体检 ${r.blank_frame_score_0_100 ?? 0}/100 · 死黑 ${r.dead_black_clips ?? 0} · 黑头 ${r.blank_leader_clips ?? 0} · 黑尾 ${r.blank_tail_clips ?? 0}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
+      } catch (err) { showToast(`黑场空帧死帧体检失败：${err}`, "error"); }
+      finally { els.btnAuditBlankFrames.disabled = false; }
+    });
+
+    els.btnCleanBlanks?.addEventListener("click", async () => {
+      els.btnCleanBlanks.disabled = true;
+      showToast("正在自动裁修、重定位或移除死黑空帧片段…");
+      try {
+        const res = await rpc("clean_blanks", "POST", "/director/clean-blanks", {});
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `黑场清理：裁修 ${r.clips_trimmed ?? 0} · 重定位 ${r.clips_relocated ?? 0} · 移除 ${r.clips_removed ?? 0} (${r.before_score_0_100 ?? 0}→${r.after_score_0_100 ?? 0})`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`黑场死帧自动清理失败：${err}`, "error"); }
+      finally { els.btnCleanBlanks.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {
