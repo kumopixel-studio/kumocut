@@ -31,6 +31,14 @@
     dirVoicePreset: document.getElementById("dir-voice-preset"),
     btnDirEnhance: document.getElementById("btn-dir-enhance"),
     btnDirRemix: document.getElementById("btn-dir-remix"),
+    btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
+    btnExportEdl: document.getElementById("btn-export-edl"),
+    btnExportBatch: document.getElementById("btn-export-batch"),
+    thumbHeadline: document.getElementById("thumb-headline"),
+    thumbSubheadline: document.getElementById("thumb-subheadline"),
+    thumbBadge: document.getElementById("thumb-badge"),
+    btnGenThumb: document.getElementById("btn-gen-thumb"),
+    thumbPreviewImg: document.getElementById("thumb-preview-img"),
     providerPill: document.getElementById("provider-status-pill"),
     btnAbToggle: document.getElementById("btn-ab-toggle"),
     docuStatus: document.getElementById("docu-status"),
@@ -981,6 +989,9 @@
       volEl.type = "range"; volEl.min = "0"; volEl.max = "2"; volEl.step = "0.05"; volEl.value = String(clip.volume);
       const muteEl = document.createElement("input");
       muteEl.type = "checkbox"; muteEl.checked = Boolean(clip.mute);
+      const optFlowEl = document.createElement("input");
+      optFlowEl.id = "clip-optical-flow";
+      optFlowEl.type = "checkbox"; optFlowEl.checked = Boolean(rawClip.optical_flow);
       const fitEl = document.createElement("select");
       for (const [v, t] of [["cover", "填满 Cover"], ["contain", "完整 Contain"], ["blur_fill", "模糊背景 BlurFill"]]) {
         const o = document.createElement("option"); o.value = v; o.textContent = t;
@@ -1029,6 +1040,12 @@
       muteLbl.appendChild(muteEl);
       muteLbl.appendChild(document.createTextNode(" 静音该片段"));
       body.appendChild(muteLbl);
+      const flowLbl = document.createElement("label");
+      flowLbl.style.flexDirection = "row";
+      flowLbl.style.alignItems = "center";
+      flowLbl.appendChild(optFlowEl);
+      flowLbl.appendChild(document.createTextNode(" 光流慢放 (minterpolate)"));
+      body.appendChild(flowLbl);
 
       const applyBtn = document.createElement("button");
       applyBtn.className = "btn btn-primary btn-sm btn-block";
@@ -1040,6 +1057,7 @@
           out_sec: Number(outEl.value),
           volume: Number(volEl.value),
           mute: muteEl.checked,
+          optical_flow: optFlowEl.checked,
           fit_mode: fitEl.value,
           motion: motionEl.value,
           crop_x: Number(cropXEl.value),
@@ -1656,6 +1674,57 @@
         showToast(`人声精修完成：${res?.report?.preset || preset} (${Number(res?.report?.duration_sec || 0).toFixed(2)}s)`, "ok");
       } catch (err) { showToast(`人声精修失败：${err}`, "error"); }
       finally { els.btnDirEnhance.disabled = false; }
+    });
+
+    els.btnExportFcpxml?.addEventListener("click", async () => {
+      els.btnExportFcpxml.disabled = true;
+      try {
+        const res = await rpc("export_nle", "POST", "/export/nle", { format: "fcpxml" });
+        showToast(`FCPXML 1.10 已导出：${res?.output_path || "-"}`, "ok");
+      } catch (err) { showToast(`导出 FCPXML 失败：${err}`, "error"); }
+      finally { els.btnExportFcpxml.disabled = false; }
+    });
+
+    els.btnExportEdl?.addEventListener("click", async () => {
+      els.btnExportEdl.disabled = true;
+      try {
+        const res = await rpc("export_nle", "POST", "/export/nle", { format: "edl" });
+        showToast(`CMX 3600 EDL 已导出：${res?.output_path || "-"}`, "ok");
+      } catch (err) { showToast(`导出 EDL 失败：${err}`, "error"); }
+      finally { els.btnExportEdl.disabled = false; }
+    });
+
+    els.btnExportBatch?.addEventListener("click", async () => {
+      els.btnExportBatch.disabled = true;
+      showToast("正在批量导出 16:9 + 9:16（含自动竖屏构图与 -16 LUFS）…");
+      try {
+        const res = await rpc("export_batch", "POST", "/export/batch", {
+          presets: ["16x9", "9x16"],
+          crf: 22,
+          preset: "veryfast",
+          target_lufs: -16.0,
+        });
+        showToast(`多画幅批量导出完成：共 ${res?.exports?.length || 0} 个成片`, "ok");
+      } catch (err) { showToast(`批量导出失败：${err}`, "error"); }
+      finally { els.btnExportBatch.disabled = false; }
+    });
+
+    els.btnGenThumb?.addEventListener("click", async () => {
+      els.btnGenThumb.disabled = true;
+      showToast("正在从干净原片评分选帧并合成渐变封面…");
+      try {
+        const res = await rpc("generate_thumbnail", "POST", "/media/thumbnail", {
+          headline: els.thumbHeadline?.value?.trim() || "精选纪实",
+          subheadline: els.thumbSubheadline?.value?.trim() || "",
+          badge: els.thumbBadge?.value?.trim() || "",
+        });
+        if (res?.preview_url && els.thumbPreviewImg) {
+          els.thumbPreviewImg.src = `${res.preview_url}&_ts=${Date.now()}`;
+          els.thumbPreviewImg.classList.remove("hidden");
+        }
+        showToast(`封面已生成 (t=${Number(res?.report?.selected_time_sec || 0).toFixed(2)}s)`, "ok");
+      } catch (err) { showToast(`封面生成失败：${err}`, "error"); }
+      finally { els.btnGenThumb.disabled = false; }
     });
 
     els.btnTrRefresh?.addEventListener("click", refreshTranscript);

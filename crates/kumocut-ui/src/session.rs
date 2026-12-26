@@ -13,23 +13,24 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
 use kumocut_assets::{analyze_wav, synthesize_starter_sfx};
 use kumocut_render::{
-    AsrOptions, DirectorAutoEditOptions, DirectorGenre, ProviderRegistry, RenderError,
-    RenderOptions, RenderResult, TextEditOptions, TranscriptImportBackend, apply_text_edits,
-    apply_transcript_to_project, audit_cut_continuity, audit_documentary, auto_grade_project,
-    auto_reframe_project, build_editable_transcript_from_subtitles, director_auto_edit,
-    director_polish, enhance_speech_file, export_documentary_bundle, plan_documentary_gaps,
-    probe_media, probe_provider_account, remix_bgm_to_duration, render_frame_rgba, render_project,
+    AsrOptions, DirectorAutoEditOptions, DirectorGenre, ProviderRegistry, RenderBackend,
+    RenderError, RenderOptions, RenderResult, TextEditOptions, TranscriptImportBackend,
+    apply_text_edits, apply_transcript_to_project, audit_cut_continuity, audit_documentary,
+    auto_grade_project, auto_reframe_project, build_editable_transcript_from_subtitles,
+    director_auto_edit, director_polish, enhance_speech_file, export_documentary_bundle,
+    export_multi_aspect, plan_documentary_gaps, probe_media, probe_provider_account,
+    remix_bgm_to_duration, render_frame_rgba, render_project, render_project_thumbnail_poster,
     snap_timeline_to_beats, synth_narration_segment, transcribe_media,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
 use kumocut_timeline::{
     ClipMotion, EffectKind, FitMode, LutConfig, MacroParams, OverlayKind, OverlayParams,
-    PreviewState, SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimelineError,
+    PreviewState, ProjectPreset, SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimelineError,
     TimelineInspection, TimelineProject, TransitionKind, VoicePolishPreset, WeChatTheme,
-    apply_macro, load_or_init_preview_state, load_preview_state, load_project,
-    mutate_preview_state_locked, redo as redo_timeline, save_preview_state, save_project,
-    undo as undo_timeline, update_project_locked, with_project_lock,
+    apply_macro, export_edl, export_fcpxml, load_or_init_preview_state, load_preview_state,
+    load_project, mutate_preview_state_locked, redo as redo_timeline, save_preview_state,
+    save_project, undo as undo_timeline, update_project_locked, with_project_lock,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -105,6 +106,8 @@ pub struct ClipPropsUpdate {
     pub brightness: Option<f32>,
     pub contrast: Option<f32>,
     pub saturation: Option<f32>,
+    #[serde(default)]
+    pub optical_flow: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -2257,6 +2260,9 @@ impl SessionCore {
             if let Some(s) = req.saturation {
                 clip.saturation = s.clamp(0.0, 2.0);
             }
+            if let Some(of) = req.optical_flow {
+                clip.optical_flow = of;
+            }
             Ok(())
         })?;
         self.reload_metadata_only(emit_event)
@@ -2906,6 +2912,221 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                             ),
                         }
                     }
+                    (Method::Post, "/export/nle") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let fmt = v
+                            .get("format")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("fcpxml")
+                            .to_ascii_lowercase();
+                        let p = core
+                            .cached
+                            .read()
+                            .expect("cached lock poisoned")
+                            .project
+                            .clone();
+                        let stem = core
+                            .project_path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("timeline")
+                            .trim_end_matches(".timeline");
+                        let parent = core
+                            .project_path
+                            .parent()
+                            .filter(|d| !d.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        let (ext, content, fmt_tag) = if fmt == "edl" {
+                            ("edl", export_edl(&p), "cmx_3600_edl")
+                        } else {
+                            ("fcpxml", export_fcpxml(&p), "fcpxml_1_10")
+                        };
+                        let out_path = v
+                            .get("out_path")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| parent.join(format!("{stem}.{ext}")));
+                        if let Some(par) = out_path.parent()
+                            && !par.as_os_str().is_empty()
+                        {
+                            let _ = fs::create_dir_all(par);
+                        }
+                        match fs::write(&out_path, &content) {
+                            Ok(()) => json_response(
+                                200,
+                                &serde_json::json!({
+                                    "ok": true,
+                                    "format": fmt_tag,
+                                    "output_path": out_path.to_string_lossy(),
+                                    "bytes": content.len()
+                                }),
+                            ),
+                            Err(err) => json_response(
+                                500,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/export/batch") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let p = core
+                            .cached
+                            .read()
+                            .expect("cached lock poisoned")
+                            .project
+                            .clone();
+                        let parent = core
+                            .project_path
+                            .parent()
+                            .filter(|d| !d.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        let out_dir = v
+                            .get("out_dir")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| parent.join("batch_exports"));
+                        let mut presets = Vec::new();
+                        if let Some(arr) = v.get("presets").and_then(|x| x.as_array()) {
+                            for item in arr {
+                                let s = item.as_str().unwrap_or("");
+                                let preset = match s
+                                    .to_ascii_lowercase()
+                                    .replace([':', '-'], "x")
+                                    .as_str()
+                                {
+                                    "16x9" | "landscape" => ProjectPreset::Landscape16x9,
+                                    "9x16" | "vertical" => ProjectPreset::ShortDrama9x16,
+                                    "1x1" | "square" => ProjectPreset::Square1x1,
+                                    _ => continue,
+                                };
+                                if !presets.contains(&preset) {
+                                    presets.push(preset);
+                                }
+                            }
+                        }
+                        if presets.is_empty() {
+                            presets =
+                                vec![ProjectPreset::Landscape16x9, ProjectPreset::ShortDrama9x16];
+                        }
+                        let crf = v.get("crf").and_then(|x| x.as_u64()).unwrap_or(22).min(51) as u8;
+                        let preset_str = v
+                            .get("preset")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("veryfast")
+                            .to_string();
+                        let target_lufs = v
+                            .get("target_lufs")
+                            .and_then(|x| x.as_f64())
+                            .or(Some(-16.0));
+                        let opts = RenderOptions {
+                            output_path: out_dir.join("placeholder.mp4"),
+                            crf,
+                            preset: preset_str,
+                            backend: RenderBackend::Auto,
+                            target_lufs,
+                            ..Default::default()
+                        };
+                        match export_multi_aspect(&p, &out_dir, &presets, &opts) {
+                            Ok(rep) => {
+                                json_response(200, &serde_json::to_value(&rep).unwrap_or_default())
+                            }
+                            Err(err) => json_response(
+                                500,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/media/thumbnail") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let headline = v
+                            .get("headline")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("精选纪实")
+                            .to_string();
+                        let subheadline = v
+                            .get("subheadline")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let badge = v
+                            .get("badge")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let accent = v
+                            .get("accent")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("#F59E0B")
+                            .to_string();
+                        let width = v
+                            .get("width")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(1280)
+                            .max(320) as u32;
+                        let height = v
+                            .get("height")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(720)
+                            .max(180) as u32;
+                        let samples = v
+                            .get("samples")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(4)
+                            .clamp(2, 6) as usize;
+                        let p = core
+                            .cached
+                            .read()
+                            .expect("cached lock poisoned")
+                            .project
+                            .clone();
+                        let parent = core
+                            .project_path
+                            .parent()
+                            .filter(|d| !d.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        let out_path = v
+                            .get("out_path")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| parent.join("thumbnail_poster.png"));
+                        match render_project_thumbnail_poster(
+                            &p,
+                            &out_path,
+                            &headline,
+                            &subheadline,
+                            &badge,
+                            &accent,
+                            width,
+                            height,
+                            samples,
+                        ) {
+                            Ok(report) => {
+                                let preview_url = format!(
+                                    "{}/media?path={}",
+                                    core.control_url,
+                                    percent_encode(&report.output_path)
+                                );
+                                json_response(
+                                    200,
+                                    &serde_json::json!({
+                                        "ok": true,
+                                        "report": report,
+                                        "preview_url": preview_url
+                                    }),
+                                )
+                            }
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
                     (Method::Get, "/providers") => {
                         json_response(200, &core.list_providers_with_probes())
                     }
@@ -3333,7 +3554,6 @@ fn serve_media_file(request: tiny_http::Request, path: &Path, range_header: Opti
             ("Content-Type", mime.to_string()),
             ("Accept-Ranges", "bytes".to_string()),
             ("Content-Range", format!("bytes {start}-{end}/{total_len}")),
-            ("Content-Length", chunk_len.to_string()),
         ] {
             if let Ok(hdr) = Header::from_bytes(k, v) {
                 resp = resp.with_header(hdr);
@@ -3343,12 +3563,11 @@ fn serve_media_file(request: tiny_http::Request, path: &Path, range_header: Opti
         return;
     }
 
-    // Fallback: serve initial chunk or full file via tiny_http reader
+    // Fallback: serve full file via tiny_http reader (tiny_http sets Content-Length automatically)
     let mut resp = Response::from_file(file).with_status_code(StatusCode(200));
     for (k, v) in [
         ("Content-Type", mime.to_string()),
         ("Accept-Ranges", "bytes".to_string()),
-        ("Content-Length", total_len.to_string()),
     ] {
         if let Ok(hdr) = Header::from_bytes(k, v) {
             resp = resp.with_header(hdr);
@@ -3398,6 +3617,9 @@ fn guess_mime(path: &Path) -> &'static str {
         Some("flac") => "audio/flac",
         Some("aac" | "m4a") => "audio/mp4",
         Some("ogg") => "audio/ogg",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
         _ => "application/octet-stream",
     }
 }

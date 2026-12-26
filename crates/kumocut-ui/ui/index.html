@@ -107,6 +107,21 @@
             </div>
             <button id="btn-dir-remix" type="button" class="chip-btn btn-primary-outline btn-block">BGM 自动重混（匹配片长收尾）</button>
           </div>
+          <div class="section-label">专业交付 & 封面海报</div>
+          <div class="stack-form">
+            <div class="row-2">
+              <button id="btn-export-fcpxml" type="button" class="chip-btn">导出 FCPXML</button>
+              <button id="btn-export-edl" type="button" class="chip-btn">导出 EDL</button>
+            </div>
+            <button id="btn-export-batch" type="button" class="chip-btn btn-primary-outline btn-block">批量多画幅 (16:9 + 9:16)</button>
+            <input id="thumb-headline" type="text" placeholder="封面主标题（可用 **关键词** 高亮）" value="城市与**远方**" />
+            <div class="row-2">
+              <input id="thumb-subheadline" type="text" placeholder="副标题（可选）" value="实拍纪实短片" />
+              <input id="thumb-badge" type="text" placeholder="角标（如 4K）" value="4K DOCU" />
+            </div>
+            <button id="btn-gen-thumb" type="button" class="btn btn-accent btn-sm btn-block">生成高清封面</button>
+            <img id="thumb-preview-img" class="thumb-preview hidden" alt="封面海报预览" />
+          </div>
         </div>
 
         <div id="tab-docu" class="tab-body">

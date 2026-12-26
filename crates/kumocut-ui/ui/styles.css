@@ -526,3 +526,9 @@ input, select, textarea { user-select: text; }
   position: absolute; top: 0; left: -5px; width: 12px; height: 10px;
   background: #ef4444; clip-path: polygon(0 0, 100% 0, 100% 55%, 50% 100%, 0 55%);
 }
+
+.thumb-preview {
+  width: 100%; border-radius: 6px; border: 1px solid var(--border);
+  margin-top: 6px; display: block; object-fit: cover; background: #0d1012;
+}
+.thumb-preview.hidden { display: none; }

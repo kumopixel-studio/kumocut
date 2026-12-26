@@ -914,3 +914,114 @@ fn v209_http_bridge_concurrent_thumb_does_not_block_state_or_providers() {
         h.join().unwrap();
     }
 }
+
+#[test]
+fn v2015_ui_nle_export_batch_thumbnail_and_optical_flow_routes() {
+    let dir = TempDir::new().unwrap();
+    let video_path = dir.path().join("delivery_clip.mp4");
+    let project_path = dir.path().join("delivery.timeline.json");
+    create_synthetic_video(&video_path);
+
+    let mut project = TimelineProject::new_with_preset("v2015_ui", ProjectPreset::Landscape16x9);
+    let cid = project
+        .add_video_clip(
+            video_path.to_string_lossy().as_ref(),
+            0.0,
+            1.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    // 1. /clip/update persists optical_flow = true
+    let (cc, cupd) = http_request(
+        &base,
+        "POST",
+        "/clip/update",
+        Some(&json!({ "id": cid, "optical_flow": true }).to_string()),
+    );
+    assert_eq!(cc, 200, "POST /clip/update optical_flow failed: {cupd}");
+    let reloaded = load_project(&project_path).unwrap();
+    assert!(reloaded.video_track[0].optical_flow);
+
+    // 2. POST /export/nle (FCPXML 1.10 & CMX 3600 EDL)
+    let fcpxml_path = dir.path().join("out.fcpxml");
+    let (xc, xrep) = http_request(
+        &base,
+        "POST",
+        "/export/nle",
+        Some(&json!({ "format": "fcpxml", "out_path": fcpxml_path.to_string_lossy() }).to_string()),
+    );
+    assert_eq!(xc, 200, "POST /export/nle fcpxml failed: {xrep}");
+    assert!(fcpxml_path.is_file());
+    assert!(
+        std::fs::read_to_string(&fcpxml_path)
+            .unwrap()
+            .contains(r#"<fcpxml version="1.10">"#)
+    );
+
+    let edl_path = dir.path().join("out.edl");
+    let (ec, erep) = http_request(
+        &base,
+        "POST",
+        "/export/nle",
+        Some(&json!({ "format": "edl", "out_path": edl_path.to_string_lossy() }).to_string()),
+    );
+    assert_eq!(ec, 200, "POST /export/nle edl failed: {erep}");
+    assert!(edl_path.is_file());
+    assert!(
+        std::fs::read_to_string(&edl_path)
+            .unwrap()
+            .contains("FCM: NON-DROP FRAME")
+    );
+
+    // 3. POST /media/thumbnail (clean raw-frame gradient poster)
+    let thumb_path = dir.path().join("ui_poster.png");
+    let (tc, trep) = http_request(
+        &base,
+        "POST",
+        "/media/thumbnail",
+        Some(
+            &json!({
+                "headline": "城市与**远方**",
+                "subheadline": "UI 测试封面",
+                "badge": "HD",
+                "out_path": thumb_path.to_string_lossy(),
+                "samples": 3
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(tc, 200, "POST /media/thumbnail failed: {trep}");
+    assert!(thumb_path.is_file());
+    assert!(
+        trep["preview_url"]
+            .as_str()
+            .unwrap()
+            .contains("/media?path=")
+    );
+
+    // 4. POST /export/batch (16x9 + 9x16)
+    let batch_dir = dir.path().join("ui_batch");
+    let (bc, brep) = http_request(
+        &base,
+        "POST",
+        "/export/batch",
+        Some(
+            &json!({
+                "out_dir": batch_dir.to_string_lossy(),
+                "presets": ["16x9", "9x16"],
+                "crf": 32,
+                "preset": "ultrafast"
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(bc, 200, "POST /export/batch failed: {brep}");
+    assert_eq!(brep["exports"].as_array().unwrap().len(), 2);
+}
