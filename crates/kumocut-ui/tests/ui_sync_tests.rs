@@ -1197,3 +1197,94 @@ fn v2023_ui_hw_export_shorts_and_thumb_layout_routes() {
     assert!(out_mp4.is_file());
     assert!(erep["backend_used"].as_str().unwrap().starts_with("ffmpeg"));
 }
+
+#[test]
+fn v2027_ui_proxies_and_auto_punch_in_routes() {
+    let dir = TempDir::new().unwrap();
+    let vid = dir.path().join("talk_ui.mp4");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=6.0:size=1280x720:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=6.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-y",
+            vid.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let project_path = dir.path().join("v2027.timeline.json");
+    let mut project = TimelineProject::new_with_preset("v2027_ui", ProjectPreset::Landscape16x9);
+    project
+        .add_video_clip(
+            vid.to_string_lossy().to_string(),
+            0.0,
+            2.2,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            vid.to_string_lossy().to_string(),
+            2.6,
+            4.8,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    // 1. POST /director/auto-punch-in applies 1 punch-in and 1 J-cut on the jump cut
+    let (pc, prep) = http_request(
+        &base,
+        "POST",
+        "/director/auto-punch-in",
+        Some(&json!({ "scale": 1.12, "j_cut_lead_sec": 0.10 }).to_string()),
+    );
+    assert_eq!(pc, 200, "POST /director/auto-punch-in failed: {prep}");
+    assert_eq!(prep["report"]["punch_ins_applied"], 1);
+    assert_eq!(prep["report"]["j_cuts_applied"], 1);
+
+    // 2. POST /media/make-proxies generates 640p proxy, then second call hits cache
+    let proxy_dir = dir.path().join("proxies_ui");
+    let (xc1, xrep1) = http_request(
+        &base,
+        "POST",
+        "/media/make-proxies",
+        Some(&json!({ "out_dir": proxy_dir.to_string_lossy(), "max_width": 640 }).to_string()),
+    );
+    assert_eq!(xc1, 200, "first POST /media/make-proxies failed: {xrep1}");
+    assert!(!xrep1["report"]["items"].as_array().unwrap().is_empty());
+
+    let (xc2, xrep2) = http_request(
+        &base,
+        "POST",
+        "/media/make-proxies",
+        Some(&json!({ "out_dir": proxy_dir.to_string_lossy(), "max_width": 640 }).to_string()),
+    );
+    assert_eq!(xc2, 200, "second POST /media/make-proxies failed: {xrep2}");
+    assert_eq!(xrep2["report"]["items"][0]["cache_hit"], true);
+}

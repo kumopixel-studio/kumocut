@@ -96,6 +96,7 @@
             <button id="btn-dir-reframe" type="button" class="chip-btn">智能竖屏构图</button>
             <button id="btn-dir-grade" type="button" class="chip-btn">一键统一调色</button>
             <button id="btn-dir-beats" type="button" class="chip-btn">自动踩点对齐</button>
+            <button id="btn-dir-punch-in" type="button" class="chip-btn">口播自动推镜</button>
             <button id="btn-dir-polish" type="button" class="chip-btn btn-primary-outline">导演一键精修</button>
           </div>
           <div class="section-label">音频精修与智能配乐</div>
@@ -135,6 +136,7 @@
           </div>
           <div class="section-label">爆款竖屏切片 (9:16 Shorts)</div>
           <div class="stack-form">
+            <label class="hw-check-label" title="调用本地 FFmpeg Whisper 自动转写并按金句钩子打分"><input id="shorts-auto-asr" type="checkbox" /> 启用本地 Whisper 识别金句</label>
             <button id="btn-extract-shorts" type="button" class="chip-btn btn-primary-outline btn-block">一键提取高光切片</button>
             <div id="shorts-results" class="shorts-list"></div>
           </div>
@@ -190,6 +192,11 @@
               <button id="btn-lib-add" type="button" class="btn btn-primary btn-sm">登记去重</button>
             </div>
             <div id="lib-list" class="lib-list"></div>
+          </div>
+          <div class="section-label">4K 代理加速</div>
+          <div class="stack-form">
+            <button id="btn-make-proxies" type="button" class="chip-btn btn-block">生成 640p 流畅代理</button>
+            <div id="proxy-status" class="muted mono"></div>
           </div>
         </div>
 

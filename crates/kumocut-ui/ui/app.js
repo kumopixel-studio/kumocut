@@ -29,6 +29,7 @@
     btnDirReframe: document.getElementById("btn-dir-reframe"),
     btnDirGrade: document.getElementById("btn-dir-grade"),
     btnDirBeats: document.getElementById("btn-dir-beats"),
+    btnDirPunchIn: document.getElementById("btn-dir-punch-in"),
     btnDirPolish: document.getElementById("btn-dir-polish"),
     dirVoicePreset: document.getElementById("dir-voice-preset"),
     btnDirEnhance: document.getElementById("btn-dir-enhance"),
@@ -42,12 +43,15 @@
     libTitle: document.getElementById("lib-title"),
     btnLibAdd: document.getElementById("btn-lib-add"),
     libList: document.getElementById("lib-list"),
+    btnMakeProxies: document.getElementById("btn-make-proxies"),
+    proxyStatus: document.getElementById("proxy-status"),
     thumbHeadline: document.getElementById("thumb-headline"),
     thumbSubheadline: document.getElementById("thumb-subheadline"),
     thumbBadge: document.getElementById("thumb-badge"),
     thumbLayout: document.getElementById("thumb-layout"),
     btnGenThumb: document.getElementById("btn-gen-thumb"),
     thumbPreviewImg: document.getElementById("thumb-preview-img"),
+    shortsAutoAsr: document.getElementById("shorts-auto-asr"),
     btnExtractShorts: document.getElementById("btn-extract-shorts"),
     shortsResults: document.getElementById("shorts-results"),
     providerPill: document.getElementById("provider-status-pill"),
@@ -1650,6 +1654,15 @@
       } catch (err) { showToast(`踩点对齐失败：${err}`, "error"); }
     });
 
+    els.btnDirPunchIn?.addEventListener("click", async () => {
+      showToast("正在对同源跳剪执行交替推镜与 J-cut 平滑…");
+      try {
+        const res = await rpc("director_auto_punch_in", "POST", "/director/auto-punch-in", { scale: 1.12, j_cut_lead_sec: 0.10 });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        showToast(`自动推镜完成（推镜 ${res?.report?.punch_ins_applied ?? 0} 处，J-cut ${res?.report?.j_cuts_applied ?? 0} 处）`, "ok");
+      } catch (err) { showToast(`自动推镜失败：${err}`, "error"); }
+    });
+
     els.btnDirPolish?.addEventListener("click", async () => {
       showToast("正在执行导演一键精修…");
       try {
@@ -1747,6 +1760,7 @@
           min_dur_sec: 3.0,
           max_dur_sec: 15.0,
           max_clips: 3,
+          auto_asr: Boolean(els.shortsAutoAsr?.checked),
         });
         const cands = res?.report?.candidates || [];
         if (els.shortsResults) {
@@ -1833,6 +1847,26 @@
         }
       } catch (err) { showToast(`登记失败：${err}`, "error"); }
       finally { els.btnLibAdd.disabled = false; }
+    });
+
+    els.btnMakeProxies?.addEventListener("click", async () => {
+      els.btnMakeProxies.disabled = true;
+      if (els.proxyStatus) els.proxyStatus.textContent = "正在生成 640p 代理…";
+      try {
+        const res = await rpc("make_proxies", "POST", "/media/make-proxies", { max_width: 640 });
+        const rep = res?.report || {};
+        const items = rep.items || [];
+        const hits = items.filter((x) => x.cache_hit).length;
+        if (els.proxyStatus) {
+          els.proxyStatus.textContent = `已完成 ${items.length} 个片段代理（缓存命中 ${hits}）`;
+        }
+        showToast(`代理生成完成：${items.length} 个片段（缓存 ${hits}）`, "ok");
+      } catch (err) {
+        if (els.proxyStatus) els.proxyStatus.textContent = `失败：${err}`;
+        showToast(`代理生成失败：${err}`, "error");
+      } finally {
+        els.btnMakeProxies.disabled = false;
+      }
     });
 
     els.btnExportPublish?.addEventListener("click", async () => {

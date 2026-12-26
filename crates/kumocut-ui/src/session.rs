@@ -16,13 +16,14 @@ use kumocut_render::{
     AsrOptions, DirectorAutoEditOptions, DirectorGenre, HwEncoderInfo, ProviderRegistry,
     RenderBackend, RenderError, RenderOptions, RenderResult, TextEditOptions, ThumbnailLayout,
     TranscriptImportBackend, apply_text_edits, apply_transcript_to_project, audit_cut_continuity,
-    audit_documentary, auto_grade_project, auto_reframe_project,
+    audit_documentary, auto_grade_project, auto_punch_in_project, auto_reframe_project,
     build_editable_transcript_from_subtitles, build_short_project_from_candidate,
     detect_available_hw_encoders, director_auto_edit, director_polish, enhance_speech_file,
-    export_documentary_bundle, export_multi_aspect, extract_viral_shorts, plan_documentary_gaps,
-    probe_media, probe_provider_account, remix_bgm_to_duration, render_frame_rgba, render_project,
-    render_project_thumbnail_poster_with_layout, snap_timeline_to_beats, synth_narration_segment,
-    transcribe_media, try_auto_transcribe_for_shorts,
+    export_documentary_bundle, export_multi_aspect, extract_viral_shorts, generate_project_proxies,
+    plan_documentary_gaps, probe_media, probe_provider_account, remix_bgm_to_duration,
+    render_frame_rgba, render_project, render_project_thumbnail_poster_with_layout,
+    snap_timeline_to_beats, synth_narration_segment, transcribe_media,
+    try_auto_transcribe_for_shorts,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
@@ -3548,6 +3549,79 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                             Ok(snap) => {
                                 json_response(200, &serde_json::to_value(&snap).unwrap_or_default())
                             }
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/media/make-proxies") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let max_width = v
+                            .get("max_width")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(640)
+                            .max(160) as u32;
+                        let parent = core
+                            .project_path
+                            .parent()
+                            .filter(|d| !d.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."));
+                        let out_dir = v
+                            .get("out_dir")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| parent.join("proxies"));
+                        let p = core
+                            .cached
+                            .read()
+                            .expect("cached lock poisoned")
+                            .project
+                            .clone();
+                        match generate_project_proxies(&p, &out_dir, max_width) {
+                            Ok((_proxied, report)) => json_response(
+                                200,
+                                &serde_json::json!({ "ok": true, "report": report }),
+                            ),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/auto-punch-in") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let scale = v.get("scale").and_then(|x| x.as_f64()).unwrap_or(1.12);
+                        let j_cut = v
+                            .get("j_cut_lead_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.10);
+                        let mut rep_opt = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                rep_opt = Some(auto_punch_in_project(project, scale, j_cut));
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match core.reload_metadata_only(true) {
+                                Ok(snapshot) => json_response(
+                                    200,
+                                    &serde_json::json!({
+                                        "ok": true,
+                                        "report": rep_opt,
+                                        "snapshot": snapshot
+                                    }),
+                                ),
+                                Err(err) => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                ),
+                            },
                             Err(err) => json_response(
                                 400,
                                 &serde_json::json!({ "ok": false, "error": err.to_string() }),
