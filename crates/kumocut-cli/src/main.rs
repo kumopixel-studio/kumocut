@@ -45,9 +45,9 @@ use kumocut_render::{
     probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
     remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
     render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
-    select_best_clip_segment, snap_dialogue_cuts_to_silence, snap_range_to_cuts,
-    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
-    try_auto_transcribe_for_shorts, whisper_model_path,
+    select_best_clip_segment, shape_pacing_curve, snap_dialogue_cuts_to_silence,
+    snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1035,6 +1035,22 @@ enum TimelineCommands {
         genre: String,
         #[arg(long, default_value_t = 3)]
         max_ramps: usize,
+    },
+    /// Spot restrained procedural CC0 foley onto vector overlay entry times (idempotent).
+    SpotVectorSfx {
+        project: PathBuf,
+        #[arg(long)]
+        sfx_dir: PathBuf,
+        #[arg(long, allow_hyphen_values = true)]
+        volume_db: Option<f32>,
+        #[arg(long, default_value_t = 0.8)]
+        min_spacing: f64,
+    },
+    /// Shape an emotional pacing curve (accelerando or wave; zero duration drift when VO is present).
+    PacingCurve {
+        project: PathBuf,
+        #[arg(long, default_value = "accelerando")]
+        curve: String,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -3713,6 +3729,44 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                     report.skipped_dialogue,
                     report.skipped_existing,
                     report.skipped_too_short,
+                    report.total_duration_before_sec,
+                    report.total_duration_after_sec
+                ),
+            )
+        }
+        TimelineCommands::SpotVectorSfx {
+            project,
+            sfx_dir,
+            volume_db,
+            min_spacing,
+        } => {
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(spot_vector_sfx(p, &sfx_dir, volume_db, min_spacing)?)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Vector SFX spotting: added={}/{} skipped_existing={} skipped_non_tactile={}",
+                    report.sfx_added,
+                    report.overlays_scanned,
+                    report.skipped_existing,
+                    report.skipped_non_tactile
+                ),
+            )
+        }
+        TimelineCommands::PacingCurve { project, curve } => {
+            let (report, _) = mutate_and_save(&project, |p| Ok(shape_pacing_curve(p, &curve)?))?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Pacing curve ({}): adjusted={}/{} skipped_dialogue={} already_applied={} dur={:.2}s->{:.2}s",
+                    report.curve,
+                    report.clips_adjusted,
+                    report.clips_scanned,
+                    report.skipped_dialogue,
+                    report.already_applied,
                     report.total_duration_before_sec,
                     report.total_duration_after_sec
                 ),

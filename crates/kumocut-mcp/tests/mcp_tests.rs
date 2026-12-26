@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 124);
+    assert_eq!(tools.len(), 126);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"timeline_spot_vector_sfx"));
+    assert!(tool_names.contains(&"timeline_shape_pacing_curve"));
     assert!(tool_names.contains(&"timeline_inject_climax_stings"));
     assert!(tool_names.contains(&"timeline_apply_speed_ramps"));
     assert!(tool_names.contains(&"media_probe_hw"));
@@ -1045,4 +1047,58 @@ fn v2090_mcp_climax_stings_and_speed_ramps() {
     assert!(r1["ramps_applied"].as_u64().unwrap() >= 2, "{r1}");
     let r2 = parse_tool_payload(&resps[9]);
     assert_eq!(r2["ramps_applied"], 0, "{r2}");
+}
+
+#[test]
+fn v2094_mcp_vector_sfx_and_pacing_curve() {
+    let dir = TempDir::new().unwrap();
+    let clip = dir.path().join("src16.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1d2633:size=320x180:r=24:d=16.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            &clip.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffmpeg synth");
+    assert!(status.status.success());
+    let sfx_dir = dir.path().join("vsfx");
+    let project_path = dir.path().join("v2094.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2094","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip.to_string_lossy(),"in_sec":0.0,"out_sec":4.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip.to_string_lossy(),"in_sec":4.0,"out_sec":8.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip.to_string_lossy(),"in_sec":8.0,"out_sec":12.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip.to_string_lossy(),"in_sec":12.0,"out_sec":16.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_add_vector","arguments":{"project":proj,"kind":"lower_third","start_sec":0.5,"end_sec":3.5,"x":0.2,"y":0.2,"title":"Tokyo","subtitle":"Act 1","accent_color":"#F59E0B"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"timeline_spot_vector_sfx","arguments":{"project":proj,"sfx_dir":sfx_dir.to_string_lossy(),"min_spacing_sec":0.8}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"timeline_spot_vector_sfx","arguments":{"project":proj,"sfx_dir":sfx_dir.to_string_lossy()}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"timeline_shape_pacing_curve","arguments":{"project":proj,"curve":"wave"}}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"timeline_shape_pacing_curve","arguments":{"project":proj,"curve":"wave"}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(6) {
+        parse_tool_payload(r);
+    }
+    let v1 = parse_tool_payload(&resps[6]);
+    assert_eq!(v1["sfx_added"], 1, "{v1}");
+    let v2 = parse_tool_payload(&resps[7]);
+    assert_eq!(v2["sfx_added"], 0, "{v2}");
+    let p1 = parse_tool_payload(&resps[8]);
+    assert_eq!(p1["already_applied"], false, "{p1}");
+    assert!(p1["clips_adjusted"].as_u64().unwrap() >= 2, "{p1}");
+    let p2 = parse_tool_payload(&resps[9]);
+    assert_eq!(p2["already_applied"], true, "{p2}");
+    assert_eq!(p2["clips_adjusted"], 0, "{p2}");
 }

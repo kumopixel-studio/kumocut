@@ -1464,3 +1464,89 @@ fn v2090_cli_climax_stings_and_speed_ramps() {
     assert_eq!(sr2["ramps_applied"], 0, "{sr2}");
     assert_eq!(sr2["skipped_existing"], 3, "{sr2}");
 }
+
+#[test]
+fn v2094_cli_vector_sfx_and_pacing_curve() {
+    let dir = TempDir::new().unwrap();
+    let clip = dir.path().join("src16.mp4");
+    synth_mp4_with_tone(&clip, "0x1d2633", "320x180", 16.0, 440);
+    let sfx_dir = dir.path().join("vsfx");
+    let proj_path = dir.path().join("v2094_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2094_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    for i in 0..4 {
+        let s = (i * 4).to_string();
+        let e = ((i + 1) * 4).to_string();
+        run_cli_json(&[
+            "timeline",
+            "add-clip",
+            &proj,
+            "--source",
+            &clip.to_string_lossy(),
+            "--in",
+            &s,
+            "--out",
+            &e,
+            "--mute",
+        ]);
+    }
+    run_cli_json(&[
+        "timeline",
+        "add-location-stamp",
+        &proj,
+        "--start",
+        "0.5",
+        "--end",
+        "3.5",
+        "--location",
+        "Tokyo",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-progress-tracker",
+        &proj,
+        "--start",
+        "0.0",
+        "--end",
+        "16.0",
+        "--total-duration",
+        "16.0",
+    ]);
+
+    let vs1 = run_cli_json(&[
+        "timeline",
+        "spot-vector-sfx",
+        &proj,
+        "--sfx-dir",
+        &sfx_dir.to_string_lossy(),
+        "--min-spacing",
+        "0.8",
+    ]);
+    assert_eq!(vs1["sfx_added"], 1, "{vs1}");
+    assert_eq!(vs1["skipped_non_tactile"], 1, "{vs1}");
+
+    let vs2 = run_cli_json(&[
+        "timeline",
+        "spot-vector-sfx",
+        &proj,
+        "--sfx-dir",
+        &sfx_dir.to_string_lossy(),
+    ]);
+    assert_eq!(vs2["sfx_added"], 0, "{vs2}");
+
+    let pc1 = run_cli_json(&["timeline", "pacing-curve", &proj, "--curve", "accelerando"]);
+    assert_eq!(pc1["already_applied"], false, "{pc1}");
+    assert!(pc1["clips_adjusted"].as_u64().unwrap() >= 2, "{pc1}");
+
+    let pc2 = run_cli_json(&["timeline", "pacing-curve", &proj, "--curve", "accelerando"]);
+    assert_eq!(pc2["already_applied"], true, "{pc2}");
+    assert_eq!(pc2["clips_adjusted"], 0, "{pc2}");
+}

@@ -41,9 +41,9 @@ use kumocut_render::{
     probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
     remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
     render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
-    select_best_clip_segment, snap_dialogue_cuts_to_silence, snap_range_to_cuts,
-    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
-    try_auto_transcribe_for_shorts, whisper_model_path,
+    select_best_clip_segment, shape_pacing_curve, snap_dialogue_cuts_to_silence,
+    snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -2084,6 +2084,22 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let (report, _) = mutate_project(proj_path, |p| {
                 Ok(apply_choreographed_speed_ramps(p, genre, max_ramps))
             })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_spot_vector_sfx" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let sfx_dir = Path::new(req_str(args, "sfx_dir")?);
+            let volume_db = opt_f64(args, "volume_db").map(|v| v as f32);
+            let min_spacing = opt_f64(args, "min_spacing_sec").unwrap_or(0.8);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(spot_vector_sfx(p, sfx_dir, volume_db, min_spacing)?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_shape_pacing_curve" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let curve = opt_str(args, "curve").unwrap_or("accelerando");
+            let (report, _) = mutate_project(proj_path, |p| Ok(shape_pacing_curve(p, curve)?))?;
             Ok(serde_json::to_value(report)?)
         }
         "timeline_apply_look" => {
@@ -4188,6 +4204,32 @@ fn tool_definitions() -> Value {
                     "project": { "type": "string" },
                     "genre": { "type": "string" },
                     "max_ramps": { "type": "integer" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_spot_vector_sfx",
+            "description": "Spot restrained procedural CC0 tactile foley (soft whoosh, shutter, subtle ping) onto vector overlay entry times, skipping ProgressTracker and respecting spacing (idempotent).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "sfx_dir": { "type": "string" },
+                    "volume_db": { "type": "number" },
+                    "min_spacing_sec": { "type": "number" }
+                },
+                "required": ["project", "sfx_dir"]
+            }
+        }),
+        json!({
+            "name": "timeline_shape_pacing_curve",
+            "description": "Shape an emotional pacing curve ('accelerando' or 'wave'): tightens middle B-roll clips and extends/breathes the closing release shot (zero duration drift when VO is present; idempotent via marker).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "curve": { "type": "string" }
                 },
                 "required": ["project"]
             }
