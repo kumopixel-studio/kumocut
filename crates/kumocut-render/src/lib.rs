@@ -101,8 +101,9 @@ pub use shorts::{
 };
 pub use social::{
     AutoSfxPlacement, AutoSfxReport, FramingBarsReport, GifExportOptions, GifExportReport,
-    SmartTransitionPlacement, SmartTransitionReport, apply_smart_transitions, auto_sfx_project,
-    detect_framing_bars, export_animated_preview,
+    SmartTransitionPlacement, SmartTransitionReport, StoryboardSheetReport, StoryboardShot,
+    apply_smart_transitions, auto_sfx_project, detect_framing_bars, export_animated_preview,
+    export_project_storyboard,
 };
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};
 pub use text_edit::{

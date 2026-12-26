@@ -24,22 +24,23 @@ use kumocut_render::{
     MockAsrBackend, OpenAiWhisperHttpBackend, ProviderRegistry, ReframeMode, RenderBackend,
     RenderOptions, TextEditOptions, ThumbnailLayout, TranscriptImportBackend, VoiceSynthOptions,
     WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
-    apply_brand_kit, apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_text_edits,
-    apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
-    auto_cut_into_project, auto_fix_quality_gate, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project,
+    apply_brand_kit, apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions,
+    apply_text_edits, apply_transcript_to_project, audit_audio, audit_cut_continuity,
+    audit_documentary, auto_cut_into_project, auto_fix_quality_gate, auto_grade_project,
+    auto_punch_in_project, auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project,
     build_editable_transcript, build_editable_transcript_from_subtitles,
     build_short_project_from_candidate, compare_media_shots, detect_available_hw_encoders,
     detect_faces_in_clip, detect_framing_bars, detect_scene_cuts, detect_silence_gaps,
     director_auto_edit, director_polish, director_review_pack, download_face_model,
     download_whisper_model, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
-    export_animated_preview, export_documentary_bundle, export_multi_aspect, extract_viral_shorts,
-    generate_contact_sheet, generate_project_proxies, ingest_media, match_broll_to_script,
-    plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_provider_account,
-    probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
-    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
-    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
+    export_animated_preview, export_documentary_bundle, export_multi_aspect,
+    export_project_storyboard, extract_viral_shorts, generate_contact_sheet,
+    generate_project_proxies, ingest_media, match_broll_to_script, plan_documentary_gaps,
+    probe_clip_color_stats, probe_media, probe_provider_account, probe_subject_trajectory,
+    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
+    render_thumbnail_poster_with_layout, select_best_clip_segment, snap_range_to_cuts,
+    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
+    try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -885,6 +886,26 @@ enum TimelineCommands {
         sfx_dir: Option<PathBuf>,
         #[arg(long, default_value_t = 4)]
         max_hits: usize,
+    },
+    /// Apply restrained, idempotent genre-appropriate transitions and optional documentary L-cuts at act boundaries.
+    SmartTransitions {
+        project: PathBuf,
+        #[arg(long, default_value = "explore-vlog")]
+        genre: String,
+        #[arg(long, default_value_t = 4)]
+        max_transitions: usize,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        l_cuts: bool,
+    },
+    /// Export a dark-studio multi-shot storyboard PNG contact sheet and Markdown shot-list table.
+    Storyboard {
+        project: PathBuf,
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = 4)]
+        cols: u32,
+        #[arg(long, default_value_t = 320)]
+        tile_width: u32,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -3154,6 +3175,57 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                 &format!(
                     "Auto-SFX placed {} hit(s) (skipped {}) from {}",
                     report.added_count, report.skipped_existing, report.sfx_dir
+                ),
+            )
+        }
+        TimelineCommands::SmartTransitions {
+            project,
+            genre,
+            max_transitions,
+            l_cuts,
+        } => {
+            let parsed_genre: DirectorGenre = genre.parse().map_err(|e: String| anyhow!(e))?;
+            let (report, _) = mutate_and_save(&project, |p| {
+                apply_smart_transitions(p, parsed_genre, max_transitions, l_cuts)
+                    .map_err(Into::into)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Smart transitions ({}): added={} l_cuts={} skipped={}",
+                    report.genre,
+                    report.transitions_added,
+                    report.l_cuts_applied,
+                    report.skipped_existing
+                ),
+            )
+        }
+        TimelineCommands::Storyboard {
+            project,
+            out_dir,
+            cols,
+            tile_width,
+        } => {
+            let proj = load_project(&project)?;
+            let dir = out_dir.unwrap_or_else(|| {
+                project
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."))
+                    .join("storyboard")
+            });
+            let report = export_project_storyboard(&proj, &dir, cols, tile_width)?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Exported storyboard ({} shots, {}x{}) -> {} & {}",
+                    report.shot_count,
+                    report.cols,
+                    report.rows,
+                    report.sheet_png_path,
+                    report.markdown_path
                 ),
             )
         }

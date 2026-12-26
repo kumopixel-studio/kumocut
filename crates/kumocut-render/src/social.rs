@@ -3,12 +3,387 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use image::{Rgba, RgbaImage};
 use kumocut_assets::{analyze_wav, synthesize_cinema_sfx};
 use kumocut_timeline::{TimelineProject, TransitionKind};
 
 use crate::director::DirectorGenre;
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
 use crate::probe::probe_media;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoryboardShot {
+    pub index: usize,
+    pub clip_id: String,
+    pub source_name: String,
+    pub timeline_start_sec: f64,
+    pub timeline_end_sec: f64,
+    pub duration_sec: f64,
+    pub in_sec: f64,
+    pub out_sec: f64,
+    pub motion: String,
+    pub speed: f64,
+    pub transition_after: Option<String>,
+    pub sfx_at_cut: Option<String>,
+    pub subtitle_snippet: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoryboardSheetReport {
+    pub project_name: String,
+    pub total_duration_sec: f64,
+    pub shot_count: usize,
+    pub cols: u32,
+    pub rows: u32,
+    pub sheet_png_path: String,
+    pub markdown_path: String,
+    pub shots: Vec<StoryboardShot>,
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        '0' => [14, 17, 19, 21, 25, 17, 14],
+        '1' => [4, 12, 4, 4, 4, 4, 14],
+        '2' => [14, 17, 1, 6, 8, 16, 31],
+        '3' => [30, 1, 1, 14, 1, 1, 30],
+        '4' => [2, 6, 10, 18, 31, 2, 2],
+        '5' => [31, 16, 30, 1, 1, 17, 14],
+        '6' => [6, 8, 16, 30, 17, 17, 14],
+        '7' => [31, 1, 2, 4, 8, 8, 8],
+        '8' => [14, 17, 17, 14, 17, 17, 14],
+        '9' => [14, 17, 17, 15, 1, 2, 12],
+        'A' => [14, 17, 17, 31, 17, 17, 17],
+        'B' => [30, 17, 17, 30, 17, 17, 30],
+        'C' => [14, 17, 16, 16, 16, 17, 14],
+        'D' => [30, 17, 17, 17, 17, 17, 30],
+        'E' => [31, 16, 16, 30, 16, 16, 31],
+        'F' => [31, 16, 16, 30, 16, 16, 16],
+        'G' => [14, 17, 16, 23, 17, 17, 15],
+        'H' => [17, 17, 17, 31, 17, 17, 17],
+        'I' => [14, 4, 4, 4, 4, 4, 14],
+        'J' => [7, 2, 2, 2, 18, 18, 12],
+        'K' => [17, 18, 20, 24, 20, 18, 17],
+        'L' => [16, 16, 16, 16, 16, 16, 31],
+        'M' => [17, 27, 21, 21, 17, 17, 17],
+        'N' => [17, 25, 21, 19, 17, 17, 17],
+        'O' => [14, 17, 17, 17, 17, 17, 14],
+        'P' => [30, 17, 17, 30, 16, 16, 16],
+        'Q' => [14, 17, 17, 17, 21, 18, 13],
+        'R' => [30, 17, 17, 30, 20, 18, 17],
+        'S' => [15, 16, 16, 14, 1, 1, 30],
+        'T' => [31, 4, 4, 4, 4, 4, 4],
+        'U' => [17, 17, 17, 17, 17, 17, 14],
+        'V' => [17, 17, 17, 17, 17, 10, 4],
+        'W' => [17, 17, 17, 21, 21, 27, 17],
+        'X' => [17, 17, 10, 4, 10, 17, 17],
+        'Y' => [17, 17, 10, 4, 4, 4, 4],
+        'Z' => [31, 1, 2, 4, 8, 16, 31],
+        '#' => [10, 10, 31, 10, 31, 10, 10],
+        '-' => [0, 0, 0, 31, 0, 0, 0],
+        '.' => [0, 0, 0, 0, 0, 12, 12],
+        ':' => [0, 12, 12, 0, 12, 12, 0],
+        '_' => [0, 0, 0, 0, 0, 0, 31],
+        '/' => [1, 2, 2, 4, 8, 8, 16],
+        '|' => [4, 4, 4, 4, 4, 4, 4],
+        '+' => [0, 4, 4, 31, 4, 4, 0],
+        ' ' => [0, 0, 0, 0, 0, 0, 0],
+        _ => [0, 0, 14, 14, 14, 0, 0],
+    }
+}
+
+fn draw_text_5x7(
+    img: &mut RgbaImage,
+    x0: u32,
+    y0: u32,
+    text: &str,
+    color: Rgba<u8>,
+    scale: u32,
+    max_w: u32,
+) {
+    let sc = scale.max(1);
+    let step = 6 * sc;
+    let img_w = img.width();
+    let img_h = img.height();
+    let mut cx = x0;
+    for ch in text.chars() {
+        if cx + 5 * sc > x0 + max_w || cx + 5 * sc > img_w {
+            break;
+        }
+        let rows = glyph_5x7(ch);
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5_u32 {
+                if (bits >> (4 - rx)) & 1 == 1 {
+                    for sy in 0..sc {
+                        for sx in 0..sc {
+                            let px = cx + rx * sc + sx;
+                            let py = y0 + ry as u32 * sc + sy;
+                            if px < img_w && py < img_h {
+                                img.put_pixel(px, py, color);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += step;
+    }
+}
+
+/// Exports a dark-studio multi-shot visual storyboard PNG contact sheet and a Markdown shot-list table.
+pub fn export_project_storyboard(
+    project: &TimelineProject,
+    out_dir: &Path,
+    cols: u32,
+    tile_width: u32,
+) -> Result<StoryboardSheetReport, RenderError> {
+    fs::create_dir_all(out_dir)?;
+    ensure_ffmpeg()?;
+    let insp = project.inspect();
+    if insp.video_clips.is_empty() {
+        return Err(RenderError::Probe(
+            "project has no video clips for storyboard export".to_string(),
+        ));
+    }
+
+    let tile_count = insp.video_clips.len().min(24);
+    let eff_cols = cols.clamp(1, 6).min(tile_count as u32);
+    let rows = (tile_count as u32).div_ceil(eff_cols);
+    let tw = tile_width.clamp(160, 480);
+    let raw_th = (tw as f64 * project.canvas.height as f64 / project.canvas.width.max(1) as f64)
+        .round() as u32;
+    let th = (raw_th.max(90) / 2) * 2;
+    let strip_h = 26_u32;
+    let margin = 12_u32;
+    let gutter = 12_u32;
+    let header_h = 34_u32;
+
+    let canvas_w = margin * 2 + eff_cols * tw + (eff_cols - 1) * gutter;
+    let canvas_h = header_h + margin * 2 + rows * (th + strip_h) + (rows - 1) * gutter;
+    let bg = Rgba([13, 17, 25, 255]);
+    let card_bg = Rgba([21, 27, 39, 255]);
+    let border = Rgba([45, 58, 79, 255]);
+    let amber = Rgba([245, 158, 11, 255]);
+    let fg = Rgba([235, 240, 248, 255]);
+    let muted = Rgba([162, 176, 198, 255]);
+    let mut canvas = RgbaImage::from_pixel(canvas_w, canvas_h, bg);
+
+    let total_dur = project.total_duration_sec();
+    let header_txt = format!(
+        "KUMOCUT STORYBOARD | {} | {} SHOTS | {:.1}S",
+        project.name.to_ascii_uppercase(),
+        insp.video_clips.len(),
+        total_dur
+    );
+    draw_text_5x7(
+        &mut canvas,
+        margin,
+        12,
+        &header_txt,
+        fg,
+        2,
+        canvas_w.saturating_sub(margin * 2),
+    );
+
+    let frame_bytes = (tw * th * 3) as usize;
+    let mut shots = Vec::with_capacity(insp.video_clips.len());
+
+    for (i, clip) in insp.video_clips.iter().enumerate() {
+        let raw_clip = project.video_track.get(i);
+        let in_sec = raw_clip.map(|c| c.in_sec).unwrap_or(clip.in_sec);
+        let out_sec = raw_clip.map(|c| c.out_sec).unwrap_or(clip.out_sec);
+        let motion = raw_clip
+            .map(|c| format!("{:?}", c.motion))
+            .unwrap_or_else(|| "None".to_string());
+        let speed = raw_clip.map(|c| c.speed).unwrap_or(1.0);
+        let source_name = Path::new(&clip.source)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&clip.source)
+            .to_string();
+        let transition_after = project
+            .transitions
+            .iter()
+            .find(|t| t.after_clip_index == i)
+            .map(|t| format!("{:?} ({:.2}s)", t.kind, t.duration_sec));
+        let sfx_at_cut = project
+            .sfx_track
+            .iter()
+            .find(|s| (s.at_sec - clip.timeline_start_sec).abs() <= 0.45)
+            .map(|s| {
+                Path::new(&s.source)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("sfx")
+                    .to_string()
+            });
+        let subtitle_snippet = project
+            .subtitle_track
+            .iter()
+            .find(|s| s.start_sec < clip.timeline_end_sec && s.end_sec > clip.timeline_start_sec)
+            .map(|s| s.text.chars().take(48).collect::<String>());
+
+        let dur = (clip.timeline_end_sec - clip.timeline_start_sec).max(0.0);
+        shots.push(StoryboardShot {
+            index: i + 1,
+            clip_id: clip.id.clone(),
+            source_name: source_name.clone(),
+            timeline_start_sec: (clip.timeline_start_sec * 100.0).round() / 100.0,
+            timeline_end_sec: (clip.timeline_end_sec * 100.0).round() / 100.0,
+            duration_sec: (dur * 100.0).round() / 100.0,
+            in_sec: (in_sec * 100.0).round() / 100.0,
+            out_sec: (out_sec * 100.0).round() / 100.0,
+            motion,
+            speed: (speed * 100.0).round() / 100.0,
+            transition_after,
+            sfx_at_cut,
+            subtitle_snippet,
+        });
+
+        if i >= tile_count {
+            continue;
+        }
+        let col = i as u32 % eff_cols;
+        let row = i as u32 / eff_cols;
+        let ox = margin + col * (tw + gutter);
+        let oy = header_h + margin + row * (th + strip_h + gutter);
+
+        // Fill tile & caption background
+        for y in 0..(th + strip_h) {
+            for x in 0..tw {
+                canvas.put_pixel(ox + x, oy + y, card_bg);
+            }
+        }
+
+        // Decode midpoint frame
+        let mid = in_sec + (out_sec - in_sec).max(0.0) * 0.5;
+        let src_path = Path::new(&clip.source);
+        if src_path.exists()
+            && let Ok(out) = run_command(
+                "ffmpeg",
+                &[
+                    "-v".to_string(),
+                    "error".to_string(),
+                    "-ss".to_string(),
+                    format!("{mid:.3}"),
+                    "-i".to_string(),
+                    clip.source.clone(),
+                    "-vf".to_string(),
+                    format!(
+                        "scale={tw}:{th}:force_original_aspect_ratio=decrease,pad={tw}:{th}:(ow-iw)/2:(oh-ih)/2:color=0x0D1119"
+                    ),
+                    "-frames:v".to_string(),
+                    "1".to_string(),
+                    "-f".to_string(),
+                    "rawvideo".to_string(),
+                    "-pix_fmt".to_string(),
+                    "rgb24".to_string(),
+                    "-".to_string(),
+                ],
+            )
+            && out.stdout.len() >= frame_bytes
+        {
+            let rgb = &out.stdout[..frame_bytes];
+            for y in 0..th {
+                for x in 0..tw {
+                    let idx = ((y * tw + x) * 3) as usize;
+                    canvas.put_pixel(
+                        ox + x,
+                        oy + y,
+                        Rgba([rgb[idx], rgb[idx + 1], rgb[idx + 2], 255]),
+                    );
+                }
+            }
+        }
+
+        // Amber vertical stripe for act/source changes
+        let is_act_change = i == 0 || insp.video_clips[i - 1].source != clip.source;
+        if is_act_change {
+            for y in 0..th {
+                for x in 0..4_u32.min(tw) {
+                    canvas.put_pixel(ox + x, oy + y, amber);
+                }
+            }
+        }
+
+        // Crisp 1px card border
+        for x in 0..tw {
+            canvas.put_pixel(ox + x, oy, border);
+            canvas.put_pixel(ox + x, oy + th + strip_h - 1, border);
+        }
+        for y in 0..(th + strip_h) {
+            canvas.put_pixel(ox, oy + y, border);
+            canvas.put_pixel(ox + tw - 1, oy + y, border);
+        }
+
+        // Shot label inside caption strip
+        let label = format!(
+            "#{:02} {} {:.1}-{:.1}S {}",
+            i + 1,
+            clip.id,
+            clip.timeline_start_sec,
+            clip.timeline_end_sec,
+            source_name
+        );
+        draw_text_5x7(
+            &mut canvas,
+            ox + 6,
+            oy + th + 6,
+            &label,
+            if is_act_change { fg } else { muted },
+            2,
+            tw.saturating_sub(12),
+        );
+    }
+
+    let png_path = out_dir.join("storyboard_sheet.png");
+    image::DynamicImage::ImageRgba8(canvas)
+        .save(&png_path)
+        .map_err(|e| RenderError::Probe(format!("failed to save storyboard PNG: {e}")))?;
+
+    let mut md = format!(
+        "# Storyboard — {}\n\n- **Total Duration**: {:.2}s\n- **Shots**: {}\n- **Contact Sheet**: `storyboard_sheet.png`\n\n| # | ID | Timeline | Source | Trim | Dur | Motion | Transition | SFX | Subtitle |\n| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n",
+        project.name,
+        total_dur,
+        shots.len()
+    );
+    for s in &shots {
+        let tr = s.transition_after.as_deref().unwrap_or("-");
+        let sfx = s.sfx_at_cut.as_deref().unwrap_or("-");
+        let sub = s
+            .subtitle_snippet
+            .as_deref()
+            .unwrap_or("-")
+            .replace('|', "/");
+        md.push_str(&format!(
+            "| {:02} | `{}` | {:.2}–{:.2}s | `{}` | {:.2}–{:.2}s | {:.2}s | {} | {} | {} | {} |\n",
+            s.index,
+            s.clip_id,
+            s.timeline_start_sec,
+            s.timeline_end_sec,
+            s.source_name,
+            s.in_sec,
+            s.out_sec,
+            s.duration_sec,
+            s.motion,
+            tr,
+            sfx,
+            sub
+        ));
+    }
+    let md_path = out_dir.join("storyboard.md");
+    fs::write(&md_path, md)?;
+
+    Ok(StoryboardSheetReport {
+        project_name: project.name.clone(),
+        total_duration_sec: (total_dur * 100.0).round() / 100.0,
+        shot_count: shots.len(),
+        cols: eff_cols,
+        rows,
+        sheet_png_path: png_path.to_string_lossy().to_string(),
+        markdown_path: md_path.to_string_lossy().to_string(),
+        shots,
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SmartTransitionPlacement {

@@ -6369,3 +6369,67 @@ fn v2049_smart_transitions_idempotent_and_l_cuts() {
     ));
     assert!((hr.placements[0].duration_sec - 0.18).abs() < 1e-6);
 }
+
+#[test]
+fn v2050_export_project_storyboard_sheet_and_markdown() {
+    use kumocut_render::export_project_storyboard;
+    use kumocut_timeline::TransitionKind;
+
+    let dir = TempDir::new().unwrap();
+    let c1 = dir.path().join("s1.mp4");
+    let c2 = dir.path().join("s2.mp4");
+    let c3 = dir.path().join("s3.mp4");
+    for (col, p) in [("0x224466", &c1), ("0x664422", &c2), ("0x226644", &c3)] {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={col}:size=480x270:rate=24:duration=3.0"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    }
+
+    let mut proj = TimelineProject::new_with_preset("sb_test", ProjectPreset::Landscape16x9);
+    for p in [&c1, &c2, &c3] {
+        proj.add_video_clip(
+            p.to_string_lossy().to_string(),
+            0.0,
+            2.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    }
+    proj.add_transition(0, TransitionKind::Crossfade, 0.4)
+        .unwrap();
+    let _ = proj.add_subtitle(
+        0.2,
+        2.0,
+        "Opening Shot Note",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+    );
+
+    let out_dir = dir.path().join("sb_out");
+    let rep = export_project_storyboard(&proj, &out_dir, 3, 240).unwrap();
+    assert_eq!(rep.shot_count, 3);
+    assert_eq!(rep.cols, 3);
+    assert_eq!(rep.rows, 1);
+
+    let png_path = std::path::Path::new(&rep.sheet_png_path);
+    assert!(png_path.exists());
+    let img = image::open(png_path).unwrap();
+    assert!(img.width() >= 600, "unexpected png width: {}", img.width());
+
+    let md = std::fs::read_to_string(&rep.markdown_path).unwrap();
+    assert!(md.contains("v1") && md.contains("v2") && md.contains("v3"));
+    assert!(md.contains("Opening Shot Note"));
+}

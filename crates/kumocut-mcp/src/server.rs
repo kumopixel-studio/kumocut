@@ -21,7 +21,7 @@ use kumocut_render::{
     OpenAiWhisperHttpBackend, ProviderRegistry, RenderBackend, RenderOptions, TextEditOptions,
     ThumbnailLayout, TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_brand_kit,
-    apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_text_edits,
+    apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions, apply_text_edits,
     apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
     auto_cut_into_project, auto_fix_quality_gate, auto_grade_project, auto_punch_in_project,
     auto_reframe_project, auto_sfx_project, build_editable_transcript,
@@ -30,10 +30,10 @@ use kumocut_render::{
     detect_scene_cuts, detect_silence_gaps, director_auto_edit, director_polish,
     director_review_pack, download_face_model, download_whisper_model, enhance_speech_file,
     ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
-    export_multi_aspect, extract_viral_shorts, generate_contact_sheet, generate_project_proxies,
-    ingest_media, match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats,
-    probe_media, probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration,
-    render_project, render_project_thumbnail_poster_with_layout,
+    export_multi_aspect, export_project_storyboard, extract_viral_shorts, generate_contact_sheet,
+    generate_project_proxies, ingest_media, match_broll_to_script, plan_documentary_gaps,
+    probe_clip_color_stats, probe_media, probe_provider_account, probe_subject_trajectory,
+    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
     render_thumbnail_poster_with_layout, select_best_clip_segment, snap_range_to_cuts,
     snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
     try_auto_transcribe_for_shorts, whisper_model_path,
@@ -1817,6 +1817,42 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 auto_sfx_project(p, &sfx_dir, genre, max_hits).map_err(Into::into)
             })?;
             Ok(serde_json::to_value(report)?)
+        }
+        "timeline_smart_transitions" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let genre: DirectorGenre = opt_str(args, "genre")
+                .unwrap_or("explore-vlog")
+                .parse()
+                .map_err(|e: String| anyhow!(e))?;
+            let max_transitions = opt_f64(args, "max_transitions")
+                .unwrap_or(4.0)
+                .clamp(1.0, 8.0) as usize;
+            let enable_l_cuts = opt_bool(args, "l_cuts", true);
+            let (report, _) = mutate_project(proj_path, |p| {
+                apply_smart_transitions(p, genre, max_transitions, enable_l_cuts)
+                    .map_err(Into::into)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_export_storyboard" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let proj = load_project(proj_path)?;
+            let out_dir = opt_str(args, "out_dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    proj_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .unwrap_or_else(|| Path::new("."))
+                        .join("storyboard")
+                });
+            let cols = opt_f64(args, "cols").unwrap_or(4.0).clamp(1.0, 6.0) as u32;
+            let tile_width = opt_f64(args, "tile_width")
+                .unwrap_or(320.0)
+                .clamp(160.0, 480.0) as u32;
+            Ok(serde_json::to_value(export_project_storyboard(
+                &proj, &out_dir, cols, tile_width,
+            )?)?)
         }
         "timeline_apply_look" => {
             let proj_path = Path::new(req_str(args, "project")?);
@@ -3648,6 +3684,34 @@ fn tool_definitions() -> Value {
                     "genre": { "type": "string" },
                     "sfx_dir": { "type": "string" },
                     "max_hits": { "type": "integer" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_smart_transitions",
+            "description": "Idempotently apply genre-appropriate transitions (Crossfade / DirectionalBlur / FlashCut) and optional documentary L-cuts at major act boundaries.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "genre": { "type": "string" },
+                    "max_transitions": { "type": "integer" },
+                    "l_cuts": { "type": "boolean" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_export_storyboard",
+            "description": "Export a dark-studio multi-shot visual storyboard PNG contact sheet and a Markdown shot-list table from a timeline project.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "out_dir": { "type": "string" },
+                    "cols": { "type": "integer" },
+                    "tile_width": { "type": "integer" }
                 },
                 "required": ["project"]
             }
