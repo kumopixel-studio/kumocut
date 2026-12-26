@@ -1479,3 +1479,91 @@ fn v2035_ui_audit_fix_heals_subtitle_overlap_to_100() {
     assert_eq!(grep2["report"]["score_0_100"], 100);
     assert_eq!(grep2["report"]["passed"], true);
 }
+
+#[test]
+fn v2039_ui_brand_kit_and_social_gif_routes() {
+    let dir = TempDir::new().unwrap();
+    let vid = dir.path().join("brand_ui.mp4");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=4.0:size=640x360:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=4.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-y",
+            vid.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let project_path = dir.path().join("v2039.timeline.json");
+    let mut project = TimelineProject::new_with_preset("v2039_ui", ProjectPreset::Landscape16x9);
+    project
+        .add_video_clip(
+            vid.to_string_lossy().to_string(),
+            0.0,
+            3.5,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (bc, brep) = http_request(
+        &base,
+        "POST",
+        "/director/brand-kit",
+        Some(&json!({ "genre": "explore-vlog", "brand_name": "KumoCut Lab" }).to_string()),
+    );
+    assert_eq!(bc, 200, "POST /director/brand-kit failed: {brep}");
+    assert_eq!(brep["report"]["badge_added"], true);
+    assert_eq!(brep["report"]["look"], "filmic");
+
+    let (gc, grep) = http_request(
+        &base,
+        "POST",
+        "/media/export-gif",
+        Some(&json!({ "duration_sec": 1.5, "width": 320, "fps": 10 }).to_string()),
+    );
+    assert_eq!(gc, 200, "POST /media/export-gif failed: {grep}");
+    assert_eq!(grep["report"]["format"], "gif");
+    assert!(grep["report"]["size_bytes"].as_u64().unwrap() > 500);
+    let preview_url = grep["preview_url"].as_str().unwrap();
+    let path_and_query = preview_url.strip_prefix(&base).unwrap_or(preview_url);
+    let addr = base.strip_prefix("http://").unwrap();
+    let mut s = TcpStream::connect(addr).unwrap();
+    write!(
+        s,
+        "GET {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    s.read_to_end(&mut raw).unwrap();
+    let hdr_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(raw.len());
+    let hdr = String::from_utf8_lossy(&raw[..hdr_end]);
+    assert!(hdr.starts_with("HTTP/1.1 200") || hdr.starts_with("HTTP/1.0 200"));
+    assert!(hdr.to_ascii_lowercase().contains("image/gif"));
+}

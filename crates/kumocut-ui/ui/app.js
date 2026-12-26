@@ -52,6 +52,11 @@
     thumbLayout: document.getElementById("thumb-layout"),
     btnGenThumb: document.getElementById("btn-gen-thumb"),
     thumbPreviewImg: document.getElementById("thumb-preview-img"),
+    brandNameInput: document.getElementById("brand-name-input"),
+    btnApplyBrandKit: document.getElementById("btn-apply-brand-kit"),
+    btnExportGif: document.getElementById("btn-export-gif"),
+    gifPreviewWrap: document.getElementById("gif-preview-wrap"),
+    gifPreviewImg: document.getElementById("gif-preview-img"),
     shortsAutoAsr: document.getElementById("shorts-auto-asr"),
     btnExtractShorts: document.getElementById("btn-extract-shorts"),
     shortsResults: document.getElementById("shorts-results"),
@@ -1829,6 +1834,44 @@
         showToast(`封面已生成 (t=${Number(res?.report?.selected_time_sec || 0).toFixed(2)}s)`, "ok");
       } catch (err) { showToast(`封面生成失败：${err}`, "error"); }
       finally { els.btnGenThumb.disabled = false; }
+    });
+
+    els.btnApplyBrandKit?.addEventListener("click", async () => {
+      els.btnApplyBrandKit.disabled = true;
+      showToast(`正在应用 [${selectedGenre}] 品牌套件…`);
+      try {
+        const res = await rpc("apply_brand_kit", "POST", "/director/brand-kit", {
+          genre: selectedGenre,
+          brand_name: els.brandNameInput?.value?.trim() || null,
+          badge_corner: "top-right",
+          room_tone: true,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        await refreshHealthAudit();
+        const r = res?.report || {};
+        showToast(`已应用品牌套件：${r.look ?? "-"}（水印 ${r.badge_added ? "已添加" : "无"}）`, "ok");
+      } catch (err) { showToast(`品牌套件失败：${err}`, "error"); }
+      finally { els.btnApplyBrandKit.disabled = false; }
+    });
+
+    els.btnExportGif?.addEventListener("click", async () => {
+      els.btnExportGif.disabled = true;
+      showToast("正在导出 palettegen 社媒 GIF 动图…");
+      try {
+        const res = await rpc("export_social_gif", "POST", "/media/export-gif", {
+          duration_sec: 3.0,
+          width: 480,
+          fps: 12,
+        });
+        if (res?.preview_url && els.gifPreviewImg && els.gifPreviewWrap) {
+          els.gifPreviewImg.src = `${res.preview_url}&t=${Date.now()}`;
+          els.gifPreviewWrap.classList.remove("hidden");
+        }
+        const r = res?.report || {};
+        const kb = (Number(r.size_bytes || 0) / 1024).toFixed(0);
+        showToast(`已导出社媒 GIF（${r.width ?? 480}px, ${kb} KB）`, "ok");
+      } catch (err) { showToast(`导出 GIF 失败：${err}`, "error"); }
+      finally { els.btnExportGif.disabled = false; }
     });
 
     els.btnExtractShorts?.addEventListener("click", async () => {

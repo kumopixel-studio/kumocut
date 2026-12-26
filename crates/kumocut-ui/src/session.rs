@@ -13,18 +13,19 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
 use kumocut_assets::{AssetLibrary, analyze_wav, synthesize_starter_sfx};
 use kumocut_render::{
-    AsrOptions, DirectorAutoEditOptions, DirectorGenre, HwEncoderInfo, ProviderRegistry,
-    RenderBackend, RenderError, RenderOptions, RenderResult, TextEditOptions, ThumbnailLayout,
-    TranscriptImportBackend, apply_genre_cinema_look, apply_text_edits,
-    apply_transcript_to_project, audit_cut_continuity, audit_documentary, auto_fix_quality_gate,
-    auto_grade_project, auto_punch_in_project, auto_reframe_project,
-    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    detect_available_hw_encoders, director_auto_edit, director_polish, enhance_speech_file,
-    evaluate_quality_gate, export_documentary_bundle, export_multi_aspect, extract_viral_shorts,
-    generate_project_proxies, plan_documentary_gaps, probe_media, probe_provider_account,
-    remix_bgm_to_duration, render_frame_rgba, render_project,
-    render_project_thumbnail_poster_with_layout, snap_timeline_to_beats, synth_narration_segment,
-    transcribe_media, try_auto_transcribe_for_shorts,
+    AsrOptions, BrandKitOptions, DirectorAutoEditOptions, DirectorGenre, GifExportOptions,
+    HwEncoderInfo, ProviderRegistry, RenderBackend, RenderError, RenderOptions, RenderResult,
+    TextEditOptions, ThumbnailLayout, TranscriptImportBackend, apply_brand_kit,
+    apply_genre_cinema_look, apply_text_edits, apply_transcript_to_project, audit_cut_continuity,
+    audit_documentary, auto_fix_quality_gate, auto_grade_project, auto_punch_in_project,
+    auto_reframe_project, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, detect_available_hw_encoders, director_auto_edit,
+    director_polish, enhance_speech_file, evaluate_quality_gate, export_animated_preview,
+    export_documentary_bundle, export_multi_aspect, extract_viral_shorts, generate_project_proxies,
+    plan_documentary_gaps, probe_media, probe_provider_account, remix_bgm_to_duration,
+    render_frame_rgba, render_project, render_project_thumbnail_poster_with_layout,
+    snap_timeline_to_beats, synth_narration_segment, transcribe_media,
+    try_auto_transcribe_for_shorts,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
@@ -2747,6 +2748,141 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                             ),
                         }
                     }
+                    (Method::Post, "/director/brand-kit") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let genre_str = v
+                            .get("genre")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("explore-vlog");
+                        let brand_name = v
+                            .get("brand_name")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string);
+                        let badge_corner = v
+                            .get("badge_corner")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("top-right")
+                            .to_string();
+                        let room_tone =
+                            v.get("room_tone").and_then(|x| x.as_bool()).unwrap_or(true);
+                        match genre_str.parse::<DirectorGenre>() {
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err }),
+                            ),
+                            Ok(genre) => {
+                                let opts = BrandKitOptions {
+                                    genre,
+                                    brand_name,
+                                    badge_corner,
+                                    subtitle_style: None,
+                                    subtitle_animation: None,
+                                    lut_dir: None,
+                                    enable_room_tone: room_tone,
+                                };
+                                let mut rep_opt = None;
+                                let update_res = {
+                                    let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                                    update_project_locked(&core.project_path, "ui", |project| {
+                                        rep_opt = Some(apply_brand_kit(project, &opts));
+                                        Ok(())
+                                    })
+                                };
+                                match update_res {
+                                    Ok(_) => match core.reload_metadata_only(true) {
+                                        Ok(snapshot) => json_response(
+                                            200,
+                                            &serde_json::json!({
+                                                "ok": true,
+                                                "report": rep_opt,
+                                                "snapshot": snapshot
+                                            }),
+                                        ),
+                                        Err(err) => json_response(
+                                            500,
+                                            &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                        ),
+                                    },
+                                    Err(err) => json_response(
+                                        400,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                    (Method::Post, "/media/export-gif") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let start_sec = v.get("start_sec").and_then(|x| x.as_f64()).unwrap_or(0.0);
+                        let duration_sec = v
+                            .get("duration_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(3.0);
+                        let width = v.get("width").and_then(|x| x.as_u64()).unwrap_or(480) as u32;
+                        let fps = v.get("fps").and_then(|x| x.as_u64()).unwrap_or(12) as u32;
+                        let gif_res = (|| -> Result<serde_json::Value, UiError> {
+                            let project = with_project_lock(&core.project_path, || {
+                                load_project(&core.project_path)
+                            })?;
+                            let media_path = v
+                                .get("media_path")
+                                .and_then(|x| x.as_str())
+                                .map(PathBuf::from)
+                                .or_else(|| {
+                                    project
+                                        .video_track
+                                        .first()
+                                        .map(|c| PathBuf::from(&c.source))
+                                })
+                                .ok_or_else(|| {
+                                    UiError::Render(RenderError::Probe(
+                                        "no video clip available for GIF export".to_string(),
+                                    ))
+                                })?;
+                            let out_path = v
+                                .get("out_path")
+                                .and_then(|x| x.as_str())
+                                .map(PathBuf::from)
+                                .unwrap_or_else(|| {
+                                    let dir = core
+                                        .project_path
+                                        .parent()
+                                        .unwrap_or_else(|| Path::new("."));
+                                    let stem = core
+                                        .project_path
+                                        .file_stem()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("kumocut");
+                                    dir.join(format!("{stem}_teaser.gif"))
+                                });
+                            let opts = GifExportOptions {
+                                start_sec,
+                                duration_sec,
+                                width,
+                                fps,
+                            };
+                            let report = export_animated_preview(&media_path, &out_path, &opts)?;
+                            let preview_url = format!(
+                                "{}/media?path={}",
+                                core.control_url,
+                                percent_encode(&report.output_path)
+                            );
+                            Ok(serde_json::json!({
+                                "ok": true,
+                                "report": report,
+                                "preview_url": preview_url
+                            }))
+                        })();
+                        match gif_res {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
                     (Method::Post, "/audit/fix") => {
                         let v: serde_json::Value =
                             serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
@@ -4056,6 +4192,7 @@ fn guess_mime(path: &Path) -> &'static str {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
         _ => "application/octet-stream",
     }
 }
