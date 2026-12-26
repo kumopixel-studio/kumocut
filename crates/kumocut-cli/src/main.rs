@@ -4711,7 +4711,7 @@ enum DirectorCommands {
         #[arg(required = true)]
         media: Vec<PathBuf>,
     },
-    /// Build a complete multi-track project for one of 9 genres in a single command.
+    /// Build a complete multi-track project for one of 10 genres in a single command.
     AutoEdit(Box<DirectorAutoEditArgs>),
     /// Polish an existing project (voice_polish, ducking, optional beat-snap/reframe/auto-grade + before/after audit).
     Polish {
