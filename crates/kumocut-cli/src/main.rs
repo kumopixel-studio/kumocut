@@ -44,9 +44,10 @@ use kumocut_timeline::{
     MacroParams, NameplateAlign, OverlayKind, OverlayLayer, OverlayParams, ProjectPreset,
     SidechainSource, SplitScreenLayout, SubtitleAnimation, SubtitlePosition, SubtitleStyle,
     TimelineBatchOp, TimelineProject, TransitionKind, VectorOverlayKind, VoicePolishPreset,
-    WeChatTheme, apply_macro, export_edl, export_fcpxml, load_or_init_preview_state, load_project,
-    mutate_preview_state_locked, push_undo_snapshot, redo, save_project, touch_preview_state, undo,
-    validate_project, with_project_lock,
+    WeChatTheme, apply_macro, export_chapters_text, export_edl, export_fcpxml, export_srt,
+    export_vtt, load_or_init_preview_state, load_project, mutate_preview_state_locked,
+    push_undo_snapshot, redo, save_project, touch_preview_state, undo, validate_project,
+    with_project_lock,
 };
 
 #[derive(Debug, Parser)]
@@ -1163,6 +1164,8 @@ struct SetSubtitleArgs {
     fade_in_ms: Option<u32>,
     #[arg(long)]
     fade_out_ms: Option<u32>,
+    #[arg(long)]
+    secondary_text: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1193,6 +1196,8 @@ struct AddSubtitleArgs {
     fade_in_ms: Option<u32>,
     #[arg(long)]
     fade_out_ms: Option<u32>,
+    #[arg(long)]
+    secondary_text: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -2541,6 +2546,7 @@ fn handle_tl_add_subtitle(json_mode: bool, args: AddSubtitleArgs) -> Result<()> 
         animation,
         fade_in_ms,
         fade_out_ms,
+        secondary_text,
     } = args;
     let (id, p) = mutate_and_save(&project, |p| {
         let id = p.add_subtitle(start, end, text, style.into(), position.into())?;
@@ -2550,6 +2556,15 @@ fn handle_tl_add_subtitle(json_mode: bool, args: AddSubtitleArgs) -> Result<()> 
         }
         if fade_in_ms.is_some() || fade_out_ms.is_some() {
             p.set_subtitle_fade(&id, fade_in_ms, fade_out_ms)?;
+        }
+        if let Some(sec) = secondary_text
+            && let Some(sub) = p.subtitle_track.iter_mut().find(|s| s.id == id)
+        {
+            sub.secondary_text = if sec.trim().is_empty() {
+                None
+            } else {
+                Some(sec)
+            };
         }
         Ok(id)
     })?;
@@ -2570,6 +2585,7 @@ fn handle_tl_set_subtitle(json_mode: bool, args: SetSubtitleArgs) -> Result<()> 
         animation,
         fade_in_ms,
         fade_out_ms,
+        secondary_text,
     } = args;
     let (_, p) = mutate_and_save(&project, |p| {
         p.update_subtitle(
@@ -2585,6 +2601,15 @@ fn handle_tl_set_subtitle(json_mode: bool, args: SetSubtitleArgs) -> Result<()> 
         }
         if fade_in_ms.is_some() || fade_out_ms.is_some() {
             p.set_subtitle_fade(&id, fade_in_ms, fade_out_ms)?;
+        }
+        if let Some(sec) = secondary_text
+            && let Some(sub) = p.subtitle_track.iter_mut().find(|s| s.id == id)
+        {
+            sub.secondary_text = if sec.trim().is_empty() {
+                None
+            } else {
+                Some(sec)
+            };
         }
         Ok(())
     })?;
@@ -5253,6 +5278,24 @@ enum ExportCommands {
         #[arg(long, short = 'o')]
         out: PathBuf,
     },
+    /// Export timeline subtitles as SubRip (`.srt`) with optional bilingual `secondary_text`.
+    Srt {
+        project: PathBuf,
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+    },
+    /// Export timeline subtitles as WebVTT (`.vtt`) with optional bilingual `secondary_text`.
+    Vtt {
+        project: PathBuf,
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+    },
+    /// Export YouTube/Bilibili description chapters (`MM:SS Title`).
+    Chapters {
+        project: PathBuf,
+        #[arg(long, short = 'o')]
+        out: PathBuf,
+    },
 }
 
 #[inline(never)]
@@ -5308,6 +5351,73 @@ fn handle_export(json_mode: bool, action: ExportCommands) -> Result<()> {
                 &format!(
                     "Exported CMX 3600 EDL ({} bytes) to {}",
                     edl.len(),
+                    out.display()
+                ),
+            )
+        }
+        ExportCommands::Srt { project, out } => {
+            let p = load_project(&project)?;
+            let body = export_srt(&p);
+            if let Some(parent) = out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&out, &body)?;
+            let payload = json!({
+                "format": "srt",
+                "output_path": out.to_string_lossy(),
+                "bytes": body.len(),
+                "subtitle_count": p.subtitle_track.len(),
+            });
+            emit(
+                json_mode,
+                &payload,
+                &format!("Exported SRT ({} bytes) to {}", body.len(), out.display()),
+            )
+        }
+        ExportCommands::Vtt { project, out } => {
+            let p = load_project(&project)?;
+            let body = export_vtt(&p);
+            if let Some(parent) = out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&out, &body)?;
+            let payload = json!({
+                "format": "vtt",
+                "output_path": out.to_string_lossy(),
+                "bytes": body.len(),
+                "subtitle_count": p.subtitle_track.len(),
+            });
+            emit(
+                json_mode,
+                &payload,
+                &format!("Exported VTT ({} bytes) to {}", body.len(), out.display()),
+            )
+        }
+        ExportCommands::Chapters { project, out } => {
+            let p = load_project(&project)?;
+            let body = export_chapters_text(&p);
+            if let Some(parent) = out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&out, &body)?;
+            let payload = json!({
+                "format": "chapters_txt",
+                "output_path": out.to_string_lossy(),
+                "bytes": body.len(),
+                "chapters_text": body,
+            });
+            emit(
+                json_mode,
+                &payload,
+                &format!(
+                    "Exported chapters ({} bytes) to {}",
+                    body.len(),
                     out.display()
                 ),
             )

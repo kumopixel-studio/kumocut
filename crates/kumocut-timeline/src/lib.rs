@@ -8,7 +8,7 @@ pub mod subtitle_ass;
 pub mod validate;
 
 pub use history::{HistoryStore, history_path, push_undo_snapshot, redo, undo};
-pub use interop::{export_edl, export_fcpxml};
+pub use interop::{export_chapters_text, export_edl, export_fcpxml, export_srt, export_vtt};
 pub use macros::{MacroParams, MacroResult, apply_macro};
 pub use model::{
     AudioBedClip, AudioBedKind, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem, BgmClip,

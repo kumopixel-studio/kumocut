@@ -909,7 +909,28 @@ pub fn director_auto_edit(
         }
     }
 
-    // Clean fade-out right at true ending
+    // Clean fade-out right at true ending (plus gentle wild-audio tail fade in ExploreVlog/Documentary)
+    if matches!(
+        opts.genre,
+        DirectorGenre::ExploreVlog | DirectorGenre::Documentary
+    ) && let Some(last) = project.video_track.last_mut()
+    {
+        let ldur = last.duration_sec();
+        if !last.mute && ldur >= 2.0 {
+            last.keyframes.push(kumocut_timeline::Keyframe {
+                time_sec: (ldur - 1.4).max(0.0),
+                property: kumocut_timeline::KeyframeProperty::VolumeDb,
+                value: 0.0,
+                easing: kumocut_timeline::EasingKind::Linear,
+            });
+            last.keyframes.push(kumocut_timeline::Keyframe {
+                time_sec: ldur,
+                property: kumocut_timeline::KeyframeProperty::VolumeDb,
+                value: -14.0,
+                easing: kumocut_timeline::EasingKind::EaseOut,
+            });
+        }
+    }
     if total_dur >= 2.0 {
         let fo_d = (1.1_f64).min(total_dur * 0.22);
         let _ = project.add_effect(

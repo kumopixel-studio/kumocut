@@ -499,3 +499,133 @@ pub fn export_edl(project: &TimelineProject) -> String {
 
     out
 }
+
+fn format_sub_ts(sec: f64, sep: char) -> String {
+    let safe = if sec.is_finite() { sec.max(0.0) } else { 0.0 };
+    let total_ms = (safe * 1000.0).round() as u64;
+    let ms = total_ms % 1000;
+    let total_s = total_ms / 1000;
+    let s = total_s % 60;
+    let m = (total_s / 60) % 60;
+    let h = total_s / 3600;
+    format!("{h:02}:{m:02}:{s:02}{sep}{ms:03}")
+}
+
+fn format_chapter_ts(sec: f64) -> String {
+    let total_s = if sec.is_finite() {
+        sec.max(0.0).round() as u64
+    } else {
+        0
+    };
+    let s = total_s % 60;
+    let m = (total_s / 60) % 60;
+    let h = total_s / 3600;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Exports timeline subtitles as SubRip (`.srt`), stripping `**` highlight markup and preserving optional `secondary_text` as line 2.
+pub fn export_srt(project: &TimelineProject) -> String {
+    let mut items: Vec<_> = project.subtitle_track.iter().collect();
+    items.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    let mut out = String::new();
+    for (idx, item) in items.iter().enumerate() {
+        let _ = writeln!(out, "{}", idx + 1);
+        let _ = writeln!(
+            out,
+            "{} --> {}",
+            format_sub_ts(item.start_sec, ','),
+            format_sub_ts(item.end_sec.max(item.start_sec + 0.05), ',')
+        );
+        let primary = item.text.replace("**", "");
+        let _ = writeln!(out, "{primary}");
+        if let Some(sec) = item
+            .secondary_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = writeln!(out, "{}", sec.replace("**", ""));
+        }
+        let _ = writeln!(out);
+    }
+    out
+}
+
+/// Exports timeline subtitles as WebVTT (`.vtt`), preserving optional `secondary_text` as line 2.
+pub fn export_vtt(project: &TimelineProject) -> String {
+    let mut items: Vec<_> = project.subtitle_track.iter().collect();
+    items.sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    let mut out = String::from("WEBVTT\n\n");
+    for item in items {
+        let _ = writeln!(
+            out,
+            "{} --> {}",
+            format_sub_ts(item.start_sec, '.'),
+            format_sub_ts(item.end_sec.max(item.start_sec + 0.05), '.')
+        );
+        let primary = item.text.replace("**", "");
+        let _ = writeln!(out, "{primary}");
+        if let Some(sec) = item
+            .secondary_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let _ = writeln!(out, "{}", sec.replace("**", ""));
+        }
+        let _ = writeln!(out);
+    }
+    out
+}
+
+/// Exports YouTube / Bilibili description chapters (`MM:SS Title`), derived from `ChapterBar` overlays and timeline markers.
+pub fn export_chapters_text(project: &TimelineProject) -> String {
+    let mut entries: Vec<(f64, String)> = Vec::new();
+    let mut seen_ch: BTreeMap<(usize, String), ()> = BTreeMap::new();
+
+    for ov in &project.vector_overlays {
+        if let crate::model::VectorOverlayKind::ChapterBar {
+            chapters,
+            active_index,
+            ..
+        } = &ov.kind
+            && let Some(label) = chapters.get(*active_index)
+        {
+            let clean = label.trim().to_string();
+            if !clean.is_empty() && seen_ch.insert((*active_index, clean.clone()), ()).is_none() {
+                entries.push((ov.start_sec.max(0.0), clean));
+            }
+        }
+    }
+
+    for m in &project.markers {
+        let clean = m.label.replace(['\r', '\n'], " ").trim().to_string();
+        if !clean.is_empty() {
+            entries.push((m.time_sec.max(0.0), clean));
+        }
+    }
+
+    entries.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    if let Some(first) = entries.first_mut()
+        && first.0 >= 1.0
+    {
+        entries.insert(0, (0.0, "开场".to_string()));
+    } else if let Some(first) = entries.first_mut() {
+        first.0 = 0.0;
+    }
+
+    if entries.is_empty() {
+        entries.push((0.0, project.name.replace(['\r', '\n'], " ")));
+    }
+
+    let mut out = String::new();
+    for (t, title) in entries {
+        let _ = writeln!(out, "{} {title}", format_chapter_ts(t));
+    }
+    out
+}

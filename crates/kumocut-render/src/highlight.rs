@@ -238,7 +238,7 @@ pub fn select_best_clip_segment(
     {
         for (win, rgb) in entries.iter_mut().take(2) {
             let buf640 = letterbox_rgb640(rgb);
-            if let Ok(faces) = detector.detect_rgb(&buf640, 0.55)
+            if let Ok(faces) = detector.detect_rgb(&buf640, 0.78)
                 && !faces.is_empty()
             {
                 let max_score = faces.iter().map(|f| f.score as f64).fold(0.0_f64, f64::max);

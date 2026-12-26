@@ -193,7 +193,7 @@ fn score_media_range(
     {
         for (cand, rgb) in entries.iter_mut().take(3) {
             let buf640 = letterbox_top_left_rgb640(rgb, SAMPLE_W, SAMPLE_H);
-            if let Ok(faces) = detector.detect_rgb(&buf640, 0.55)
+            if let Ok(faces) = detector.detect_rgb(&buf640, 0.78)
                 && !faces.is_empty()
             {
                 let max_score = faces.iter().map(|f| f.score as f64).fold(0.0_f64, f64::max);

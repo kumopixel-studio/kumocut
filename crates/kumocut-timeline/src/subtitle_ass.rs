@@ -163,12 +163,35 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
             SubtitleSource::LiveDialogue => "\\1c&H00F4F2EC&",
             SubtitleSource::AiNarration => "\\1c&H0080D8F5&",
         };
+        let style_font_size = match item.style {
+            SubtitleStyle::Default => base_size,
+            SubtitleStyle::Punch => punch_size,
+            SubtitleStyle::TitleCard => title_size,
+            SubtitleStyle::Cinema => cinema_size,
+            SubtitleStyle::Quote => quote_size,
+            SubtitleStyle::CornerMeta => meta_size,
+            SubtitleStyle::ChapterTitle => chapter_size,
+            SubtitleStyle::KineticBig => kinetic_size,
+        };
+        let sec_suffix = match item
+            .secondary_text
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sec) => {
+                let sec_size = ((style_font_size as f32) * 0.72).round().max(16.0) as u32;
+                let escaped = sec.replace(['\r', '\n'], " ").replace("**", "");
+                format!("\\N{{\\fs{sec_size}\\c&H00DCE2E8&\\b0}}{escaped}")
+            }
+            None => String::new(),
+        };
 
         match item.animation {
             SubtitleAnimation::None => {
                 let _ = writeln!(
                     out,
-                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}}}{formatted_text}"
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}}}{formatted_text}{sec_suffix}"
                 );
             }
             SubtitleAnimation::CinemaTracking => {
@@ -176,7 +199,7 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
                 let end_fsp = base_fsp + 2;
                 let _ = writeln!(
                     out,
-                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}\\blur6\\fsp{start_fsp}\\t(0,{t_in},0.4,\\blur0.4\\fsp{base_fsp})\\t({out_start},{dur_ms},1.5,\\blur4\\fsp{end_fsp})}}{formatted_text}"
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}\\blur6\\fsp{start_fsp}\\t(0,{t_in},0.4,\\blur0.4\\fsp{base_fsp})\\t({out_start},{dur_ms},1.5,\\blur4\\fsp{end_fsp})}}{formatted_text}{sec_suffix}"
                 );
             }
             SubtitleAnimation::GlowReveal => {
@@ -184,12 +207,12 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
                 // Layer 0: soft warm champagne outer halo (AE Deep Glow approximation)
                 let _ = writeln!(
                     out,
-                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}\\bord8\\shad0\\blur16\\1a&HFF&\\3a&H86&\\3c&H78D8FF&\\fsp{halo_fsp_start}\\t(0,{t_in},0.4,\\fsp{base_fsp})\\t({out_start},{dur_ms},1.4,\\blur22\\3a&HE4&)}}{formatted_text}"
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}\\bord8\\shad0\\blur16\\1a&HFF&\\3a&H86&\\3c&H78D8FF&\\fsp{halo_fsp_start}\\t(0,{t_in},0.4,\\fsp{base_fsp})\\t({out_start},{dur_ms},1.4,\\blur22\\3a&HE4&)}}{formatted_text}{sec_suffix}"
                 );
                 // Layer 1: crisp foreground reveal
                 let _ = writeln!(
                     out,
-                    "Dialogue: 1,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}\\blur5\\fsp{halo_fsp_start}\\t(0,{t_in},0.4,\\blur0.3\\fsp{base_fsp})\\t({out_start},{dur_ms},1.4,\\blur3)}}{formatted_text}"
+                    "Dialogue: 1,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}\\blur5\\fsp{halo_fsp_start}\\t(0,{t_in},0.4,\\blur0.3\\fsp{base_fsp})\\t({out_start},{dur_ms},1.4,\\blur3)}}{formatted_text}{sec_suffix}"
                 );
             }
             SubtitleAnimation::SlideUp => {
@@ -199,7 +222,7 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
                 let slide_ms = 420_u32.min((dur_ms / 2).max(40));
                 let _ = writeln!(
                     out,
-                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}\\move({cx},{},{cx},{cy},0,{slide_ms})\\blur3\\t(0,{slide_ms},0.4,\\blur0.3)}}{formatted_text}",
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}\\move({cx},{},{cx},{cy},0,{slide_ms})\\blur3\\t(0,{slide_ms},0.4,\\blur0.3)}}{formatted_text}{sec_suffix}",
                     cy + shift
                 );
             }
@@ -207,14 +230,14 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
                 let pop_ms = 190_u32.min((dur_ms / 2).max(40));
                 let _ = writeln!(
                     out,
-                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}\\fscx128\\fscy128\\blur3\\t(0,{pop_ms},0.35,\\fscx100\\fscy100\\blur0)}}{formatted_text}"
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}\\fscx128\\fscy128\\blur3\\t(0,{pop_ms},0.35,\\fscx100\\fscy100\\blur0)}}{formatted_text}{sec_suffix}"
                 );
             }
             SubtitleAnimation::Typewriter => {
                 let tw_text = build_typewriter_text(&wrapped_text, style, dur_ms);
                 let _ = writeln!(
                     out,
-                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}}}{tw_text}"
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}}}{tw_text}{sec_suffix}"
                 );
             }
             SubtitleAnimation::KaraokePop => {
@@ -228,7 +251,7 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
                 );
                 let _ = writeln!(
                     out,
-                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}}}{kp_text}"
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}}}{kp_text}{sec_suffix}"
                 );
             }
         }

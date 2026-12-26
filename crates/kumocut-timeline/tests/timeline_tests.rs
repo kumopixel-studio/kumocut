@@ -1460,3 +1460,73 @@ fn v210_interop_fcpxml_1_10_and_cmx3600_edl() {
     assert!(edl.contains("* LOC: 00:00:02:00 YELLOW  Beat Hit"));
     assert!(edl.contains("* LOC: 00:00:00:05 CYAN    [Protected:LiveDialogue] Keep raw"));
 }
+
+#[test]
+fn v2017_bilingual_subtitles_srt_vtt_and_chapters_export() {
+    use kumocut_timeline::{
+        VectorOverlayKind, WeChatTheme, export_chapters_text, export_srt, export_vtt,
+    };
+
+    let mut p = TimelineProject::new_with_preset("v2017_bilingual", ProjectPreset::Landscape16x9);
+    let sid = p
+        .add_subtitle(
+            0.5,
+            3.2,
+            "清晨的**山手线**醒来",
+            SubtitleStyle::Cinema,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    p.subtitle_track
+        .iter_mut()
+        .find(|s| s.id == sid)
+        .unwrap()
+        .secondary_text = Some("The morning Yamanote line wakes up".to_string());
+    p.add_vector_overlay(
+        0.2,
+        5.0,
+        0.5,
+        0.06,
+        VectorOverlayKind::ChapterBar {
+            chapters: vec!["山手线".into(), "海岸线".into()],
+            active_index: 0,
+            accent_color: "#D6A35D".into(),
+            theme: WeChatTheme::Dark,
+        },
+    )
+    .unwrap();
+    p.add_vector_overlay(
+        5.0,
+        12.0,
+        0.5,
+        0.06,
+        VectorOverlayKind::ChapterBar {
+            chapters: vec!["山手线".into(), "海岸线".into()],
+            active_index: 1,
+            accent_color: "#D6A35D".into(),
+            theme: WeChatTheme::Dark,
+        },
+    )
+    .unwrap();
+    p.add_marker(62.4, "日落转场", None, "ai", None).unwrap();
+
+    let ass = generate_ass(&p, Some("Microsoft YaHei"));
+    assert!(ass.contains(r"\N{\fs"));
+    assert!(ass.contains("The morning Yamanote line wakes up"));
+
+    let srt = export_srt(&p);
+    assert!(srt.contains("00:00:00,500 --> 00:00:03,200"));
+    assert!(srt.contains("清晨的山手线醒来"));
+    assert!(srt.contains("The morning Yamanote line wakes up"));
+    assert!(!srt.contains("**"));
+
+    let vtt = export_vtt(&p);
+    assert!(vtt.starts_with("WEBVTT\n\n"));
+    assert!(vtt.contains("00:00:00.500 --> 00:00:03.200"));
+    assert!(vtt.contains("The morning Yamanote line wakes up"));
+
+    let chapters = export_chapters_text(&p);
+    assert!(chapters.contains("00:00 山手线"));
+    assert!(chapters.contains("00:05 海岸线"));
+    assert!(chapters.contains("01:02 日落转场"));
+}

@@ -328,6 +328,7 @@ pub fn synth_narration_segment(
         fade_out_ms: Some(180),
         words: Vec::new(),
         source: SubtitleSource::AiNarration,
+        secondary_text: None,
     });
     project
         .subtitle_track

@@ -39,9 +39,9 @@ use kumocut_timeline::{
     MacroParams, NameplateAlign, OverlayKind, OverlayLayer, OverlayParams, ProjectPreset,
     SidechainSource, SplitScreenLayout, SubtitleAnimation, SubtitlePosition, SubtitleStyle,
     TimelineBatchOp, TimelineError, TimelineProject, TransitionKind, VectorOverlayKind,
-    VoicePolishPreset, WeChatTheme, apply_macro, export_edl, export_fcpxml,
-    load_or_init_preview_state, load_project, mutate_preview_state_locked, push_undo_snapshot,
-    redo, save_project, touch_preview_state, undo, with_project_lock,
+    VoicePolishPreset, WeChatTheme, apply_macro, export_chapters_text, export_edl, export_fcpxml,
+    export_srt, export_vtt, load_or_init_preview_state, load_project, mutate_preview_state_locked,
+    push_undo_snapshot, redo, save_project, touch_preview_state, undo, with_project_lock,
 };
 
 pub fn run_stdio_server() -> Result<()> {
@@ -2452,6 +2452,48 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 "markers": p.markers.len() + p.protected_zones.len()
             }))
         }
+        "timeline_export_subtitles" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let out_path = Path::new(req_str(args, "out")?);
+            let format = opt_str(args, "format")
+                .unwrap_or("srt")
+                .to_ascii_lowercase();
+            let p = load_project(project_path)?;
+            let body = if format == "vtt" {
+                export_vtt(&p)
+            } else {
+                export_srt(&p)
+            };
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(out_path, &body)?;
+            Ok(json!({
+                "format": if format == "vtt" { "vtt" } else { "srt" },
+                "output_path": out_path.to_string_lossy(),
+                "bytes": body.len(),
+                "subtitle_count": p.subtitle_track.len()
+            }))
+        }
+        "timeline_export_chapters" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let out_path = Path::new(req_str(args, "out")?);
+            let p = load_project(project_path)?;
+            let body = export_chapters_text(&p);
+            if let Some(parent) = out_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(out_path, &body)?;
+            Ok(json!({
+                "output_path": out_path.to_string_lossy(),
+                "bytes": body.len(),
+                "chapters_text": body
+            }))
+        }
         "timeline_export_edl" => {
             let project_path = Path::new(req_str(args, "project")?);
             let out_path = Path::new(req_str(args, "out")?);
@@ -3858,6 +3900,31 @@ fn tool_definitions() -> Value {
         json!({
             "name": "timeline_export_fcpxml",
             "description": "Export a timeline project as Final Cut Pro / DaVinci Resolve FCPXML 1.10 with spine clips, dissolves, markers, protected zones, subtitles, and audio lanes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "out": { "type": "string" }
+                },
+                "required": ["project", "out"]
+            }
+        }),
+        json!({
+            "name": "timeline_export_subtitles",
+            "description": "Export timeline subtitles (including optional bilingual secondary_text) as SRT or WebVTT.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "out": { "type": "string" },
+                    "format": { "type": "string", "enum": ["srt", "vtt"] }
+                },
+                "required": ["project", "out"]
+            }
+        }),
+        json!({
+            "name": "timeline_export_chapters",
+            "description": "Export YouTube/Bilibili description chapters (MM:SS Title) derived from ChapterBar overlays and timeline markers.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

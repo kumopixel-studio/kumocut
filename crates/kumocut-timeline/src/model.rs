@@ -719,6 +719,9 @@ pub struct SubtitleItem {
     pub words: Vec<TimedWord>,
     #[serde(default)]
     pub source: SubtitleSource,
+    /// Optional secondary line for bilingual dual-language subtitles (e.g. English translation under Chinese).
+    #[serde(default)]
+    pub secondary_text: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

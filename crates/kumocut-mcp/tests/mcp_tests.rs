@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 85);
+    assert_eq!(tools.len(), 87);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"timeline_export_subtitles"));
+    assert!(tool_names.contains(&"timeline_export_chapters"));
     assert!(tool_names.contains(&"media_select_highlight"));
     assert!(tool_names.contains(&"media_generate_thumbnail"));
     assert!(tool_names.contains(&"director_match_broll"));

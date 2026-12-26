@@ -1421,6 +1421,7 @@ impl TimelineProject {
             fade_out_ms: None,
             words: Vec::new(),
             source: crate::model::SubtitleSource::Standard,
+            secondary_text: None,
         });
         Ok(id)
     }
