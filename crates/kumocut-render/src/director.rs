@@ -762,10 +762,14 @@ pub fn director_auto_edit(
                         }
                     }
                     if picked.is_none() && chosen_idx + 1 == probed.len() {
-                        for alt in 0..chosen_idx {
-                            if has_vis_cand(alt, &mut hl_cache) {
-                                picked = Some(alt);
-                                break;
+                        if slot_rem <= 6.5 && cur_t >= target_dur * 0.65 {
+                            end_final_act = true;
+                        } else {
+                            for alt in 0..chosen_idx {
+                                if has_vis_cand(alt, &mut hl_cache) {
+                                    picked = Some(alt);
+                                    break;
+                                }
                             }
                         }
                     }
@@ -776,6 +780,9 @@ pub fn director_auto_edit(
                             break;
                         }
                     }
+                }
+                if end_final_act {
+                    break;
                 }
                 if let Some(alt) = picked {
                     chosen_idx = alt;
@@ -852,7 +859,24 @@ pub fn director_auto_edit(
                         && used_windows[alt].len() < used_windows[chosen_idx].len()
                         && max_unused_gap(alt, req_div).is_some()
                 });
-            if !keep_semantic && chronological_montage && consec >= 2 {
+            let cur_src_s = probed[chosen_idx].0.to_string_lossy();
+            let rem_fwd_cap: f64 = ((chosen_idx + 1)..probed.len())
+                .map(|j| (probed[j].1.duration_sec * 0.72).min(6.0))
+                .sum();
+            let consec_dur: f64 = project
+                .video_track
+                .iter()
+                .rev()
+                .take_while(|c| c.source == cur_src_s.as_ref())
+                .map(|c| (c.out_sec - c.in_sec).max(0.0))
+                .sum();
+            let hold_before_short_tail = chosen_idx + 1 < probed.len()
+                && slot_rem > rem_fwd_cap + 1.2
+                && consec < 3
+                && consec_dur + tentative_len < 8.2
+                && max_unused_gap(chosen_idx, req_div).is_some()
+                && has_vis_cand(chosen_idx, &mut hl_cache);
+            if !keep_semantic && chronological_montage && consec >= 2 && !hold_before_short_tail {
                 let mut fwd_cands: Vec<(bool, f64, usize)> = Vec::new();
                 for alt in (chosen_idx + 1)..probed.len() {
                     if let Some(gap) = max_unused_gap(alt, req_div) {
@@ -915,8 +939,8 @@ pub fn director_auto_edit(
                     if !held {
                         if chosen_idx + 1 == probed.len()
                             && max_unused_gap(chosen_idx, req_div).is_none()
-                            && slot_rem <= 5.5
-                            && cur_t >= target_dur * 0.70
+                            && slot_rem <= 6.5
+                            && cur_t >= target_dur * 0.65
                         {
                             end_final_act = true;
                         } else if let Some(alt) = pick_least_used_alt(
@@ -940,6 +964,7 @@ pub fn director_auto_edit(
                     }
                 }
             } else if !keep_semantic
+                && !hold_before_short_tail
                 && (consec >= 2
                     || (!chronological_montage && prev_src_idx == Some(chosen_idx))
                     || chosen_overused)
@@ -964,43 +989,53 @@ pub fn director_auto_edit(
                 && max_unused_gap(chosen_idx, tentative_len).is_none();
             let chosen_vis_ok = has_vis_cand(chosen_idx, &mut hl_cache);
             if chosen_exhausted {
-                let fwd_best = if chronological_montage {
-                    let fwd_vis = ((chosen_idx + 1)..probed.len())
-                        .filter(|&alt| has_vis_cand(alt, &mut hl_cache))
-                        .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
-                        .min_by_key(|&(alt, _)| alt);
-                    fwd_vis.or_else(|| {
-                        ((chosen_idx + 1)..probed.len())
-                            .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
-                            .min_by_key(|&(alt, _)| alt)
-                    })
+                if chronological_montage
+                    && chosen_idx + 1 == probed.len()
+                    && slot_rem <= 6.5
+                    && cur_t >= target_dur * 0.65
+                {
+                    end_final_act = true;
                 } else {
-                    None
-                };
-                let best_vis_diff = fwd_best.or_else(|| {
-                    (0..probed.len())
-                        .filter(|&alt| {
-                            alt != chosen_idx
-                                && Some(alt) != prev_src_idx
-                                && has_vis_cand(alt, &mut hl_cache)
+                    let fwd_best = if chronological_montage {
+                        let fwd_vis = ((chosen_idx + 1)..probed.len())
+                            .filter(|&alt| has_vis_cand(alt, &mut hl_cache))
+                            .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
+                            .min_by_key(|&(alt, _)| alt);
+                        fwd_vis.or_else(|| {
+                            ((chosen_idx + 1)..probed.len())
+                                .filter_map(|alt| {
+                                    max_unused_gap(alt, tentative_len).map(|g| (alt, g))
+                                })
+                                .min_by_key(|&(alt, _)| alt)
                         })
-                        .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
-                        .max_by(|a, b| a.1.total_cmp(&b.1))
-                });
-                let best_diff = best_vis_diff.or_else(|| {
-                    (0..probed.len())
-                        .filter(|&alt| alt != chosen_idx && Some(alt) != prev_src_idx)
-                        .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
-                        .max_by(|a, b| a.1.total_cmp(&b.1))
-                });
-                let best_alt = best_diff.or_else(|| {
-                    (0..probed.len())
-                        .filter(|&alt| alt != chosen_idx)
-                        .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
-                        .max_by(|a, b| a.1.total_cmp(&b.1))
-                });
-                if let Some((alt, _)) = best_alt {
-                    chosen_idx = alt;
+                    } else {
+                        None
+                    };
+                    let best_vis_diff = fwd_best.or_else(|| {
+                        (0..probed.len())
+                            .filter(|&alt| {
+                                alt != chosen_idx
+                                    && Some(alt) != prev_src_idx
+                                    && has_vis_cand(alt, &mut hl_cache)
+                            })
+                            .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
+                            .max_by(|a, b| a.1.total_cmp(&b.1))
+                    });
+                    let best_diff = best_vis_diff.or_else(|| {
+                        (0..probed.len())
+                            .filter(|&alt| alt != chosen_idx && Some(alt) != prev_src_idx)
+                            .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
+                            .max_by(|a, b| a.1.total_cmp(&b.1))
+                    });
+                    let best_alt = best_diff.or_else(|| {
+                        (0..probed.len())
+                            .filter(|&alt| alt != chosen_idx)
+                            .filter_map(|alt| max_unused_gap(alt, tentative_len).map(|g| (alt, g)))
+                            .max_by(|a, b| a.1.total_cmp(&b.1))
+                    });
+                    if let Some((alt, _)) = best_alt {
+                        chosen_idx = alt;
+                    }
                 }
             } else if !chronological_montage
                 && prev_src_idx == Some(chosen_idx)
