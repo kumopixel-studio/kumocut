@@ -41,13 +41,14 @@ use kumocut_render::{
     export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
     generate_contact_sheet, generate_project_proxies, ingest_media, inject_climax_stings,
     inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
-    match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
-    probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
+    match_broll_to_script, plan_documentary_gaps, polish_subtitles, probe_clip_color_stats,
+    probe_media, probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
     remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
     render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
     select_best_clip_segment, shape_pacing_curve, snap_dialogue_cuts_to_silence,
-    snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx, synth_narration_segment,
-    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
+    snap_overlays_to_cuts, snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx,
+    synth_narration_segment, synthesize_voiceover, transcribe_media,
+    try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1051,6 +1052,22 @@ enum TimelineCommands {
         project: PathBuf,
         #[arg(long, default_value = "accelerando")]
         curve: String,
+    },
+    /// Snap editorial vector overlays to nearby shot cuts and re-align coupled tactile SFX (idempotent).
+    SnapOverlays {
+        project: PathBuf,
+        #[arg(long, default_value_t = 2.6)]
+        max_snap: f64,
+    },
+    /// Clean Chinese ASR artifacts, apply optional glossary replacements, and align subtitle starts to speech onsets.
+    PolishSubtitles {
+        project: PathBuf,
+        #[arg(long = "replace")]
+        replace: Vec<String>,
+        #[arg(long)]
+        glossary_file: Option<PathBuf>,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        align_speech: bool,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -3777,6 +3794,65 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                     report.already_applied,
                     report.total_duration_before_sec,
                     report.total_duration_after_sec
+                ),
+            )
+        }
+        TimelineCommands::SnapOverlays { project, max_snap } => {
+            let (report, _) =
+                mutate_and_save(&project, |p| Ok(snap_overlays_to_cuts(p, max_snap)))?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Snap overlays to cuts: snapped={}/{} sfx_realigned={}",
+                    report.overlays_snapped, report.overlays_scanned, report.sfx_realigned
+                ),
+            )
+        }
+        TimelineCommands::PolishSubtitles {
+            project,
+            replace,
+            glossary_file,
+            align_speech,
+        } => {
+            let mut glossary: Vec<(String, String)> = Vec::new();
+            for pair in &replace {
+                if let Some((from, to)) = pair.split_once('=') {
+                    let f = from.trim();
+                    if !f.is_empty() {
+                        glossary.push((f.to_string(), to.trim().to_string()));
+                    }
+                }
+            }
+            if let Some(gf) = &glossary_file {
+                let raw = fs::read_to_string(gf)
+                    .with_context(|| format!("failed to read glossary {}", gf.display()))?;
+                for line in raw.lines() {
+                    let t = line.trim().trim_start_matches('\u{feff}');
+                    if t.is_empty() || t.starts_with('#') {
+                        continue;
+                    }
+                    if let Some((from, to)) = t.split_once('=') {
+                        let f = from.trim();
+                        if !f.is_empty() {
+                            glossary.push((f.to_string(), to.trim().to_string()));
+                        }
+                    }
+                }
+            }
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(polish_subtitles(p, &glossary, align_speech)?)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Polish subtitles: scanned={} cleaned={} glossary={} nudged={} clamped={}",
+                    report.subtitles_scanned,
+                    report.text_cleaned,
+                    report.glossary_replacements,
+                    report.timing_nudged,
+                    report.clamped_short_or_overlap
                 ),
             )
         }

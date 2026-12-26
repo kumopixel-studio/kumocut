@@ -38,11 +38,12 @@ use kumocut_render::{
     extract_viral_shorts, fix_vertical_safe_zones, generate_contact_sheet,
     generate_project_proxies, ingest_media, inject_climax_stings, inject_music_breath_dropouts,
     inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
-    plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_media_visual_profile,
-    probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
-    resolve_vector_overlay_collisions, select_best_clip_segment, shape_pacing_curve,
-    snap_dialogue_cuts_to_silence, snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx,
+    plan_documentary_gaps, polish_subtitles, probe_clip_color_stats, probe_media,
+    probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
+    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
+    render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
+    select_best_clip_segment, shape_pacing_curve, snap_dialogue_cuts_to_silence,
+    snap_overlays_to_cuts, snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx,
     synth_narration_segment, synthesize_voiceover, transcribe_media,
     try_auto_transcribe_for_shorts, whisper_model_path,
 };
@@ -2113,6 +2114,44 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let proj_path = Path::new(req_str(args, "project")?);
             let curve = opt_str(args, "curve").unwrap_or("accelerando");
             let (report, _) = mutate_project(proj_path, |p| Ok(shape_pacing_curve(p, curve)?))?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_snap_overlays_to_cuts" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let max_snap_sec = opt_f64(args, "max_snap_sec").unwrap_or(2.6);
+            let (report, _) =
+                mutate_project(proj_path, |p| Ok(snap_overlays_to_cuts(p, max_snap_sec)))?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_polish_subtitles" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let align_to_speech = opt_bool(args, "align_to_speech", true);
+            let mut glossary: Vec<(String, String)> = Vec::new();
+            if let Some(arr) = args.get("replacements").and_then(|v| v.as_array()) {
+                for item in arr {
+                    if let Some(s) = item.as_str() {
+                        if let Some((from, to)) = s.split_once('=') {
+                            let f = from.trim();
+                            if !f.is_empty() {
+                                glossary.push((f.to_string(), to.trim().to_string()));
+                            }
+                        }
+                    } else if let Some(obj) = item.as_object() {
+                        let f = obj
+                            .get("from")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim();
+                        let t = obj.get("to").and_then(|v| v.as_str()).unwrap_or("").trim();
+                        if !f.is_empty() {
+                            glossary.push((f.to_string(), t.to_string()));
+                        }
+                    }
+                }
+            }
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(polish_subtitles(p, &glossary, align_to_speech)?)
+            })?;
             Ok(serde_json::to_value(report)?)
         }
         "timeline_apply_look" => {
@@ -4268,6 +4307,31 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "project": { "type": "string" },
                     "curve": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_snap_overlays_to_cuts",
+            "description": "Idempotently snap editorial vector overlays to nearby shot cuts (leading snap + trailing trim) and re-align coupled tactile vector SFX so cards don't overhang across scene changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "max_snap_sec": { "type": "number" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_polish_subtitles",
+            "description": "Clean Chinese ASR artifacts (Traditional->Simplified + stutter trim), apply optional glossary replacements (\"old=new\" strings or {from,to} objects), nudge non-word-timed subtitle starts to acoustic speech onsets, and enforce non-overlapping monotonic bounds.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "replacements": { "type": "array", "items": { "type": ["string", "object"] } },
+                    "align_to_speech": { "type": "boolean" }
                 },
                 "required": ["project"]
             }

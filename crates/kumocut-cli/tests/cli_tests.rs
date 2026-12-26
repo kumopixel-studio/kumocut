@@ -1628,3 +1628,97 @@ fn v2098_cli_master_finish_and_publish_ready() {
     assert_eq!(pr["publish_ready"], true, "{pr}");
     assert_eq!(pr["overall_score_0_100"], 100, "{pr}");
 }
+
+#[test]
+fn v2102_cli_snap_overlays_and_polish_subtitles() {
+    let dir = TempDir::new().unwrap();
+    let clip0 = dir.path().join("c0.mp4");
+    let clip1 = dir.path().join("c1.mp4");
+    synth_mp4_with_tone(&clip0, "0x1d2633", "320x180", 5.0, 330);
+    synth_mp4_with_tone(&clip1, "0x33221d", "320x180", 5.0, 440);
+    let proj_path = dir.path().join("v2102_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    let glossary_path = dir.path().join("glossary.txt");
+    fs::write(&glossary_path, "# comment\n这口关=这口棺\n扶起来=娘子\n").unwrap();
+
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2102_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &clip0.to_string_lossy(),
+        "--in",
+        "0",
+        "--out",
+        "4",
+        "--mute",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &clip1.to_string_lossy(),
+        "--in",
+        "0",
+        "--out",
+        "4",
+        "--mute",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-vector",
+        &proj,
+        "--kind",
+        "info-card",
+        "--start",
+        "1.0",
+        "--end",
+        "5.2",
+        "--x",
+        "0.25",
+        "--y",
+        "0.25",
+        "--heading",
+        "Key",
+        "--body",
+        "Trim across cut",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-subtitle",
+        &proj,
+        "--start",
+        "0.5",
+        "--end",
+        "2.5",
+        "--text",
+        "這口關",
+    ]);
+
+    let sn1 = run_cli_json(&["timeline", "snap-overlays", &proj, "--max-snap", "2.6"]);
+    assert_eq!(sn1["overlays_snapped"], 1, "{sn1}");
+    let sn2 = run_cli_json(&["timeline", "snap-overlays", &proj]);
+    assert_eq!(sn2["overlays_snapped"], 0, "{sn2}");
+
+    let ps = run_cli_json(&[
+        "timeline",
+        "polish-subtitles",
+        &proj,
+        "--glossary-file",
+        &glossary_path.to_string_lossy(),
+        "--align-speech",
+        "false",
+    ]);
+    assert_eq!(ps["text_cleaned"], 1, "{ps}");
+    assert_eq!(ps["glossary_replacements"], 1, "{ps}");
+    assert_eq!(ps["items"][0]["new_text"], "这口棺", "{ps}");
+}

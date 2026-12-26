@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 128);
+    assert_eq!(tools.len(), 130);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"timeline_snap_overlays_to_cuts"));
+    assert!(tool_names.contains(&"timeline_polish_subtitles"));
     assert!(tool_names.contains(&"director_master_finish"));
     assert!(tool_names.contains(&"audit_publish_readiness"));
     assert!(tool_names.contains(&"timeline_spot_vector_sfx"));
@@ -1157,4 +1159,56 @@ fn v2098_mcp_master_finish_and_publish_ready() {
     assert_eq!(pr["grade"], "S", "{pr}");
     assert_eq!(pr["publish_ready"], true, "{pr}");
     assert_eq!(pr["overall_score_0_100"], 100, "{pr}");
+}
+
+#[test]
+fn v2102_mcp_snap_overlays_and_polish_subtitles() {
+    let dir = TempDir::new().unwrap();
+    let clip0 = dir.path().join("c0.mp4");
+    let clip1 = dir.path().join("c1.mp4");
+    for (p, col) in [(&clip0, "0x1d2633"), (&clip1, "0x33221d")] {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=320x180:r=24:d=5.0"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                &p.to_string_lossy(),
+            ])
+            .output()
+            .expect("ffmpeg synth");
+        assert!(status.status.success());
+    }
+    let project_path = dir.path().join("v2102.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2102","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip0.to_string_lossy(),"in_sec":0.0,"out_sec":4.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":clip1.to_string_lossy(),"in_sec":0.0,"out_sec":4.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_add_vector","arguments":{"project":proj,"kind":"info_card","start_sec":1.0,"end_sec":5.2,"x":0.25,"y":0.25,"heading":"Key","body":"Trim"}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_add_subtitle","arguments":{"project":proj,"start_sec":0.5,"end_sec":2.5,"text":"這口關"}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_snap_overlays_to_cuts","arguments":{"project":proj,"max_snap_sec":2.6}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"timeline_snap_overlays_to_cuts","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"timeline_polish_subtitles","arguments":{"project":proj,"replacements":["这口关=这口棺"],"align_to_speech":false}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(5) {
+        parse_tool_payload(r);
+    }
+    let sn1 = parse_tool_payload(&resps[5]);
+    assert_eq!(sn1["overlays_snapped"], 1, "{sn1}");
+    let sn2 = parse_tool_payload(&resps[6]);
+    assert_eq!(sn2["overlays_snapped"], 0, "{sn2}");
+    let ps = parse_tool_payload(&resps[7]);
+    assert_eq!(ps["text_cleaned"], 1, "{ps}");
+    assert_eq!(ps["glossary_replacements"], 1, "{ps}");
+    assert_eq!(ps["items"][0]["new_text"], "这口棺", "{ps}");
 }
