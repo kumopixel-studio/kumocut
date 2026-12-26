@@ -15,15 +15,15 @@ use kumocut_assets::{AssetLibrary, analyze_wav, synthesize_starter_sfx};
 use kumocut_render::{
     AsrOptions, DirectorAutoEditOptions, DirectorGenre, HwEncoderInfo, ProviderRegistry,
     RenderBackend, RenderError, RenderOptions, RenderResult, TextEditOptions, ThumbnailLayout,
-    TranscriptImportBackend, apply_text_edits, apply_transcript_to_project, audit_cut_continuity,
-    audit_documentary, auto_grade_project, auto_punch_in_project, auto_reframe_project,
-    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    detect_available_hw_encoders, director_auto_edit, director_polish, enhance_speech_file,
-    export_documentary_bundle, export_multi_aspect, extract_viral_shorts, generate_project_proxies,
-    plan_documentary_gaps, probe_media, probe_provider_account, remix_bgm_to_duration,
-    render_frame_rgba, render_project, render_project_thumbnail_poster_with_layout,
-    snap_timeline_to_beats, synth_narration_segment, transcribe_media,
-    try_auto_transcribe_for_shorts,
+    TranscriptImportBackend, apply_genre_cinema_look, apply_text_edits,
+    apply_transcript_to_project, audit_cut_continuity, audit_documentary, auto_grade_project,
+    auto_punch_in_project, auto_reframe_project, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, detect_available_hw_encoders, director_auto_edit,
+    director_polish, enhance_speech_file, evaluate_quality_gate, export_documentary_bundle,
+    export_multi_aspect, extract_viral_shorts, generate_project_proxies, plan_documentary_gaps,
+    probe_media, probe_provider_account, remix_bgm_to_duration, render_frame_rgba, render_project,
+    render_project_thumbnail_poster_with_layout, snap_timeline_to_beats, synth_narration_segment,
+    transcribe_media, try_auto_transcribe_for_shorts,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
@@ -2730,6 +2730,22 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                             &serde_json::json!({ "ok": false, "error": err.to_string() }),
                         ),
                     },
+                    (Method::Get, "/audit/gate") => {
+                        let gate_res = (|| -> Result<serde_json::Value, UiError> {
+                            let project = with_project_lock(&core.project_path, || {
+                                load_project(&core.project_path)
+                            })?;
+                            let report = evaluate_quality_gate(&project, None, 0)?;
+                            Ok(serde_json::json!({ "ok": true, "report": report }))
+                        })();
+                        match gate_res {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                500,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
                     (Method::Post, "/director/auto-reframe") => {
                         let v: serde_json::Value =
                             serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
@@ -2757,6 +2773,56 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                 400,
                                 &serde_json::json!({ "ok": false, "error": err.to_string() }),
                             ),
+                        }
+                    }
+                    (Method::Post, "/director/apply-look") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let genre_str = v
+                            .get("genre")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("explore-vlog");
+                        let lut_dir = v.get("lut_dir").and_then(|x| x.as_str()).map(PathBuf::from);
+                        let parsed_genre: Result<DirectorGenre, String> = genre_str.parse();
+                        match parsed_genre {
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err }),
+                            ),
+                            Ok(genre) => {
+                                let mut rep_opt = None;
+                                let update_res = {
+                                    let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                                    update_project_locked(&core.project_path, "ui", |project| {
+                                        rep_opt = Some(apply_genre_cinema_look(
+                                            project,
+                                            genre,
+                                            lut_dir.as_deref(),
+                                        ));
+                                        Ok(())
+                                    })
+                                };
+                                match update_res {
+                                    Ok(_) => match core.reload_metadata_only(true) {
+                                        Ok(snapshot) => json_response(
+                                            200,
+                                            &serde_json::json!({
+                                                "ok": true,
+                                                "report": rep_opt,
+                                                "snapshot": snapshot
+                                            }),
+                                        ),
+                                        Err(err) => json_response(
+                                            500,
+                                            &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                        ),
+                                    },
+                                    Err(err) => json_response(
+                                        400,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                }
+                            }
                         }
                     }
                     (Method::Post, "/director/snap-beats") => {

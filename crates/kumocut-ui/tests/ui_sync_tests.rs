@@ -560,12 +560,23 @@ fn v15_web_studio_static_audit_and_director_http_routes() {
             "GET {route} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
         )
         .unwrap();
-        let mut raw = String::new();
-        s.read_to_string(&mut raw).unwrap();
+        let mut raw_bytes = Vec::new();
+        s.read_to_end(&mut raw_bytes).unwrap();
+        // Split headers from body so HTTP/1.1 chunked framing (0x2000-byte chunks) cannot split
+        // multi-byte UTF-8 sequences during raw TCP inspection.
+        let hdr_end = raw_bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .unwrap_or(raw_bytes.len());
+        let headers = String::from_utf8_lossy(&raw_bytes[..hdr_end]);
         assert!(
-            raw.starts_with("HTTP/1.1 200") || raw.starts_with("HTTP/1.0 200"),
+            headers.starts_with("HTTP/1.1 200") || headers.starts_with("HTTP/1.0 200"),
             "expected 200 on {route}, got: {}",
-            raw.lines().next().unwrap_or("")
+            headers.lines().next().unwrap_or("")
+        );
+        assert!(
+            raw_bytes.len() > hdr_end + 4,
+            "expected non-empty body on {route}"
         );
     }
 
@@ -1287,4 +1298,83 @@ fn v2027_ui_proxies_and_auto_punch_in_routes() {
     );
     assert_eq!(xc2, 200, "second POST /media/make-proxies failed: {xrep2}");
     assert_eq!(xrep2["report"]["items"][0]["cache_hit"], true);
+}
+
+#[test]
+fn v2031_ui_quality_gate_and_cinema_look_routes() {
+    let dir = TempDir::new().unwrap();
+    let vid = dir.path().join("gate_ui.mp4");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=5.0:size=1280x720:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=5.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-y",
+            vid.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let project_path = dir.path().join("v2031.timeline.json");
+    let mut project = TimelineProject::new_with_preset("v2031_ui", ProjectPreset::Landscape16x9);
+    project
+        .add_video_clip(
+            vid.to_string_lossy().to_string(),
+            0.0,
+            2.2,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            vid.to_string_lossy().to_string(),
+            2.2,
+            4.4,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (gc, grep) = http_request(&base, "GET", "/audit/gate", None);
+    assert_eq!(gc, 200, "GET /audit/gate failed: {grep}");
+    let score = grep["report"]["score_0_100"].as_u64().expect("score_0_100");
+    assert!(score <= 100);
+    assert_eq!(grep["report"]["error_count"], 0);
+
+    let (lc, lrep) = http_request(
+        &base,
+        "POST",
+        "/director/apply-look",
+        Some(&json!({ "genre": "short-drama" }).to_string()),
+    );
+    assert_eq!(lc, 200, "POST /director/apply-look failed: {lrep}");
+    assert_eq!(lrep["report"]["look"], "cool_night");
+    assert_eq!(lrep["report"]["genre"], "short_drama");
+
+    let saved = load_project(&project_path).unwrap();
+    assert!(saved.cinema.is_some());
 }

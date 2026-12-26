@@ -28,6 +28,7 @@
     btnDirAutoEdit: document.getElementById("btn-dir-auto-edit"),
     btnDirReframe: document.getElementById("btn-dir-reframe"),
     btnDirGrade: document.getElementById("btn-dir-grade"),
+    btnDirLook: document.getElementById("btn-dir-look"),
     btnDirBeats: document.getElementById("btn-dir-beats"),
     btnDirPunchIn: document.getElementById("btn-dir-punch-in"),
     btnDirPolish: document.getElementById("btn-dir-polish"),
@@ -129,6 +130,7 @@
   let bridgeUrl = window.location?.origin?.startsWith("http") ? window.location.origin : "";
   let selectedGenre = "explainer";
   let lastAudit = null;
+  let lastGate = null;
   let lastTranscript = null;
   let deletedTokenIds = new Set();
   let abOriginalOnly = false;
@@ -1221,9 +1223,19 @@
     try {
       const data = await rpc("get_cut_audit", "GET", "/audit/cut", null);
       lastAudit = data;
+      try {
+        const gateRes = await rpc("get_quality_gate", "GET", "/audit/gate", null);
+        lastGate = gateRes?.report || null;
+      } catch {
+        lastGate = null;
+      }
       const n = Number(data?.warning_count || 0);
-      els.btnHealth.textContent = n === 0 ? "✓ 0 告警" : `⚠ ${n} 告警`;
-      els.btnHealth.className = `health-badge ${n === 0 ? "health-ok" : "health-warn"}`;
+      const gateErr = Number(lastGate?.error_count || 0);
+      const gateWarn = lastGate ? Number(lastGate.warning_count || 0) : n;
+      const scoreSuffix = lastGate ? ` · ${lastGate.score_0_100}分` : "";
+      const isOk = gateErr === 0 && gateWarn === 0 && (!lastGate || lastGate.passed);
+      els.btnHealth.textContent = (isOk ? "✓ 0 告警" : `⚠ ${gateWarn} 告警`) + scoreSuffix;
+      els.btnHealth.className = `health-badge ${isOk ? "health-ok" : "health-warn"}`;
     } catch {
       // Keep badge silent if project empty
     }
@@ -1419,6 +1431,33 @@
   function renderHealthPopover() {
     if (!els.healthPopover) return;
     els.healthPopover.innerHTML = "";
+    if (lastGate) {
+      const hdr = document.createElement("div");
+      hdr.className = "health-item";
+      const label = document.createElement("strong");
+      label.textContent = `Quality Gate: ${lastGate.score_0_100}/100 (${lastGate.passed ? "PASS" : "WARN"}) · 错误 ${lastGate.error_count} / 告警 ${lastGate.warning_count}`;
+      hdr.appendChild(label);
+      els.healthPopover.appendChild(hdr);
+      for (const errMsg of lastGate.blocking_errors || []) {
+        const erow = document.createElement("div");
+        erow.className = "health-item";
+        erow.textContent = `阻断：${errMsg}`;
+        els.healthPopover.appendChild(erow);
+      }
+      for (const wMsg of lastGate.warnings || []) {
+        const wrow = document.createElement("div");
+        wrow.className = "health-item";
+        wrow.textContent = `门禁告警：${wMsg}`;
+        els.healthPopover.appendChild(wrow);
+      }
+      for (const sug of lastGate.suggestions || []) {
+        const srow = document.createElement("div");
+        srow.className = "muted";
+        srow.style.padding = "2px 8px";
+        srow.textContent = `建议：${sug}`;
+        els.healthPopover.appendChild(srow);
+      }
+    }
     const rep = lastAudit?.report;
     const items = [];
     for (const j of rep?.cut_jumps || []) {
@@ -1428,11 +1467,14 @@
     for (const msg of rep?.subtitle_warnings || []) items.push({ t: 0, text: `字幕告警：${msg}` });
     for (const msg of rep?.probe_warnings || []) items.push({ t: 0, text: `素材告警：${msg}` });
 
+    const gateHasIssues = lastGate && ((lastGate.error_count || 0) > 0 || (lastGate.warning_count || 0) > 0);
     if (items.length === 0) {
-      const ok = document.createElement("div");
-      ok.className = "muted";
-      ok.textContent = "✓ 剪辑连续性、节奏、字幕与素材探测全部零告警！";
-      els.healthPopover.appendChild(ok);
+      if (!gateHasIssues) {
+        const ok = document.createElement("div");
+        ok.className = "muted";
+        ok.textContent = "✓ 剪辑连续性、节奏、字幕与素材探测全部零告警！";
+        els.healthPopover.appendChild(ok);
+      }
       return;
     }
     for (const it of items) {
@@ -1643,6 +1685,16 @@
         if (res?.snapshot) applySnapshot(res.snapshot, false);
         showToast(`已统一调色（目标 Y=${res?.report?.target_y ?? "-"}，柔化接缝 ${res?.report?.seams_softened ?? 0} 处）`, "ok");
       } catch (err) { showToast(`自动调色失败：${err}`, "error"); }
+    });
+
+    els.btnDirLook?.addEventListener("click", async () => {
+      showToast(`正在为 [${selectedGenre}] 应用克制电影调色…`);
+      try {
+        const res = await rpc("director_apply_look", "POST", "/director/apply-look", { genre: selectedGenre });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        await refreshHealthAudit();
+        showToast(`已应用电影调色：${res?.report?.look ?? "-"}（题材 ${res?.report?.genre ?? selectedGenre}）`, "ok");
+      } catch (err) { showToast(`电影调色失败：${err}`, "error"); }
     });
 
     els.btnDirBeats?.addEventListener("click", async () => {
