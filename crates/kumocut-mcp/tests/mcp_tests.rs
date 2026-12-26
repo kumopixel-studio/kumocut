@@ -154,7 +154,7 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 132);
+    assert_eq!(tools.len(), 134);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(tool_names.contains(&"timeline_smooth_cut_seams"));
@@ -1263,4 +1263,63 @@ fn v2106_mcp_smooth_seams_and_delivery_pack() {
     let dp = parse_tool_payload(&resps[5]);
     assert!(pack_dir.join("delivery_manifest.json").exists(), "{dp}");
     assert!(pack_dir.join("thumbnail_poster.png").exists(), "{dp}");
+}
+
+#[test]
+fn v2110_mcp_sync_broll_and_chapter_cards() {
+    let dir = TempDir::new().unwrap();
+    let train = dir.path().join("tokyo_yamanote.mp4");
+    let ocean = dir.path().join("ocean_waves.mp4");
+    let crowd = dir.path().join("carnival_crowd.mp4");
+    for (p, col) in [
+        (&train, "0x336699"),
+        (&ocean, "0x114466"),
+        (&crowd, "0x993333"),
+    ] {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=320x180:r=24:d=4.0"),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                &p.to_string_lossy(),
+            ])
+            .output()
+            .expect("ffmpeg synth");
+        assert!(status.status.success());
+    }
+    let project_path = dir.path().join("v2110.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2110","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":ocean.to_string_lossy(),"in_sec":0.0,"out_sec":3.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":crowd.to_string_lossy(),"in_sec":0.0,"out_sec":3.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":train.to_string_lossy(),"in_sec":0.0,"out_sec":3.0,"mute":true}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_add_subtitle","arguments":{"project":proj,"start_sec":0.0,"end_sec":3.0,"text":"清晨抵达东京山手线"}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_add_subtitle","arguments":{"project":proj,"start_sec":3.0,"end_sec":6.0,"text":"午后听着海岸线涨潮"}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"timeline_add_subtitle","arguments":{"project":proj,"start_sec":6.0,"end_sec":9.0,"text":"最后在人群与鼓点里收尾"}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"timeline_sync_broll_to_vo","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"timeline_sync_broll_to_vo","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"timeline_build_chapter_cards","arguments":{"project":proj,"chapters":"抵达东京\n海岸停留；狂欢落幕","progress_bar":true}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(7) {
+        parse_tool_payload(r);
+    }
+    let sb1 = parse_tool_payload(&resps[7]);
+    assert_eq!(sb1["clauses_analyzed"], 3, "{sb1}");
+    assert!(sb1["clips_realigned"].as_u64().unwrap() >= 2, "{sb1}");
+    let sb2 = parse_tool_payload(&resps[8]);
+    assert_eq!(sb2["clips_realigned"], 0, "{sb2}");
+    let cc = parse_tool_payload(&resps[9]);
+    assert_eq!(cc["chapter_bars_written"], 3, "{cc}");
+    assert_eq!(cc["progress_bar_added"], true, "{cc}");
 }

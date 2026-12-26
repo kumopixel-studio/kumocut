@@ -1793,3 +1793,89 @@ fn v2106_cli_smooth_seams_and_delivery_pack() {
     assert!(pack_dir.join("metadata_cn_en.md").exists(), "{dp}");
     assert!(pack_dir.join("thumbnail_poster.png").exists(), "{dp}");
 }
+
+#[test]
+fn v2110_cli_sync_broll_and_chapter_cards() {
+    let dir = TempDir::new().unwrap();
+    let train = dir.path().join("tokyo_yamanote.mp4");
+    let ocean = dir.path().join("ocean_waves.mp4");
+    let crowd = dir.path().join("carnival_crowd.mp4");
+    synth_mp4_with_tone(&train, "0x336699", "320x180", 4.0, 330);
+    synth_mp4_with_tone(&ocean, "0x114466", "320x180", 4.0, 440);
+    synth_mp4_with_tone(&crowd, "0x993333", "320x180", 4.0, 550);
+
+    let proj_path = dir.path().join("v2110_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2110_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    for p in [&ocean, &crowd, &train] {
+        run_cli_json(&[
+            "timeline",
+            "add-clip",
+            &proj,
+            "--source",
+            &p.to_string_lossy(),
+            "--in",
+            "0.0",
+            "--out",
+            "3.0",
+            "--mute",
+        ]);
+    }
+    run_cli_json(&[
+        "timeline",
+        "add-subtitle",
+        &proj,
+        "--start",
+        "0.0",
+        "--end",
+        "3.0",
+        "--text",
+        "清晨抵达东京山手线",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-subtitle",
+        &proj,
+        "--start",
+        "3.0",
+        "--end",
+        "6.0",
+        "--text",
+        "午后听着海岸线涨潮",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-subtitle",
+        &proj,
+        "--start",
+        "6.0",
+        "--end",
+        "9.0",
+        "--text",
+        "最后在人群与鼓点里收尾",
+    ]);
+
+    let sb1 = run_cli_json(&["timeline", "sync-broll", &proj]);
+    assert_eq!(sb1["clauses_analyzed"], 3, "{sb1}");
+    assert!(sb1["clips_realigned"].as_u64().unwrap() >= 2, "{sb1}");
+    let sb2 = run_cli_json(&["timeline", "sync-broll", &proj]);
+    assert_eq!(sb2["clips_realigned"], 0, "{sb2}");
+
+    let cc = run_cli_json(&[
+        "timeline",
+        "chapter-cards",
+        &proj,
+        "--chapters",
+        "抵达东京\n海岸停留；狂欢落幕",
+    ]);
+    assert_eq!(cc["chapter_bars_written"], 3, "{cc}");
+    assert_eq!(cc["markers_synced"], 3, "{cc}");
+    assert_eq!(cc["progress_bar_added"], true, "{cc}");
+}

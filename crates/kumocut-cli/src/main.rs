@@ -31,25 +31,26 @@ use kumocut_render::{
     audit_retention_pacing, audit_subtitle_readability, auto_balance_audio_mix,
     auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters, auto_grade_project,
     auto_punch_in_project, auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project,
-    build_cold_open_hook, build_editable_transcript, build_editable_transcript_from_subtitles,
-    build_short_project_from_candidate, build_social_delivery_pack, compare_media_shots,
-    detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
-    detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
-    director_master_finish, director_polish, director_review_pack, download_face_model,
-    download_whisper_model, duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords,
-    enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate, export_animated_preview,
-    export_documentary_bundle, export_multi_aspect, export_project_storyboard,
-    extract_viral_shorts, fix_vertical_safe_zones, generate_contact_sheet,
-    generate_project_proxies, ingest_media, inject_climax_stings, inject_music_breath_dropouts,
-    inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
-    plan_documentary_gaps, polish_subtitles, probe_clip_color_stats, probe_media,
-    probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
-    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
-    render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
-    select_best_clip_segment, shape_pacing_curve, smooth_cut_luminance_seams,
-    snap_dialogue_cuts_to_silence, snap_overlays_to_cuts, snap_range_to_cuts,
-    snap_timeline_to_beats, spot_vector_sfx, synth_narration_segment, synthesize_voiceover,
-    transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
+    build_chapter_cards, build_cold_open_hook, build_editable_transcript,
+    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
+    build_social_delivery_pack, compare_media_shots, detect_available_hw_encoders,
+    detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
+    detect_silence_gaps, director_auto_edit, director_master_finish, director_polish,
+    director_review_pack, download_face_model, download_whisper_model,
+    duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords, enhance_speech_file,
+    ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
+    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
+    generate_contact_sheet, generate_project_proxies, ingest_media, inject_climax_stings,
+    inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
+    match_broll_to_script, parse_chapter_list, plan_documentary_gaps, polish_subtitles,
+    probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
+    probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
+    resolve_vector_overlay_collisions, select_best_clip_segment, shape_pacing_curve,
+    smooth_cut_luminance_seams, snap_dialogue_cuts_to_silence, snap_overlays_to_cuts,
+    snap_range_to_cuts, snap_timeline_to_beats, spot_vector_sfx, sync_broll_to_vo,
+    synth_narration_segment, synthesize_voiceover, transcribe_media,
+    try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1077,6 +1078,24 @@ enum TimelineCommands {
         genre: String,
         #[arg(long, default_value_t = 45.0)]
         min_delta_y: f64,
+    },
+    /// Re-align video clip sources to spoken VO/subtitle semantic clauses (idempotent).
+    SyncBroll {
+        project: PathBuf,
+        #[arg(long)]
+        media: Vec<PathBuf>,
+        #[arg(long)]
+        media_desc: Vec<String>,
+    },
+    /// Build cut-aligned stepping ChapterBar overlays, markers, and optional bottom ProgressTracker (idempotent).
+    ChapterCards {
+        project: PathBuf,
+        #[arg(long)]
+        chapters: Option<String>,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        progress_bar: bool,
+        #[arg(long)]
+        accent: Option<String>,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -3887,6 +3906,48 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                 ),
             )
         }
+        TimelineCommands::SyncBroll {
+            project,
+            media,
+            media_desc,
+        } => {
+            let (report, _) =
+                mutate_and_save(&project, |p| Ok(sync_broll_to_vo(p, &media, &media_desc)?))?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Sync B-roll to VO: clauses={} realigned={} distinct_sources={}",
+                    report.clauses_analyzed, report.clips_realigned, report.distinct_sources_used
+                ),
+            )
+        }
+        TimelineCommands::ChapterCards {
+            project,
+            chapters,
+            progress_bar,
+            accent,
+        } => {
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(build_chapter_cards(
+                    p,
+                    chapters.as_deref(),
+                    progress_bar,
+                    accent.as_deref(),
+                )?)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Chapter cards: chapters={} bars={} markers={} progress_bar={}",
+                    report.chapters.len(),
+                    report.chapter_bars_written,
+                    report.markers_synced,
+                    report.progress_bar_added
+                ),
+            )
+        }
         TimelineCommands::AddSplitScreen {
             project,
             left_source,
@@ -4550,12 +4611,7 @@ fn handle_tl_add_vector(json_mode: bool, args: AddVectorArgs) -> Result<()> {
             }
         }
         CliVectorKind::ChapterBar => {
-            let items: Vec<String> = chapters
-                .unwrap_or_default()
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect();
+            let items = parse_chapter_list(&chapters.unwrap_or_default());
             if items.is_empty() {
                 return Err(anyhow!("--chapters \"A,B,C\" is required for chapter-bar"));
             }
@@ -5758,15 +5814,7 @@ fn handle_director(json_mode: bool, action: DirectorCommands) -> Result<()> {
                     .map(Path::to_path_buf)
                     .unwrap_or_else(|| PathBuf::from("."))
             });
-            let parsed_chapters = chapters
-                .map(|s| {
-                    s.split(',')
-                        .map(str::trim)
-                        .filter(|c| !c.is_empty())
-                        .map(ToString::to_string)
-                        .collect()
-                })
-                .unwrap_or_default();
+            let parsed_chapters = chapters.map(|s| parse_chapter_list(&s)).unwrap_or_default();
             let opts = DirectorAutoEditOptions {
                 project_name: proj_name,
                 genre: parsed_genre,

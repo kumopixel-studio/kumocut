@@ -27,25 +27,26 @@ use kumocut_render::{
     audit_cut_continuity, audit_documentary, audit_publish_readiness, audit_retention_pacing,
     audit_subtitle_readability, auto_balance_audio_mix, auto_cut_into_project,
     auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_sfx_project, build_cold_open_hook, build_editable_transcript,
-    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    build_social_delivery_pack, compare_media_shots, detect_available_hw_encoders,
-    detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
-    detect_silence_gaps, director_auto_edit, director_master_finish, director_polish,
-    director_review_pack, download_face_model, download_whisper_model,
-    duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords, enhance_speech_file,
-    ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
-    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
-    generate_contact_sheet, generate_project_proxies, ingest_media, inject_climax_stings,
-    inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
-    match_broll_to_script, plan_documentary_gaps, polish_subtitles, probe_clip_color_stats,
+    auto_reframe_project, auto_sfx_project, build_chapter_cards, build_cold_open_hook,
+    build_editable_transcript, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, build_social_delivery_pack, compare_media_shots,
+    detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
+    detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
+    director_master_finish, director_polish, director_review_pack, download_face_model,
+    download_whisper_model, duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords,
+    enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate, export_animated_preview,
+    export_documentary_bundle, export_multi_aspect, export_project_storyboard,
+    extract_viral_shorts, fix_vertical_safe_zones, generate_contact_sheet,
+    generate_project_proxies, ingest_media, inject_climax_stings, inject_music_breath_dropouts,
+    inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
+    parse_chapter_list, plan_documentary_gaps, polish_subtitles, probe_clip_color_stats,
     probe_media, probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
     remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
     render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
     select_best_clip_segment, shape_pacing_curve, smooth_cut_luminance_seams,
     snap_dialogue_cuts_to_silence, snap_overlays_to_cuts, snap_range_to_cuts,
-    snap_timeline_to_beats, spot_vector_sfx, synth_narration_segment, synthesize_voiceover,
-    transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
+    snap_timeline_to_beats, spot_vector_sfx, sync_broll_to_vo, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -2166,6 +2167,41 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             })?;
             Ok(serde_json::to_value(report)?)
         }
+        "timeline_sync_broll_to_vo" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let media_paths: Vec<PathBuf> = args
+                .get("media")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(PathBuf::from))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let descriptions: Vec<String> = args
+                .get("media_descriptions")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(ToString::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(sync_broll_to_vo(p, &media_paths, &descriptions)?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_build_chapter_cards" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let chapters_raw = opt_str(args, "chapters");
+            let progress_bar = opt_bool(args, "progress_bar", true);
+            let accent = opt_str(args, "accent_color");
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(build_chapter_cards(p, chapters_raw, progress_bar, accent)?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
         "timeline_apply_look" => {
             let proj_path = Path::new(req_str(args, "project")?);
             let genre: DirectorGenre = opt_str(args, "genre")
@@ -2492,15 +2528,15 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 .iter()
                 .filter_map(|v| v.as_str().map(PathBuf::from))
                 .collect();
-            let chapters: Vec<String> = args
-                .get("chapters")
-                .and_then(|v| v.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|v| v.as_str().map(ToString::to_string))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let chapters: Vec<String> = match args.get("chapters") {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .flat_map(parse_chapter_list)
+                    .collect(),
+                Some(Value::String(s)) => parse_chapter_list(s),
+                _ => Vec::new(),
+            };
             let work_dir = opt_str(args, "work_dir")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
@@ -4370,6 +4406,33 @@ fn tool_definitions() -> Value {
                     "project": { "type": "string" },
                     "genre": { "type": "string", "enum": ["explainer", "tvc", "short_drama", "vlog", "compare", "hype_montage", "podcast_clip", "documentary", "knowledge_talk", "explore_vlog"] },
                     "min_delta_y": { "type": "number" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_sync_broll_to_vo",
+            "description": "Idempotently re-align video clip sources to spoken VO/subtitle semantic clauses (multi-clause CJK/English bridge).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "media": { "type": "array", "items": { "type": "string" } },
+                    "media_descriptions": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_build_chapter_cards",
+            "description": "Idempotently build cut-aligned stepping ChapterBar overlays, synced markers, and optional bottom ProgressTracker (multi-delimiter chapter lists supported).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "chapters": { "type": "string" },
+                    "progress_bar": { "type": "boolean" },
+                    "accent_color": { "type": "string" }
                 },
                 "required": ["project"]
             }
