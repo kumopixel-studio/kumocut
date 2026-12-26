@@ -154,7 +154,7 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 118);
+    assert_eq!(tools.len(), 120);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(tool_names.contains(&"media_probe_hw"));
@@ -879,4 +879,64 @@ fn v2078_auto_balance_mix_and_dialogue_j_cuts_roundtrip() {
     assert_eq!(jc["j_cuts_applied"], 1, "{jc}");
     let pace = parse_tool_payload(&resps[6]);
     assert!(pace["jl_cut_ratio"].as_f64().unwrap() > 0.0, "{pace}");
+}
+
+#[test]
+fn v2082_mcp_snap_dialogue_cuts_and_music_breath() {
+    let dir = TempDir::new().unwrap();
+    let talk = dir.path().join("talk_bursts.mp4");
+    let status = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x222831:size=320x180:r=24:d=10.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=10.0",
+            "-af",
+            "volume='if(between(t,0,1.5)+between(t,2.5,4.8)+between(t,5.8,8.5),0.8,0)':eval=frame",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            &talk.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffmpeg synth");
+    assert!(status.status.success());
+
+    let bgm = dir.path().join("bgm.wav");
+    write_pcm16_wav(&bgm, 16000, &vec![3000_i16; 16000 * 8]);
+
+    let project_path = dir.path().join("v2082.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2082","preset":"short-drama-9x16"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":talk.to_string_lossy(),"in_sec":2.7,"out_sec":5.1,"volume":1.0,"mute":false}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":talk.to_string_lossy(),"in_sec":5.6,"out_sec":8.2,"volume":1.0,"mute":false}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_add_bgm","arguments":{"project":proj,"source":bgm.to_string_lossy(),"start_sec":0.0,"volume_db":-12.0}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_snap_dialogue_cuts","arguments":{"project":proj,"noise_db":-34.0,"min_silence_sec":0.18,"max_shift_sec":0.90}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_snap_dialogue_cuts","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"timeline_inject_music_breath","arguments":{"project":proj,"breath_sec":0.45,"drop_db":-26.0,"max_drops":2}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"timeline_inject_music_breath","arguments":{"project":proj}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(4) {
+        parse_tool_payload(r);
+    }
+    let s1 = parse_tool_payload(&resps[4]);
+    assert!(s1["clips_snapped"].as_u64().unwrap() >= 1, "{s1}");
+    let s2 = parse_tool_payload(&resps[5]);
+    assert_eq!(s2["clips_snapped"], 0, "{s2}");
+    let m1 = parse_tool_payload(&resps[6]);
+    assert!(m1["dropouts_added"].as_u64().unwrap() >= 1, "{m1}");
+    let m2 = parse_tool_payload(&resps[7]);
+    assert_eq!(m2["dropouts_added"], 0, "{m2}");
 }

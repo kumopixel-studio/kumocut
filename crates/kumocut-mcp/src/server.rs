@@ -34,13 +34,14 @@ use kumocut_render::{
     duck_clip_ambience_for_voiceover, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
     export_animated_preview, export_documentary_bundle, export_multi_aspect,
     export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
-    generate_contact_sheet, generate_project_proxies, ingest_media, inject_pattern_interrupts,
-    match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
-    probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
-    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
-    render_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
-    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
-    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
+    generate_contact_sheet, generate_project_proxies, ingest_media, inject_music_breath_dropouts,
+    inject_pattern_interrupts, match_broll_to_script, plan_documentary_gaps,
+    probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
+    probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
+    resolve_vector_overlay_collisions, select_best_clip_segment, snap_dialogue_cuts_to_silence,
+    snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover,
+    transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1973,6 +1974,37 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 .map_err(|e: String| anyhow!(e))?;
             let (report, _) =
                 mutate_project(proj_path, |p| Ok(apply_dialogue_j_cuts(p, lead_sec, genre)))?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_snap_dialogue_cuts" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let noise_db = opt_f64(args, "noise_db").unwrap_or(-34.0);
+            let min_silence_sec = opt_f64(args, "min_silence_sec").unwrap_or(0.18);
+            let max_shift_sec = opt_f64(args, "max_shift_sec").unwrap_or(0.90);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(snap_dialogue_cuts_to_silence(
+                    p,
+                    noise_db,
+                    min_silence_sec,
+                    max_shift_sec,
+                )?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_inject_music_breath" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let breath_sec = opt_f64(args, "breath_sec").unwrap_or(0.45);
+            let drop_db = opt_f64(args, "drop_db").unwrap_or(-26.0);
+            let max_drops = args
+                .get("max_drops")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as usize)
+                .unwrap_or(2);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(inject_music_breath_dropouts(
+                    p, breath_sec, drop_db, max_drops,
+                ))
+            })?;
             Ok(serde_json::to_value(report)?)
         }
         "timeline_apply_look" => {
@@ -3994,6 +4026,34 @@ fn tool_definitions() -> Value {
                     "project": { "type": "string" },
                     "lead_sec": { "type": "number" },
                     "genre": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_snap_dialogue_cuts",
+            "description": "Snap unmuted clip in/out boundaries onto acoustic silence pauses without overlapping sibling clips so dialogue is never cut mid-syllable.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "noise_db": { "type": "number" },
+                    "min_silence_sec": { "type": "number" },
+                    "max_shift_sec": { "type": "number" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_inject_music_breath",
+            "description": "Inject smooth idempotent pre-hit music breath dropouts via additive VolumeDb keyframes on BgmClip right before climax/transition/marker hits.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "breath_sec": { "type": "number" },
+                    "drop_db": { "type": "number" },
+                    "max_drops": { "type": "integer" }
                 },
                 "required": ["project"]
             }

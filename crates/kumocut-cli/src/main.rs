@@ -39,13 +39,14 @@ use kumocut_render::{
     enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate, export_animated_preview,
     export_documentary_bundle, export_multi_aspect, export_project_storyboard,
     extract_viral_shorts, fix_vertical_safe_zones, generate_contact_sheet,
-    generate_project_proxies, ingest_media, inject_pattern_interrupts, match_broll_to_script,
-    plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_media_visual_profile,
-    probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    generate_project_proxies, ingest_media, inject_music_breath_dropouts,
+    inject_pattern_interrupts, match_broll_to_script, plan_documentary_gaps,
+    probe_clip_color_stats, probe_media, probe_media_visual_profile, probe_provider_account,
+    probe_subject_trajectory, remix_bgm_to_duration, render_project,
     render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
-    resolve_vector_overlay_collisions, select_best_clip_segment, snap_range_to_cuts,
-    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
-    try_auto_transcribe_for_shorts, whisper_model_path,
+    resolve_vector_overlay_collisions, select_best_clip_segment, snap_dialogue_cuts_to_silence,
+    snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover,
+    transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -975,6 +976,26 @@ enum TimelineCommands {
         lead_sec: Option<f64>,
         #[arg(long, default_value = "short-drama")]
         genre: String,
+    },
+    /// Snap unmuted clip in/out boundaries onto acoustic silence pauses ("不切字 · 气口对齐").
+    SnapDialogueCuts {
+        project: PathBuf,
+        #[arg(long, default_value_t = -34.0, allow_hyphen_values = true)]
+        noise_db: f64,
+        #[arg(long, default_value_t = 0.18)]
+        min_silence_sec: f64,
+        #[arg(long, default_value_t = 0.90)]
+        max_shift_sec: f64,
+    },
+    /// Inject pre-hit music breath dropouts ("音乐抽离 / 情绪爆点留白") via additive VolumeDb keyframes.
+    MusicBreath {
+        project: PathBuf,
+        #[arg(long, default_value_t = 0.45)]
+        breath_sec: f64,
+        #[arg(long, default_value_t = -26.0, allow_hyphen_values = true)]
+        drop_db: f64,
+        #[arg(long, default_value_t = 2)]
+        max_drops: usize,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -3503,6 +3524,57 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                     report.skipped_muted,
                     report.skipped_no_headroom,
                     report.skipped_existing
+                ),
+            )
+        }
+        TimelineCommands::SnapDialogueCuts {
+            project,
+            noise_db,
+            min_silence_sec,
+            max_shift_sec,
+        } => {
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(snap_dialogue_cuts_to_silence(
+                    p,
+                    noise_db,
+                    min_silence_sec,
+                    max_shift_sec,
+                )?)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Dialogue silence snap: clips_snapped={}/{} boundaries={} max_shift={:.2}s skipped_muted={} skipped_no_silence={}",
+                    report.clips_snapped,
+                    report.clips_scanned,
+                    report.boundaries_snapped,
+                    report.max_shift_sec,
+                    report.skipped_muted,
+                    report.skipped_no_silence
+                ),
+            )
+        }
+        TimelineCommands::MusicBreath {
+            project,
+            breath_sec,
+            drop_db,
+            max_drops,
+        } => {
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(inject_music_breath_dropouts(
+                    p, breath_sec, drop_db, max_drops,
+                ))
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Music breath dropouts: added={} skipped_existing={} breath={:.2}s drop={:.1}dB",
+                    report.dropouts_added,
+                    report.skipped_existing,
+                    report.breath_sec,
+                    report.drop_db
                 ),
             )
         }

@@ -1159,3 +1159,114 @@ fn v2078_cli_auto_mix_and_apply_j_cuts() {
     let jc = run_cli_json(&["timeline", "apply-j-cuts", &proj, "--genre", "short-drama"]);
     assert_eq!(jc["j_cuts_applied"], 1, "{jc}");
 }
+
+#[test]
+fn v2082_cli_snap_dialogue_cuts_and_music_breath() {
+    let dir = TempDir::new().unwrap();
+    let talk = dir.path().join("talk_bursts.mp4");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x222831:size=320x180:r=24:d=10.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=10.0",
+            "-af",
+            "volume='if(between(t,0,1.5)+between(t,2.5,4.8)+between(t,5.8,8.5),0.8,0)':eval=frame",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            &talk.to_string_lossy(),
+        ])
+        .output()
+        .expect("ffmpeg synth");
+    assert!(st.status.success());
+
+    let bgm = dir.path().join("bgm.wav");
+    write_pcm16_wav(&bgm, 16000, &vec![3000_i16; 16000 * 8]);
+
+    let proj_path = dir.path().join("v2082_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2082_cli",
+        "--preset",
+        "short-drama-9x16",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &talk.to_string_lossy(),
+        "--in",
+        "2.7",
+        "--out",
+        "5.1",
+        "--volume",
+        "1.0",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &talk.to_string_lossy(),
+        "--in",
+        "5.6",
+        "--out",
+        "8.2",
+        "--volume",
+        "1.0",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-bgm",
+        &proj,
+        "--source",
+        &bgm.to_string_lossy(),
+        "--volume-db",
+        "-12.0",
+    ]);
+
+    let snap1 = run_cli_json(&[
+        "timeline",
+        "snap-dialogue-cuts",
+        &proj,
+        "--noise-db",
+        "-34.0",
+        "--min-silence-sec",
+        "0.18",
+        "--max-shift-sec",
+        "0.90",
+    ]);
+    assert!(snap1["clips_snapped"].as_u64().unwrap() >= 1, "{snap1}");
+    let snap2 = run_cli_json(&["timeline", "snap-dialogue-cuts", &proj]);
+    assert_eq!(snap2["clips_snapped"], 0, "{snap2}");
+
+    let mb1 = run_cli_json(&[
+        "timeline",
+        "music-breath",
+        &proj,
+        "--breath-sec",
+        "0.45",
+        "--drop-db",
+        "-26.0",
+        "--max-drops",
+        "2",
+    ]);
+    assert!(mb1["dropouts_added"].as_u64().unwrap() >= 1, "{mb1}");
+    let mb2 = run_cli_json(&["timeline", "music-breath", &proj]);
+    assert_eq!(mb2["dropouts_added"], 0, "{mb2}");
+}
