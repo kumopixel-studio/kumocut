@@ -209,6 +209,9 @@ pub struct VideoClip {
     /// Preserve natural vocal pitch when playing at constant speed != 1.0 (uses `rubberband`).
     #[serde(default = "default_true")]
     pub preserve_pitch: bool,
+    /// Enable motion-compensated optical-flow frame interpolation (`minterpolate`) on slow-mo clips (`speed < 0.85`).
+    #[serde(default)]
+    pub optical_flow: bool,
     /// Optional ending playback speed for exponential speed ramping (`0.25..=4.0`).
     #[serde(default)]
     pub speed_end: Option<f64>,

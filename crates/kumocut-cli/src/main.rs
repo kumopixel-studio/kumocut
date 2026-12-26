@@ -19,20 +19,22 @@ use kumocut_assets::{
 use kumocut_mcp::run_stdio_server;
 use kumocut_render::{
     AccountAuthMode, AccountProfile, AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode,
-    ContactSheetOptions, DirectorAutoEditOptions, DirectorGenre, FfmpegWhisperBackend,
-    IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, ProviderRegistry, ReframeMode,
-    RenderBackend, RenderOptions, TextEditOptions, TranscriptImportBackend, VoiceSynthOptions,
-    WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
-    apply_text_edits, apply_transcript_to_project, audit_audio, audit_cut_continuity,
-    audit_documentary, auto_cut_into_project, auto_grade_project, auto_reframe_project,
+    BrollBeatQuery, BrollCandidate, ContactSheetOptions, DirectorAutoEditOptions, DirectorGenre,
+    FfmpegWhisperBackend, IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend,
+    ProviderRegistry, ReframeMode, RenderBackend, RenderOptions, TextEditOptions,
+    TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
+    analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
+    apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
+    auto_cut_into_project, auto_grade_project, auto_reframe_project,
     auto_reframe_project_with_mode, build_editable_transcript,
     build_editable_transcript_from_subtitles, detect_faces_in_clip, detect_scene_cuts,
     detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
     download_face_model, download_whisper_model, enhance_speech_file, ensure_ffmpeg,
-    export_documentary_bundle, generate_contact_sheet, ingest_media, plan_documentary_gaps,
-    probe_clip_color_stats, probe_media, probe_provider_account, probe_subject_trajectory,
-    remix_bgm_to_duration, render_project, snap_range_to_cuts, snap_timeline_to_beats,
-    synth_narration_segment, synthesize_voiceover, transcribe_media, whisper_model_path,
+    export_documentary_bundle, export_multi_aspect, generate_contact_sheet, ingest_media,
+    match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
+    probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover,
+    transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -689,6 +691,8 @@ enum Commands {
     },
     /// Render a timeline project into an MP4 video via FFmpeg or GPU shader pipeline.
     Render(Box<RenderArgs>),
+    /// Render a timeline project across multiple aspect-ratio presets (e.g. 16x9, 9x16, 1x1) with auto-reframe.
+    RenderBatch(Box<RenderBatchArgs>),
     /// Start the MCP JSON-RPC 2.0 server over stdio.
     Mcp,
 }
@@ -1010,6 +1014,25 @@ struct SetCinemaArgs {
 }
 
 #[derive(Debug, Args)]
+struct RenderBatchArgs {
+    project: PathBuf,
+    #[arg(long)]
+    out_dir: PathBuf,
+    #[arg(long, default_value = "16x9,9x16,1x1")]
+    presets: String,
+    #[arg(long, default_value_t = 20)]
+    crf: u8,
+    #[arg(long, default_value = "veryfast")]
+    preset: String,
+    #[arg(long)]
+    font_name: Option<String>,
+    #[arg(long, value_enum, default_value_t = CliRenderBackend::Auto)]
+    backend: CliRenderBackend,
+    #[arg(long, allow_hyphen_values = true)]
+    target_lufs: Option<f64>,
+}
+
+#[derive(Debug, Args)]
 struct AddClipArgs {
     project: PathBuf,
     #[arg(long)]
@@ -1046,6 +1069,8 @@ struct AddClipArgs {
     crop_y: f32,
     #[arg(long)]
     snap_cuts: bool,
+    #[arg(long)]
+    optical_flow: bool,
     #[arg(long, default_value_t = 0.25)]
     snap_threshold: f64,
     #[arg(long, default_value_t = 0.40)]
@@ -1087,6 +1112,8 @@ struct SetClipArgs {
     audio_lead: Option<f64>,
     #[arg(long)]
     audio_lag: Option<f64>,
+    #[arg(long)]
+    optical_flow: Option<bool>,
 }
 
 #[derive(Debug, Args)]
@@ -1963,6 +1990,7 @@ fn real_main() -> Result<()> {
         Commands::Provider { action } => handle_provider(json_mode, *action),
         Commands::Export { action } => handle_export(json_mode, *action),
         Commands::Render(args) => handle_render(json_mode, *args),
+        Commands::RenderBatch(args) => handle_render_batch(json_mode, *args),
         Commands::Mcp => run_stdio_server(),
     }
 }
@@ -2198,6 +2226,7 @@ fn handle_tl_add_clip(json_mode: bool, args: AddClipArgs) -> Result<()> {
         crop_x,
         crop_y,
         snap_cuts,
+        optical_flow,
         snap_threshold,
         snap_tolerance,
     } = args;
@@ -2241,6 +2270,9 @@ fn handle_tl_add_clip(json_mode: bool, args: AddClipArgs) -> Result<()> {
         if crop_x.abs() > 1e-6 || crop_y.abs() > 1e-6 {
             p.set_clip_crop(&id, Some(crop_x), Some(crop_y))?;
         }
+        if optical_flow && let Some(c) = p.video_track.iter_mut().find(|c| c.id == id) {
+            c.optical_flow = true;
+        }
         Ok(id)
     })?;
     let payload = json!({
@@ -2276,6 +2308,7 @@ fn handle_tl_set_clip(json_mode: bool, args: SetClipArgs) -> Result<()> {
         crop_y,
         audio_lead,
         audio_lag,
+        optical_flow,
     } = args;
     let (_, p) = mutate_and_save(&project, |p| {
         p.update_video_clip(
@@ -2297,6 +2330,11 @@ fn handle_tl_set_clip(json_mode: bool, args: SetClipArgs) -> Result<()> {
         }
         if crop_x.is_some() || crop_y.is_some() {
             p.set_clip_crop(&id, crop_x, crop_y)?;
+        }
+        if let Some(of) = optical_flow
+            && let Some(c) = p.video_track.iter_mut().find(|c| c.id == id)
+        {
+            c.optical_flow = of;
         }
         Ok(())
     })?;
@@ -4166,6 +4204,15 @@ enum DirectorCommands {
         #[arg(long)]
         out_dir: PathBuf,
     },
+    /// Match bilingual script beats to B-roll candidates with diversity penalty.
+    MatchBroll {
+        #[arg(long)]
+        beats_json: PathBuf,
+        #[arg(long)]
+        candidates_json: PathBuf,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
 }
 
 #[inline(never)]
@@ -4296,6 +4343,36 @@ fn handle_director(json_mode: bool, action: DirectorCommands) -> Result<()> {
                 &format!(
                     "Review pack ready: {} ({:.2}s, {} warnings)",
                     report.proxy_path, report.total_duration_sec, report.warning_count
+                ),
+            )
+        }
+        DirectorCommands::MatchBroll {
+            beats_json,
+            candidates_json,
+            out,
+        } => {
+            let beats: Vec<BrollBeatQuery> =
+                serde_json::from_str(&fs::read_to_string(&beats_json)?)
+                    .with_context(|| format!("failed to parse {}", beats_json.display()))?;
+            let candidates: Vec<BrollCandidate> =
+                serde_json::from_str(&fs::read_to_string(&candidates_json)?)
+                    .with_context(|| format!("failed to parse {}", candidates_json.display()))?;
+            let assignments = match_broll_to_script(&beats, &candidates);
+            if let Some(out_path) = out {
+                if let Some(parent) = out_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&out_path, serde_json::to_string_pretty(&assignments)?)?;
+            }
+            emit(
+                json_mode,
+                &assignments,
+                &format!(
+                    "Matched {} beat(s) across {} B-roll candidate(s)",
+                    assignments.len(),
+                    candidates.len()
                 ),
             )
         }
@@ -5120,6 +5197,63 @@ fn handle_export(json_mode: bool, action: ExportCommands) -> Result<()> {
             )
         }
     }
+}
+
+#[inline(never)]
+fn handle_render_batch(json_mode: bool, args: RenderBatchArgs) -> Result<()> {
+    let RenderBatchArgs {
+        project,
+        out_dir,
+        presets,
+        crf,
+        preset,
+        font_name,
+        backend,
+        target_lufs,
+    } = args;
+    let p = load_project(&project)?;
+    let parsed_presets = parse_aspect_presets(&presets)?;
+    let base_opts = RenderOptions {
+        output_path: out_dir.join("placeholder.mp4"),
+        crf,
+        preset,
+        font_name,
+        backend: backend.into(),
+        target_lufs,
+    };
+    let report = export_multi_aspect(&p, &out_dir, &parsed_presets, &base_opts)?;
+    emit(
+        json_mode,
+        &report,
+        &format!(
+            "Batch exported {} aspect ratio(s) to {}",
+            report.exports.len(),
+            out_dir.display()
+        ),
+    )
+}
+
+fn parse_aspect_presets(raw: &str) -> Result<Vec<ProjectPreset>> {
+    let mut out = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let p = match tok.to_ascii_lowercase().replace([':', '-'], "x").as_str() {
+            "16x9" | "landscape" | "landscape_16x9" => ProjectPreset::Landscape16x9,
+            "9x16" | "vertical" | "short_drama_9x16" => ProjectPreset::ShortDrama9x16,
+            "1x1" | "square" | "square_1x1" => ProjectPreset::Square1x1,
+            other => {
+                return Err(anyhow!(
+                    "unknown aspect preset '{other}' (expected 16x9, 9x16, or 1x1)"
+                ));
+            }
+        };
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    if out.is_empty() {
+        return Err(anyhow!("at least one aspect preset is required"));
+    }
+    Ok(out)
 }
 
 #[inline(never)]

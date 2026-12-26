@@ -4440,3 +4440,149 @@ fn v209_source_overshoot_audit_warning_and_xfade_safe_clamp() {
         "expected hardened Cinema ASS style, got:\n{ass}"
     );
 }
+
+#[test]
+fn v2011_optical_flow_broll_matcher_and_multi_aspect_batch() {
+    use kumocut_render::{
+        BrollBeatQuery, BrollCandidate, export_multi_aspect, match_broll_to_script,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let src = dir.path().join("motion.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=0.8:size=128x96:rate=24",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        src.to_str().unwrap(),
+    ]);
+
+    // 1. Optical-flow 0.5x slow-mo renders cleanly via minterpolate at ~2x duration
+    let mut slow_proj =
+        TimelineProject::new_with_preset("v2011_slow", ProjectPreset::Landscape16x9);
+    slow_proj.canvas.width = 128;
+    slow_proj.canvas.height = 96;
+    slow_proj.canvas.fps = 24.0;
+    let cid = slow_proj
+        .add_video_clip(
+            src.to_string_lossy().to_string(),
+            0.0,
+            0.8,
+            1.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    slow_proj.video_track[0].speed = 0.5;
+    slow_proj.video_track[0].optical_flow = true;
+    assert_eq!(cid, slow_proj.video_track[0].id);
+
+    let slow_out = dir.path().join("slow_flow.mp4");
+    render_project(
+        &slow_proj,
+        &RenderOptions {
+            output_path: slow_out.clone(),
+            crf: 28,
+            preset: "ultrafast".to_string(),
+            backend: RenderBackend::Ffmpeg,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let slow_info = probe_media(&slow_out).unwrap();
+    assert!(
+        slow_info.duration_sec > 1.4 && slow_info.duration_sec < 1.8,
+        "expected ~1.6s slow-mo duration, got {:.3}s",
+        slow_info.duration_sec
+    );
+
+    // 2. Bilingual CJK + ASCII semantic B-roll matching with diversity penalty
+    let candidates = vec![
+        BrollCandidate {
+            id: "c_tokyo".into(),
+            path: "tokyo_yamanote.mp4".into(),
+            description: "东京电车清晨通勤 street commute morning train".into(),
+            tags: vec!["东京".into(), "commute".into()],
+            duration_sec: 10.0,
+        },
+        BrollCandidate {
+            id: "c_ocean".into(),
+            path: "ocean_waves.mp4".into(),
+            description: "Pacific ocean waves sunset 海岸浪花日落".into(),
+            tags: vec!["ocean".into(), "海岸".into()],
+            duration_sec: 12.0,
+        },
+    ];
+    let beats = vec![
+        BrollBeatQuery {
+            beat_id: "b1".into(),
+            text: "东京清晨的电车慢慢进站".into(),
+            start_sec: 0.0,
+            end_sec: 3.0,
+        },
+        BrollBeatQuery {
+            beat_id: "b2".into(),
+            text: "远处海岸浪花翻涌 sunset waves".into(),
+            start_sec: 3.0,
+            end_sec: 6.0,
+        },
+        BrollBeatQuery {
+            beat_id: "b3".into(),
+            text: "空镜转场过渡".into(),
+            start_sec: 6.0,
+            end_sec: 8.0,
+        },
+    ];
+    let matched = match_broll_to_script(&beats, &candidates);
+    assert_eq!(matched.len(), 3);
+    assert_eq!(matched[0].candidate_id, "c_tokyo");
+    assert_eq!(matched[1].candidate_id, "c_ocean");
+    // Neutral beat must avoid repeating b2's c_ocean consecutively due to -0.35 penalty
+    assert_eq!(matched[2].candidate_id, "c_tokyo");
+
+    // 3. Multi-aspect batch export clones without mutating original canvas
+    let mut batch_proj =
+        TimelineProject::new_with_preset("v2011_batch", ProjectPreset::Landscape16x9);
+    batch_proj.canvas.width = 320;
+    batch_proj.canvas.height = 180;
+    batch_proj.canvas.fps = 24.0;
+    batch_proj
+        .add_video_clip(
+            src.to_string_lossy().to_string(),
+            0.0,
+            0.6,
+            1.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    let batch_dir = dir.path().join("batch");
+    let report = export_multi_aspect(
+        &batch_proj,
+        &batch_dir,
+        &[ProjectPreset::Landscape16x9, ProjectPreset::ShortDrama9x16],
+        &RenderOptions {
+            output_path: batch_dir.join("ignored.mp4"),
+            crf: 32,
+            preset: "ultrafast".to_string(),
+            backend: RenderBackend::Ffmpeg,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.exports.len(), 2);
+    assert_eq!(batch_proj.canvas.width, 320);
+    assert_eq!(batch_proj.canvas.height, 180);
+    let info_16 = probe_media(Path::new(&report.exports[0].output_path)).unwrap();
+    let info_9 = probe_media(Path::new(&report.exports[1].output_path)).unwrap();
+    assert_eq!((info_16.width, info_16.height), (Some(1920), Some(1080)));
+    assert_eq!((info_9.width, info_9.height), (Some(1080), Some(1920)));
+    assert!(report.exports[1].reframed);
+}

@@ -509,6 +509,11 @@ fn render_project_ffmpeg(
             String::new()
         };
         let motion_seg = build_clip_motion_filter(clip.motion, w, h, fps, clip_dur);
+        let fps_seg = if clip.optical_flow && speed < 0.85 && !clip.has_speed_ramp() {
+            format!("minterpolate=fps={fps:.4}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1")
+        } else {
+            format!("fps={fps:.4}")
+        };
 
         let src_prefix = if clip.fit_mode == FitMode::BlurFill {
             let bg = format!("bf_bg{i}");
@@ -526,7 +531,7 @@ fn render_project_ffmpeg(
                 "[{fg}]scale={w}:{h}:force_original_aspect_ratio=decrease[{fg_o}]"
             ));
             filter_parts.push(format!(
-                "[{bg_o}][{fg_o}]overlay=x='(W-w)/2':y='(H-h)/2',setsar=1,fps={fps:.4}[{bf_out}]"
+                "[{bg_o}][{fg_o}]overlay=x='(W-w)/2':y='(H-h)/2',setsar=1,{fps_seg}[{bf_out}]"
             ));
             format!("[{bf_out}]")
         } else {
@@ -559,7 +564,7 @@ fn render_project_ffmpeg(
                 ),
             };
             format!(
-                "[{idx}:v]trim=start={eff_in:.4}:end={eff_out:.4},{setpts_expr},{scale_chain},setsar=1,fps={fps:.4}"
+                "[{idx}:v]trim=start={eff_in:.4}:end={eff_out:.4},{setpts_expr},{scale_chain},setsar=1,{fps_seg}"
             )
         };
 

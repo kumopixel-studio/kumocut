@@ -15,20 +15,21 @@ use kumocut_assets::{
     synthesize_cinema_sfx,
 };
 use kumocut_render::{
-    AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions,
-    DirectorAutoEditOptions, DirectorGenre, FfmpegWhisperBackend, IngestOptions, MockAsrBackend,
-    OpenAiWhisperHttpBackend, ProviderRegistry, RenderBackend, RenderOptions, TextEditOptions,
-    TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
+    AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, BrollBeatQuery, BrollCandidate,
+    ContactSheetOptions, DirectorAutoEditOptions, DirectorGenre, FfmpegWhisperBackend,
+    IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, ProviderRegistry, RenderBackend,
+    RenderOptions, TextEditOptions, TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
     apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
     auto_cut_into_project, auto_grade_project, auto_reframe_project, build_editable_transcript,
     build_editable_transcript_from_subtitles, detect_faces_in_clip, detect_scene_cuts,
     detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
     download_face_model, download_whisper_model, enhance_speech_file, ensure_ffmpeg,
-    export_documentary_bundle, generate_contact_sheet, ingest_media, plan_documentary_gaps,
-    probe_clip_color_stats, probe_media, probe_provider_account, probe_subject_trajectory,
-    remix_bgm_to_duration, render_project, snap_range_to_cuts, snap_timeline_to_beats,
-    synth_narration_segment, synthesize_voiceover, transcribe_media, whisper_model_path,
+    export_documentary_bundle, export_multi_aspect, generate_contact_sheet, ingest_media,
+    match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
+    probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover,
+    transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -2299,6 +2300,69 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 account_id,
             ))?)
         }
+        "director_match_broll" => {
+            let beats: Vec<BrollBeatQuery> = if let Some(val) = args.get("beats") {
+                serde_json::from_value(val.clone())?
+            } else if let Some(p) = opt_str(args, "beats_json") {
+                serde_json::from_str(&std::fs::read_to_string(p)?)?
+            } else {
+                return Err(anyhow!("provide 'beats' array or 'beats_json' path"));
+            };
+            let candidates: Vec<BrollCandidate> = if let Some(val) = args.get("candidates") {
+                serde_json::from_value(val.clone())?
+            } else if let Some(p) = opt_str(args, "candidates_json") {
+                serde_json::from_str(&std::fs::read_to_string(p)?)?
+            } else {
+                return Err(anyhow!(
+                    "provide 'candidates' array or 'candidates_json' path"
+                ));
+            };
+            Ok(serde_json::to_value(match_broll_to_script(
+                &beats,
+                &candidates,
+            ))?)
+        }
+        "render_multi_aspect" => {
+            let project_path = Path::new(req_str(args, "project")?);
+            let out_dir = Path::new(req_str(args, "out_dir")?);
+            let p = load_project(project_path)?;
+            let mut presets = Vec::new();
+            if let Some(arr) = args.get("presets").and_then(|v| v.as_array()) {
+                for item in arr {
+                    let s = item.as_str().unwrap_or("");
+                    let preset = match s.to_ascii_lowercase().replace([':', '-'], "x").as_str() {
+                        "16x9" | "landscape" | "landscape_16x9" => ProjectPreset::Landscape16x9,
+                        "9x16" | "vertical" | "short_drama_9x16" => ProjectPreset::ShortDrama9x16,
+                        "1x1" | "square" | "square_1x1" => ProjectPreset::Square1x1,
+                        other => {
+                            return Err(anyhow!("unknown preset '{other}'"));
+                        }
+                    };
+                    if !presets.contains(&preset) {
+                        presets.push(preset);
+                    }
+                }
+            }
+            if presets.is_empty() {
+                presets = vec![
+                    ProjectPreset::Landscape16x9,
+                    ProjectPreset::ShortDrama9x16,
+                    ProjectPreset::Square1x1,
+                ];
+            }
+            let crf = opt_f64(args, "crf").unwrap_or(20.0).clamp(0.0, 51.0) as u8;
+            let preset = opt_str(args, "preset").unwrap_or("veryfast").to_string();
+            let opts = RenderOptions {
+                output_path: out_dir.join("placeholder.mp4"),
+                crf,
+                preset,
+                backend: RenderBackend::Auto,
+                ..Default::default()
+            };
+            Ok(serde_json::to_value(export_multi_aspect(
+                &p, out_dir, &presets, &opts,
+            )?)?)
+        }
         "timeline_export_fcpxml" => {
             let project_path = Path::new(req_str(args, "project")?);
             let out_path = Path::new(req_str(args, "out")?);
@@ -3656,6 +3720,34 @@ fn tool_definitions() -> Value {
                     "registry": { "type": "string" }
                 },
                 "required": ["provider_id"]
+            }
+        }),
+        json!({
+            "name": "director_match_broll",
+            "description": "Match bilingual (Chinese + English) script beats to B-roll candidates with CJK bigrams, ASCII tokens, and diversity penalties.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "beats": { "type": "array" },
+                    "candidates": { "type": "array" },
+                    "beats_json": { "type": "string" },
+                    "candidates_json": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "render_multi_aspect",
+            "description": "Clone and batch-render a timeline across aspect presets (16x9, 9x16, 1x1) with automatic reframing when aspect ratio changes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "out_dir": { "type": "string" },
+                    "presets": { "type": "array", "items": { "type": "string" } },
+                    "crf": { "type": "integer" },
+                    "preset": { "type": "string" }
+                },
+                "required": ["project", "out_dir"]
             }
         }),
         json!({

@@ -1,6 +1,7 @@
 pub mod asr;
 pub mod audit;
 pub mod autocut;
+pub mod broll;
 pub mod director;
 pub mod docu;
 pub mod face;
@@ -34,6 +35,10 @@ pub use audit::{
 pub use autocut::{
     AutoCutMode, SceneCutReport, SilenceCutReport, TimeRange, auto_cut_into_project,
     detect_scene_cuts, detect_silence_gaps, snap_range_to_cuts, snap_time_to_cuts,
+};
+pub use broll::{
+    AspectExportItem, BrollBeatQuery, BrollCandidate, BrollMatchAssignment,
+    MultiAspectExportReport, export_multi_aspect, extract_bilingual_terms, match_broll_to_script,
 };
 pub use director::{
     DirectorAutoEditOptions, DirectorAutoEditReport, DirectorGenre, DirectorPolishReport,

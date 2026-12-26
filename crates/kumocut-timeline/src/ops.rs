@@ -696,6 +696,7 @@ impl TimelineProject {
             fit_mode,
             speed: 1.0,
             preserve_pitch: true,
+            optical_flow: false,
             speed_end: None,
             motion: ClipMotion::None,
             brightness: 0.0,
