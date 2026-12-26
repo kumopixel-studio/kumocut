@@ -1513,6 +1513,14 @@ fn v2017_bilingual_subtitles_srt_vtt_and_chapters_export() {
     let ass = generate_ass(&p, Some("Microsoft YaHei"));
     assert!(ass.contains(r"\N{\fs"));
     assert!(ass.contains("The morning Yamanote line wakes up"));
+    assert!(
+        ass.contains(r"\bord3.0\shad2.8\3c&H080A0C&"),
+        "expected hardened bilingual primary contrast override, got:\n{ass}"
+    );
+    assert!(
+        ass.contains(r"\c&H00F2F5F8&\3c&H080A0C&\3a&H00&\bord2.5\shad2.4\b0}"),
+        "expected hardened bilingual secondary contrast tags, got:\n{ass}"
+    );
 
     let srt = export_srt(&p);
     assert!(srt.contains("00:00:00,500 --> 00:00:03,200"));

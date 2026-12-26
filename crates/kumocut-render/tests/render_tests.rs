@@ -4947,3 +4947,121 @@ fn v2018_hw_probe_proxy_generator_and_viral_shorts_extractor() {
     );
     assert!(!short_proj.subtitle_track.is_empty());
 }
+
+#[test]
+fn v2021_director_no_tail_wrap_tail_fade_and_master_fadeout() {
+    use kumocut_render::{RenderBackend, RenderOptions, render_project};
+    use kumocut_timeline::KeyframeProperty;
+
+    let dir = TempDir::new().unwrap();
+    let clip_a = dir.path().join("clip_a.mp4");
+    let clip_b = dir.path().join("clip_b.mp4");
+    for (p, color) in [(&clip_a, "0x336699"), (&clip_b, "0x335544")] {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={color}:duration=10.0:size=320x180:rate=24"),
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:duration=10.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    }
+
+    // Target 11.2s with 2 x ~4.6s clips leaves ~2.0s <= 2.6s tail after using both clips.
+    // Director must extend clip_b instead of wrapping back to clip_a!
+    let opts = kumocut_render::DirectorAutoEditOptions {
+        project_name: "v2021_ending".to_string(),
+        genre: kumocut_render::DirectorGenre::ExploreVlog,
+        media_paths: vec![clip_a.clone(), clip_b.clone()],
+        media_descriptions: vec!["城市 晨光".to_string(), "海岸 波浪".to_string()],
+        voice_text: Some("第一句介绍城市。第二句来到海岸。".to_string()),
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: Some("山海".to_string()),
+        subtitle_author: None,
+        chapters: vec!["城市".to_string(), "海岸".to_string()],
+        quote_highlight: None,
+        target_duration_sec: Some(11.2),
+        work_dir: dir.path().to_path_buf(),
+        allow_offline_tts: true,
+    };
+    let (mut proj, _rep) = kumocut_render::director_auto_edit(&opts).unwrap();
+    assert_eq!(
+        proj.video_track.len(),
+        2,
+        "expected closing clip extension instead of wrapping back to clip_a, got {:?}",
+        proj.video_track
+            .iter()
+            .map(|c| (&c.source, c.duration_sec()))
+            .collect::<Vec<_>>()
+    );
+    let last_clip = proj.video_track.last().unwrap();
+    assert!(
+        last_clip
+            .keyframes
+            .iter()
+            .any(|k| k.property == KeyframeProperty::VolumeDb && k.value <= -10.0),
+        "expected gentle VolumeDb tail fade-out on closing clip"
+    );
+
+    // Master closing FadeOut must appear AFTER overlay= and ass= in filter_complex
+    proj.add_subtitle(
+        0.5,
+        3.0,
+        "双语测试",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    let out_mp4 = dir.path().join("v2021_out.mp4");
+    let res = render_project(
+        &proj,
+        &RenderOptions {
+            output_path: out_mp4,
+            crf: 32,
+            preset: "ultrafast".to_string(),
+            font_name: None,
+            backend: RenderBackend::Ffmpeg,
+            target_lufs: None,
+            hw_accel: true,
+        },
+    )
+    .unwrap();
+    let fc_idx = res
+        .ffmpeg_args
+        .iter()
+        .position(|a| a == "-filter_complex")
+        .expect("filter_complex flag");
+    let fc = &res.ffmpeg_args[fc_idx + 1];
+    let ass_pos = fc.rfind("]ass='").expect("ass filter");
+    let fo_pos = fc.rfind("[vfadeout_master]").expect("master fadeout label");
+    assert!(
+        fo_pos > ass_pos,
+        "closing FadeOut must run after subtitles/overlays:\n{fc}"
+    );
+    // Honest ffmpeg_args reporting matches backend_used
+    if let Some(hw_name) = res.backend_used.strip_prefix("ffmpeg+") {
+        assert!(
+            res.ffmpeg_args
+                .windows(2)
+                .any(|w| w[0] == "-c:v" && w[1] == hw_name),
+            "expected ffmpeg_args to report {hw_name}, got {:?}",
+            res.ffmpeg_args
+        );
+    }
+}

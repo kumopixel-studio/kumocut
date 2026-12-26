@@ -524,7 +524,7 @@ pub fn director_auto_edit(
     let mut last_src_cursor = vec![0.0_f64; probed.len()];
     while cur_t < target_dur - 0.15 {
         let slot_rem = target_dur - cur_t;
-        if slot_rem < 0.90
+        if (slot_rem < 0.90 || (slot_rem <= 2.60 && idx >= probed.len()))
             && let Some(prev) = project.video_track.last_mut()
         {
             let max_d = probed
@@ -532,16 +532,25 @@ pub fn director_auto_edit(
                 .find(|(pp, _)| pp.to_string_lossy() == prev.source)
                 .map(|(_, info)| info.duration_sec)
                 .unwrap_or(prev.out_sec);
-            let new_out = if max_d <= 0.25 {
-                prev.out_sec + slot_rem
-            } else {
-                (prev.out_sec + slot_rem).min(max_d)
-            };
-            if new_out > prev.out_sec + 0.01 {
-                let rounded = (new_out * 100.0).round() / 100.0;
-                prev.out_sec = rounded;
+            if max_d <= 0.25 {
+                prev.out_sec = ((prev.out_sec + slot_rem) * 100.0).round() / 100.0;
+                break;
             }
-            break;
+            let headroom = (max_d - prev.out_sec).max(0.0);
+            if headroom >= slot_rem {
+                prev.out_sec = ((prev.out_sec + slot_rem) * 100.0).round() / 100.0;
+                break;
+            }
+            let pull = (slot_rem - headroom).min(prev.in_sec.max(0.0));
+            if headroom + pull > 0.01 {
+                prev.in_sec = ((prev.in_sec - pull).max(0.0) * 100.0).round() / 100.0;
+                prev.out_sec = (max_d * 100.0).round() / 100.0;
+                if headroom + pull >= slot_rem - 0.15 {
+                    break;
+                }
+                cur_t += headroom + pull;
+                continue;
+            }
         }
         let chosen_idx = semantic_plan
             .get(idx)
@@ -552,6 +561,27 @@ pub fn director_auto_edit(
         let is_still = info.duration_sec <= 0.25;
         let varied_len = (base_shot_len * PACE_WAVE[idx % PACE_WAVE.len()]).max(1.2);
         let mut shot_len = varied_len.min(slot_rem);
+        if !vo_segments.is_empty() && slot_rem > 2.2 {
+            let tentative_end = cur_t + shot_len;
+            if let Some(best_seg_end) = vo_segments
+                .iter()
+                .map(|seg| vo_start + seg.end_sec + 0.08)
+                .filter(|&seg_end| {
+                    let cand_len = seg_end - cur_t;
+                    (seg_end - tentative_end).abs() <= 1.25
+                        && cand_len >= 1.80
+                        && cand_len <= slot_rem
+                        && (is_still || cand_len <= info.duration_sec)
+                })
+                .min_by(|a, b| {
+                    (a - tentative_end)
+                        .abs()
+                        .total_cmp(&(b - tentative_end).abs())
+                })
+            {
+                shot_len = best_seg_end - cur_t;
+            }
+        }
         let (in_s, out_s) = if is_still {
             (0.0, shot_len.max(1.0))
         } else {
@@ -916,9 +946,10 @@ pub fn director_auto_edit(
     ) && let Some(last) = project.video_track.last_mut()
     {
         let ldur = last.duration_sec();
-        if !last.mute && ldur >= 2.0 {
+        if !last.mute && ldur >= 0.8 {
+            let fade_d = (1.4_f64).min(ldur * 0.70);
             last.keyframes.push(kumocut_timeline::Keyframe {
-                time_sec: (ldur - 1.4).max(0.0),
+                time_sec: (ldur - fade_d).max(0.0),
                 property: kumocut_timeline::KeyframeProperty::VolumeDb,
                 value: 0.0,
                 easing: kumocut_timeline::EasingKind::Linear,

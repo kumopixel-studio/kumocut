@@ -701,12 +701,18 @@ fn render_project_ffmpeg(
         &mut filter_parts,
     );
 
-    // 9. Video effects chain (all 13 EffectKind variants)
+    // 9. Video effects chain (closing FadeOut deferred until after overlays & subtitles)
+    let mut deferred_closing_fadeouts: Vec<(f64, f64)> = Vec::new();
     for (i, fx) in project.effects.iter().enumerate() {
         let next_lbl = format!("vfx{i}");
         let start = fx.start_sec.max(0.0);
         let dur = fx.kind.duration_sec().max(0.01);
         let end = start + dur;
+
+        if matches!(fx.kind, EffectKind::FadeOut { .. }) && start >= total_dur * 0.70 {
+            deferred_closing_fadeouts.push((start, dur));
+            continue;
+        }
 
         match fx.kind {
             EffectKind::Shake { intensity, .. } => {
@@ -1023,6 +1029,19 @@ fn render_project_ffmpeg(
         &mut filter_parts,
     );
 
+    // 12c. Master closing FadeOut applied to full composite (including ChapterBar & subtitles)
+    for (fo_idx, (start, dur)) in deferred_closing_fadeouts.into_iter().enumerate() {
+        let next_lbl = if fo_idx == 0 {
+            "vfadeout_master".to_string()
+        } else {
+            format!("vfadeout_master_{fo_idx}")
+        };
+        filter_parts.push(format!(
+            "[{v_cur}]fade=t=out:st={start:.4}:d={dur:.4}[{next_lbl}]"
+        ));
+        v_cur = next_lbl;
+    }
+
     // 13. Build SFX, BGM, and True Sidechain Ducking audio chains
     let mut sfx_audio_labels = Vec::with_capacity(project.sfx_track.len());
     for (i, sfx) in project.sfx_track.iter().enumerate() {
@@ -1121,28 +1140,36 @@ fn render_project_ffmpeg(
 
     let exec_args = maybe_externalize_filter_complex(&args, temp_dir.path(), "filter_complex.txt")?;
     let mut backend_used = "ffmpeg".to_string();
+    let mut reported_args = args;
+    let apply_hw_codec_args = |cmd: &mut Vec<String>, hw_codec: &str| -> bool {
+        let Some(pos) = cmd
+            .windows(2)
+            .position(|w| w[0] == "-c:v" && w[1] == "libx264")
+        else {
+            return false;
+        };
+        cmd[pos + 1] = hw_codec.to_string();
+        // Remove x264-only -preset/-crf flags when switching to hardware codec, replacing with balanced bitrate.
+        if let Some(p_idx) = cmd.iter().position(|a| a == "-preset") {
+            cmd.drain(p_idx..=(p_idx + 1).min(cmd.len() - 1));
+        }
+        if let Some(c_idx) = cmd.iter().position(|a| a == "-crf") {
+            let mut end_idx = (c_idx + 1).min(cmd.len() - 1);
+            if end_idx >= cmd.len() {
+                end_idx = c_idx;
+            }
+            cmd.splice(c_idx..=end_idx, ["-b:v".to_string(), "8M".to_string()]);
+        }
+        true
+    };
     if opts.hw_accel
         && let Some(hw_codec) = crate::hw::preferred_hw_h264_codec()
     {
         let mut hw_args = exec_args.clone();
-        if let Some(pos) = hw_args
-            .windows(2)
-            .position(|w| w[0] == "-c:v" && w[1] == "libx264")
-        {
-            hw_args[pos + 1] = hw_codec.clone();
-            // Remove x264-only -preset/-crf flags when switching to hardware codec, replacing with balanced bitrate.
-            if let Some(p_idx) = hw_args.iter().position(|a| a == "-preset") {
-                hw_args.drain(p_idx..=(p_idx + 1).min(hw_args.len() - 1));
-            }
-            if let Some(c_idx) = hw_args.iter().position(|a| a == "-crf") {
-                let mut end_idx = (c_idx + 1).min(hw_args.len() - 1);
-                if end_idx >= hw_args.len() {
-                    end_idx = c_idx;
-                }
-                hw_args.splice(c_idx..=end_idx, ["-b:v".to_string(), "8M".to_string()]);
-            }
+        if apply_hw_codec_args(&mut hw_args, &hw_codec) {
             if run_command("ffmpeg", &hw_args).is_ok() {
                 backend_used = format!("ffmpeg+{hw_codec}");
+                let _ = apply_hw_codec_args(&mut reported_args, &hw_codec);
             } else {
                 run_command("ffmpeg", &exec_args)?;
             }
@@ -1164,7 +1191,7 @@ fn render_project_ffmpeg(
         transitions_rendered,
         vector_overlays_rendered: project.vector_overlays.len(),
         backend_used,
-        ffmpeg_args: args,
+        ffmpeg_args: reported_args,
     })
 }
 
