@@ -101,8 +101,21 @@
             <button id="btn-dir-polish" type="button" class="chip-btn btn-primary-outline">导演一键精修</button>
           </div>
           <button id="btn-edge-safe" type="button" class="chip-btn btn-block" style="margin-top:6px;">边缘安全模糊填充 (9:16 BlurFill)</button>
-          <button id="btn-smart-transitions" type="button" class="chip-btn btn-block" style="margin-top:6px;">一键智能转场 / L-Cut</button>
+          <div class="row-2" style="margin-top:6px;">
+            <select id="dir-l-cut-sec" title="L-Cut 尾音延续时长">
+              <option value="">L-Cut 自动</option>
+              <option value="0.75">0.75s 纪实</option>
+              <option value="0.45">0.45s 紧凑</option>
+              <option value="0.0">关闭 L-Cut</option>
+            </select>
+            <button id="btn-smart-transitions" type="button" class="chip-btn">智能转场 / L-Cut</button>
+          </div>
           <button id="btn-align-cuts" type="button" class="chip-btn btn-block" style="margin-top:6px;">切点对齐语句停顿 (Speech Align)</button>
+          <div class="row-2" style="margin-top:6px;">
+            <button id="btn-audit-readability" type="button" class="chip-btn">字幕对比度体检</button>
+            <button id="btn-fix-safe-zones" type="button" class="chip-btn">9:16 安全区修复</button>
+          </div>
+          <div id="readability-status" class="muted mono hidden" style="font-size:11px;margin-top:4px;"></div>
           <div class="section-label">音频精修与智能配乐</div>
           <div class="stack-form">
             <div class="row-2">

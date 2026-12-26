@@ -16,18 +16,20 @@ use kumocut_render::{
     AsrOptions, BrandKitOptions, DirectorAutoEditOptions, DirectorGenre, GifExportOptions,
     HwEncoderInfo, ProviderRegistry, RenderBackend, RenderError, RenderOptions, RenderResult,
     TextEditOptions, ThumbnailLayout, TranscriptImportBackend, align_cuts_to_speech,
-    apply_brand_kit, apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions,
-    apply_text_edits, apply_transcript_to_project, audit_cut_continuity, audit_documentary,
-    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_sfx_project, build_editable_transcript_from_subtitles,
-    build_short_project_from_candidate, detect_available_hw_encoders, detect_framing_bars,
-    detect_media_baked_text, director_auto_edit, director_polish, duck_clip_ambience_for_voiceover,
-    enhance_speech_file, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
-    export_multi_aspect, export_project_storyboard, extract_viral_shorts, generate_project_proxies,
-    plan_documentary_gaps, probe_media, probe_provider_account, remix_bgm_to_duration,
-    render_frame_rgba, render_project, render_project_thumbnail_poster_with_layout,
-    resolve_vector_overlay_collisions, snap_timeline_to_beats, synth_narration_segment,
-    transcribe_media, try_auto_transcribe_for_shorts,
+    apply_brand_kit, apply_edge_safe_blur_fill, apply_genre_cinema_look,
+    apply_smart_transitions_with_l_cut, apply_text_edits, apply_transcript_to_project,
+    audit_cut_continuity, audit_documentary, audit_subtitle_readability, auto_fix_quality_gate,
+    auto_generate_chapters, auto_grade_project, auto_punch_in_project, auto_reframe_project,
+    auto_sfx_project, build_editable_transcript_from_subtitles, build_short_project_from_candidate,
+    detect_available_hw_encoders, detect_framing_bars, detect_media_baked_text, director_auto_edit,
+    director_polish, duck_clip_ambience_for_voiceover, enhance_speech_file, evaluate_quality_gate,
+    export_animated_preview, export_documentary_bundle, export_multi_aspect,
+    export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
+    generate_project_proxies, plan_documentary_gaps, probe_media, probe_provider_account,
+    remix_bgm_to_duration, render_frame_rgba, render_project,
+    render_project_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
+    snap_timeline_to_beats, synth_narration_segment, transcribe_media,
+    try_auto_transcribe_for_shorts,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
@@ -3233,6 +3235,7 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                             .clamp(1, 8) as usize;
                         let enable_l_cuts =
                             v.get("l_cuts").and_then(|x| x.as_bool()).unwrap_or(true);
+                        let l_cut_sec = v.get("l_cut_sec").and_then(|x| x.as_f64());
                         match genre_str.parse::<DirectorGenre>() {
                             Err(msg) => json_response(
                                 400,
@@ -3244,11 +3247,12 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                     let _op = core.op_mutex.lock().expect("op_mutex poisoned");
                                     update_project_locked(&core.project_path, "ui", |project| {
                                         rep_res = Some(
-                                            apply_smart_transitions(
+                                            apply_smart_transitions_with_l_cut(
                                                 project,
                                                 genre,
                                                 max_transitions,
                                                 enable_l_cuts,
+                                                l_cut_sec,
                                             )
                                             .map_err(|e| e.to_string()),
                                         );
@@ -3286,6 +3290,64 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                     ),
                                 }
                             }
+                        }
+                    }
+                    (Method::Post, "/audit/readability") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let max_samples = v
+                            .get("max_samples")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(8)
+                            .clamp(1, 16) as usize;
+                        let rd_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            load_project(&core.project_path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|p| {
+                                    audit_subtitle_readability(&p, max_samples)
+                                        .map_err(|e| e.to_string())
+                                })
+                        };
+                        match rd_res {
+                            Ok(rep) => json_response(
+                                200,
+                                &serde_json::json!({ "ok": true, "report": rep }),
+                            ),
+                            Err(msg) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": msg }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/fix-safe-zones") => {
+                        let mut rep_opt = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                rep_opt = Some(fix_vertical_safe_zones(project));
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match core.reload_metadata_only(true) {
+                                Ok(snapshot) => json_response(
+                                    200,
+                                    &serde_json::json!({
+                                        "ok": true,
+                                        "report": rep_opt,
+                                        "snapshot": snapshot
+                                    }),
+                                ),
+                                Err(err) => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
                         }
                     }
                     (Method::Post, "/export/storyboard") => {

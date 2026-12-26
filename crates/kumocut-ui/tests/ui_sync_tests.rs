@@ -2098,3 +2098,151 @@ fn v2063_ui_align_cuts_and_detect_text() {
     assert_eq!(tc, 200, "detect-text failed: {trep}");
     assert_eq!(trep["items"].as_array().unwrap().len(), 2, "{trep}");
 }
+
+#[test]
+fn v2067_ui_lcut_config_readability_audit_and_safe_zone_fix() {
+    let tmp = TempDir::new().unwrap();
+    let c1 = tmp.path().join("bright_v.mp4");
+    let c2 = tmp.path().join("dark_v.mp4");
+    for (p, col) in [(&c1, "0xf0f0f0"), (&c2, "0x18202c")] {
+        let st = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=360x640:rate=24:duration=6.0"),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:duration=6.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-y",
+                p.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    }
+    let project_path = tmp.path().join("qa_v2067.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "qa_v2067",
+        kumocut_timeline::ProjectPreset::ShortDrama9x16,
+    );
+    project
+        .add_video_clip(
+            c1.to_string_lossy().to_string(),
+            0.5,
+            4.5,
+            0.5,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            c2.to_string_lossy().to_string(),
+            0.5,
+            4.5,
+            0.5,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_subtitle(
+            0.2,
+            3.2,
+            "高光竖屏字幕对比度",
+            kumocut_timeline::SubtitleStyle::Cinema,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    project
+        .add_vector_overlay(
+            0.2,
+            4.0,
+            0.92,
+            0.90,
+            kumocut_timeline::VectorOverlayKind::StatCallout {
+                value: "SAFE".into(),
+                label: "ZONE".into(),
+                accent_color: "#F59E0B".into(),
+            },
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (sc, srep) = http_request(
+        &base,
+        "POST",
+        "/director/smart-transitions",
+        Some(
+            &json!({
+                "genre": "podcast-clip",
+                "max_transitions": 4,
+                "l_cuts": true,
+                "l_cut_sec": 0.45
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(sc, 200, "smart-transitions failed: {srep}");
+    assert_eq!(srep["report"]["l_cuts_applied"], 1, "{srep}");
+    assert!(
+        (srep["report"]["l_cut_sec"].as_f64().unwrap() - 0.45).abs() < 1e-3,
+        "{srep}"
+    );
+
+    let (rc1, rrep1) = http_request(
+        &base,
+        "POST",
+        "/audit/readability",
+        Some(&json!({ "max_samples": 4 }).to_string()),
+    );
+    assert_eq!(rc1, 200, "readability failed: {rrep1}");
+    assert!(
+        rrep1["report"]["bright_count"].as_u64().unwrap() >= 1,
+        "{rrep1}"
+    );
+    assert!(
+        !rrep1["report"]["vertical_safe_zone_warnings"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{rrep1}"
+    );
+
+    let (fc, frep) = http_request(&base, "POST", "/director/fix-safe-zones", Some("{}"));
+    assert_eq!(fc, 200, "fix-safe-zones failed: {frep}");
+    assert!(
+        frep["report"]["safe_zone_moved"].as_u64().unwrap() >= 1,
+        "{frep}"
+    );
+
+    let (rc2, rrep2) = http_request(
+        &base,
+        "POST",
+        "/audit/readability",
+        Some(&json!({ "max_samples": 4 }).to_string()),
+    );
+    assert_eq!(rc2, 200, "readability after fix failed: {rrep2}");
+    assert!(
+        rrep2["report"]["vertical_safe_zone_warnings"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{rrep2}"
+    );
+}

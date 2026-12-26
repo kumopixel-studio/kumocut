@@ -37,8 +37,12 @@
     btnDirRemix: document.getElementById("btn-dir-remix"),
     btnAutoSfx: document.getElementById("btn-auto-sfx"),
     btnDuckAmbience: document.getElementById("btn-duck-ambience"),
+    dirLCutSec: document.getElementById("dir-l-cut-sec"),
     btnSmartTransitions: document.getElementById("btn-smart-transitions"),
     btnAlignCuts: document.getElementById("btn-align-cuts"),
+    btnAuditReadability: document.getElementById("btn-audit-readability"),
+    btnFixSafeZones: document.getElementById("btn-fix-safe-zones"),
+    readabilityStatus: document.getElementById("readability-status"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -1854,22 +1858,61 @@
 
     els.btnSmartTransitions?.addEventListener("click", async () => {
       els.btnSmartTransitions.disabled = true;
+      const rawLCut = els.dirLCutSec?.value ?? "";
+      const lCutSec = rawLCut === "" ? null : parseFloat(rawLCut);
+      const enableLCuts = rawLCut !== "0.0";
       showToast(`正在按 [${selectedGenre}] 添加智能转场 / L-Cut…`);
       try {
         const res = await rpc("smart_transitions", "POST", "/director/smart-transitions", {
           genre: selectedGenre,
           max_transitions: 4,
-          l_cuts: true,
+          l_cuts: enableLCuts,
+          l_cut_sec: lCutSec,
         });
         if (res?.snapshot) applySnapshot(res.snapshot, false);
         const r = res?.report || {};
         showToast(
-          `智能转场完成：新增 ${r.transitions_added ?? 0} 处转场，${r.l_cuts_applied ?? 0} 处 L-Cut`,
+          `智能转场完成：新增 ${r.transitions_added ?? 0} 处转场，${r.l_cuts_applied ?? 0} 处 L-Cut（${Number(r.l_cut_sec ?? 0).toFixed(2)}s，handles=${r.handles_extended ?? 0}）`,
           "ok"
         );
         await refreshHealthAudit();
       } catch (err) { showToast(`智能转场失败：${err}`, "error"); }
       finally { els.btnSmartTransitions.disabled = false; }
+    });
+
+    els.btnAuditReadability?.addEventListener("click", async () => {
+      els.btnAuditReadability.disabled = true;
+      showToast("正在体检字幕背景亮度与 9:16 安全区…");
+      try {
+        const res = await rpc("audit_readability", "POST", "/audit/readability", { max_samples: 8 });
+        const r = res?.report || {};
+        const szCount = (r.vertical_safe_zone_warnings || []).length;
+        const msg = `采样 ${r.sampled_count ?? 0} 条：高亮 ${r.bright_count ?? 0} / 强眩光 ${r.high_glare_count ?? 0}（maxY=${Number(r.max_roi_luma ?? 0).toFixed(1)}），安全区告警 ${szCount}`;
+        if (els.readabilityStatus) {
+          els.readabilityStatus.textContent = msg;
+          els.readabilityStatus.classList.remove("hidden");
+        }
+        showToast(msg, szCount > 0 || (r.high_glare_count ?? 0) > 0 ? "warn" : "ok");
+      } catch (err) { showToast(`对比度体检失败：${err}`, "error"); }
+      finally { els.btnAuditReadability.disabled = false; }
+    });
+
+    els.btnFixSafeZones?.addEventListener("click", async () => {
+      els.btnFixSafeZones.disabled = true;
+      showToast("正在修复 9:16 安全区并消除图层碰撞…");
+      try {
+        const res = await rpc("fix_safe_zones", "POST", "/director/fix-safe-zones", {});
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `安全区修复完成：移动 ${r.safe_zone_moved ?? 0} 个图层，消解碰撞 ${r.collisions_resolved ?? 0} 处`;
+        if (els.readabilityStatus) {
+          els.readabilityStatus.textContent = msg;
+          els.readabilityStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`安全区修复失败：${err}`, "error"); }
+      finally { els.btnFixSafeZones.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

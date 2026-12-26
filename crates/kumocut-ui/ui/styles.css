@@ -222,7 +222,7 @@ input, select, textarea { user-select: text; }
 .section-label { font-size: 11px; font-weight: 700; color: var(--muted); margin-top: 2px; }
 
 .stack-form { display: flex; flex-direction: column; gap: 6px; }
-.stack-form input, .stack-form select, .stack-form textarea,
+.stack-form input, .stack-form select, .stack-form textarea, .row-2 select,
 .inspector-body input, .inspector-body select, .inspector-body textarea {
   width: 100%; background: var(--bg); color: var(--text);
   border: 1px solid var(--border); border-radius: 5px;
