@@ -237,6 +237,58 @@ pub fn detect_scene_cuts(media: &Path, threshold: f64) -> Result<SceneCutReport,
     })
 }
 
+/// Fast input-seeking scene cut detection inside `[start_sec, end_sec]`, returning absolute timestamps.
+pub fn detect_scene_cuts_in_range(
+    media: &Path,
+    start_sec: f64,
+    end_sec: f64,
+    threshold: f64,
+) -> Result<Vec<f64>, RenderError> {
+    ensure_ffmpeg()?;
+    let st = start_sec.max(0.0);
+    let span = (end_sec - st).max(0.0);
+    if span < 0.90 {
+        return Ok(Vec::new());
+    }
+    let thr = threshold.clamp(0.01, 0.99);
+    let vf = format!("select='gt(scene\\,{thr:.4})',showinfo");
+    let args = vec![
+        "-v".to_string(),
+        "info".to_string(),
+        "-ss".to_string(),
+        format!("{st:.3}"),
+        "-t".to_string(),
+        format!("{span:.3}"),
+        "-i".to_string(),
+        media.to_string_lossy().to_string(),
+        "-vf".to_string(),
+        vf,
+        "-an".to_string(),
+        "-f".to_string(),
+        "null".to_string(),
+        "-".to_string(),
+    ];
+    let output = run_command("ffmpeg", &args)?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let mut cuts = Vec::new();
+    for line in stderr.lines() {
+        if line.contains("Parsed_showinfo")
+            && let Some(val) = extract_after_marker(line, "pts_time:")
+            && let Some(local_t) = parse_first_float(val)
+        {
+            let abs_t = round3(st + local_t);
+            if abs_t > st + 0.45
+                && abs_t < end_sec - 0.45
+                && cuts.last().is_none_or(|&prev: &f64| abs_t - prev >= 0.45)
+            {
+                cuts.push(abs_t);
+            }
+        }
+    }
+    Ok(cuts)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn auto_cut_into_project(
     project: &mut TimelineProject,

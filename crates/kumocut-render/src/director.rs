@@ -709,9 +709,32 @@ pub fn director_auto_edit(
         } else {
             0.06
         };
+        let cut_bounds: Vec<f64> = project
+            .inspect()
+            .video_clips
+            .iter()
+            .map(|c| c.timeline_end_sec)
+            .collect();
+        let mut bounds = Vec::with_capacity(ch_count + 1);
+        bounds.push(0.20_f64);
+        for ci in 1..ch_count {
+            let raw_t = (0.20 + ci as f64 * ch_dur).min(total_dur - 0.8);
+            let prev_t = *bounds.last().unwrap_or(&0.20);
+            let snapped = cut_bounds
+                .iter()
+                .copied()
+                .filter(|&ct| {
+                    (ct - raw_t).abs() <= 2.5 && ct > prev_t + 1.0 && ct < total_dur - 0.8
+                })
+                .min_by(|a, b| (a - raw_t).abs().total_cmp(&(b - raw_t).abs()))
+                .unwrap_or(raw_t);
+            bounds.push(snapped.max(prev_t + 0.5));
+        }
+        bounds.push((total_dur - 0.4).max(bounds.last().copied().unwrap_or(0.20) + 0.5));
+
         for ci in 0..ch_count {
-            let s = (0.20 + ci as f64 * ch_dur).min(total_dur - 0.5);
-            let e = (0.20 + (ci + 1) as f64 * ch_dur).min(total_dur - 0.4);
+            let s = bounds[ci].min(total_dur - 0.5);
+            let e = bounds[ci + 1].min(total_dur - 0.4);
             if e > s + 0.4 {
                 let _ = project.add_vector_overlay(
                     s,

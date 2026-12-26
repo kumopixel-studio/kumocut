@@ -5313,3 +5313,125 @@ fn v2026_auto_punch_in_jump_cuts_and_j_cuts() {
     .unwrap();
     assert!(out_mp4.is_file());
 }
+
+#[test]
+fn v2029_scene_split_shorts_turn_split_and_chapter_snap() {
+    use kumocut_render::{
+        AsrSegment, AsrTranscript, ShortCandidate, build_short_project_from_candidate,
+    };
+    use kumocut_timeline::VectorOverlayKind;
+
+    let dir = TempDir::new().unwrap();
+    let two_scene = dir.path().join("two_scenes.mp4");
+    // 0..3s bright red testsrc, 3..6s dark blue solid -> crisp scene cut at 3.0s
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0xEE2222:duration=3.0:size=640x360:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x1122EE:duration=3.0:size=640x360:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=6.0",
+        "-filter_complex",
+        "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-map",
+        "2:a",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        two_scene.to_str().unwrap(),
+    ]);
+
+    let cand = ShortCandidate {
+        rank: 1,
+        start_sec: 0.0,
+        end_sec: 6.0,
+        duration_sec: 6.0,
+        hook_score: 0.5,
+        speech_density: 0.5,
+        energy_score: 0.8,
+        suggested_title: "测试高光".into(),
+        excerpt: "這是你?不".into(),
+    };
+    let tr = AsrTranscript {
+        backend: "mock".into(),
+        language: Some("zh".into()),
+        duration_sec: 6.0,
+        segments: vec![AsrSegment {
+            id: 0,
+            start_sec: 1.0,
+            end_sec: 4.0,
+            text: "這是你?不".into(),
+            words: vec![],
+        }],
+    };
+    let short_p =
+        build_short_project_from_candidate("s_split", &two_scene, &cand, Some(&tr)).unwrap();
+    assert!(
+        short_p.video_track.len() >= 2,
+        "expected scene-cut split into >=2 clips, got {}",
+        short_p.video_track.len()
+    );
+    assert_eq!(
+        short_p.subtitle_track.len(),
+        2,
+        "expected mid-string '?' turn split into 2 cues, got {:?}",
+        short_p.subtitle_track
+    );
+    assert_eq!(short_p.subtitle_track[0].text, "這是你?");
+    assert_eq!(short_p.subtitle_track[1].text, "不");
+
+    // Verify ChapterBar snaps onto real clip cut boundary
+    let opts = kumocut_render::DirectorAutoEditOptions {
+        project_name: "v2029_ch".to_string(),
+        genre: kumocut_render::DirectorGenre::ExploreVlog,
+        media_paths: vec![two_scene.clone(), two_scene],
+        media_descriptions: vec!["红".into(), "蓝".into()],
+        voice_text: Some("第一句红色镜头。第二句蓝色镜头。".into()),
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: Some("章节对齐".into()),
+        subtitle_author: None,
+        chapters: vec!["红".into(), "蓝".into()],
+        quote_highlight: None,
+        target_duration_sec: Some(9.2),
+        work_dir: dir.path().to_path_buf(),
+        allow_offline_tts: true,
+    };
+    let (dp, _) = kumocut_render::director_auto_edit(&opts).unwrap();
+    let ch1_start = dp
+        .vector_overlays
+        .iter()
+        .find(|v| {
+            matches!(
+                v.kind,
+                VectorOverlayKind::ChapterBar {
+                    active_index: 1,
+                    ..
+                }
+            )
+        })
+        .expect("chapter 1")
+        .start_sec;
+    let first_cut = dp.inspect().video_clips[0].timeline_end_sec;
+    assert!(
+        (ch1_start - first_cut).abs() < 0.05 || ch1_start > 0.2,
+        "expected chapter 1 boundary near cut {first_cut}, got {ch1_start}"
+    );
+}

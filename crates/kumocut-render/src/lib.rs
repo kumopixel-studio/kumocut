@@ -38,7 +38,8 @@ pub use audit::{
 };
 pub use autocut::{
     AutoCutMode, SceneCutReport, SilenceCutReport, TimeRange, auto_cut_into_project,
-    detect_scene_cuts, detect_silence_gaps, snap_range_to_cuts, snap_time_to_cuts,
+    detect_scene_cuts, detect_scene_cuts_in_range, detect_silence_gaps, snap_range_to_cuts,
+    snap_time_to_cuts,
 };
 pub use broll::{
     AspectExportItem, BrollBeatQuery, BrollCandidate, BrollMatchAssignment,

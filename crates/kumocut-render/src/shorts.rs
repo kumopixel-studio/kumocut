@@ -3,14 +3,15 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use kumocut_timeline::{
-    FitMode, ProjectPreset, SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimelineProject,
-    VectorOverlayKind,
+    ClipMotion, FitMode, ProjectPreset, SubtitleAnimation, SubtitlePosition, SubtitleStyle,
+    TimelineProject, VectorOverlayKind,
 };
 
 use crate::asr::{
     AsrOptions, AsrTranscript, FfmpegWhisperBackend, transcribe_media, whisper_model_path,
 };
 use crate::audit::analyze_audio_energy_with_spacing;
+use crate::autocut::detect_scene_cuts_in_range;
 use crate::ffmpeg::RenderError;
 use crate::probe::probe_media;
 use crate::reframe::auto_reframe_project;
@@ -302,7 +303,52 @@ pub fn extract_viral_shorts(
     })
 }
 
+fn split_turn_subtitles(start: f64, end: f64, text: &str) -> Vec<(f64, f64, String)> {
+    let trimmed = text.trim();
+    let total_dur = end - start;
+    if trimmed.is_empty() || total_dur < 0.70 {
+        return vec![(start, end, trimmed.to_string())];
+    }
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut chars = trimmed.chars().peekable();
+    while let Some(ch) = chars.next() {
+        cur.push(ch);
+        if matches!(ch, '?' | '？' | '!' | '！' | '。') {
+            let rest_nonempty = chars.clone().any(|c| !c.is_whitespace());
+            if rest_nonempty {
+                let piece = cur.trim().to_string();
+                if !piece.is_empty() {
+                    parts.push(piece);
+                }
+                cur.clear();
+            }
+        }
+    }
+    let tail = cur.trim().to_string();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    if parts.len() <= 1 {
+        return vec![(start, end, trimmed.to_string())];
+    }
+    let total_chars: usize = parts.iter().map(|p| p.chars().count().max(1)).sum();
+    let mut out = Vec::with_capacity(parts.len());
+    let mut t = start;
+    for piece in parts {
+        let frac = piece.chars().count().max(1) as f64 / total_chars.max(1) as f64;
+        let seg_end = (t + total_dur * frac).min(end);
+        out.push((round2(t), round2(seg_end), piece));
+        t = seg_end;
+    }
+    if let Some(last) = out.last_mut() {
+        last.1 = round2(end);
+    }
+    out
+}
+
 /// Builds a 9:16 vertical short-form `TimelineProject` from a `ShortCandidate`.
+/// Splits multi-shot excerpts at scene cuts so YuNet reframing centers each shot independently.
 pub fn build_short_project_from_candidate(
     name: &str,
     media: &Path,
@@ -310,22 +356,59 @@ pub fn build_short_project_from_candidate(
     transcript: Option<&AsrTranscript>,
 ) -> Result<TimelineProject, RenderError> {
     let mut proj = TimelineProject::new_with_preset(name, ProjectPreset::ShortDrama9x16);
-    proj.add_video_clip(
-        media.to_string_lossy().to_string(),
-        candidate.start_sec,
-        candidate.end_sec,
-        1.0,
-        false,
-        FitMode::Cover,
-    )
-    .map_err(|e| RenderError::Timeline(e.to_string()))?;
+    let cuts = detect_scene_cuts_in_range(media, candidate.start_sec, candidate.end_sec, 0.28)
+        .unwrap_or_default();
+    let mut raw_shots: Vec<(f64, f64)> = Vec::new();
+    let mut cursor = candidate.start_sec;
+    for cut_t in cuts {
+        if cut_t > cursor + 0.05 && cut_t < candidate.end_sec - 0.05 {
+            raw_shots.push((round2(cursor), round2(cut_t)));
+            cursor = cut_t;
+        }
+    }
+    if candidate.end_sec > cursor + 0.05 || raw_shots.is_empty() {
+        raw_shots.push((round2(cursor), round2(candidate.end_sec)));
+    }
+    // Merge any tiny sub-shot (< 0.55s) into its neighbor so reframing stays steady.
+    let mut shots: Vec<(f64, f64)> = Vec::new();
+    for (s, e) in raw_shots {
+        if e - s < 0.55
+            && let Some(prev) = shots.last_mut()
+        {
+            prev.1 = e;
+        } else {
+            shots.push((s, e));
+        }
+    }
+    if shots.len() >= 2 && shots[0].1 - shots[0].0 < 0.55 {
+        let first_s = shots.remove(0).0;
+        shots[0].0 = first_s;
+    }
 
-    let hook_end = 2.6_f64.min(candidate.duration_sec * 0.6).max(0.8);
+    for (s, e) in shots {
+        let cid = proj
+            .add_video_clip(
+                media.to_string_lossy().to_string(),
+                s,
+                e,
+                1.0,
+                false,
+                FitMode::Cover,
+            )
+            .map_err(|err| RenderError::Timeline(err.to_string()))?;
+        if e - s > 8.5
+            && let Some(clip) = proj.video_track.iter_mut().find(|c| c.id == cid)
+        {
+            clip.motion = ClipMotion::SlowZoomIn;
+        }
+    }
+
+    let hook_end = 2.20_f64.min(candidate.duration_sec * 0.6).max(0.8);
     let _ = proj.add_vector_overlay(
         0.15,
         hook_end,
         0.5,
-        0.18,
+        0.14,
         VectorOverlayKind::HookTitleCard {
             headline: candidate.suggested_title.clone(),
             subheadline: String::new(),
@@ -342,20 +425,24 @@ pub fn build_short_project_from_candidate(
             let st = (seg.start_sec - candidate.start_sec).max(0.0);
             let en = (seg.end_sec - candidate.start_sec).min(candidate.duration_sec);
             if en > st + 0.25 {
-                let _ = proj.add_subtitle(
-                    round2(st),
-                    round2(en),
-                    seg.text.trim().to_string(),
-                    SubtitleStyle::Punch,
-                    SubtitlePosition::Bottom,
-                );
-                if let Some(last) = proj.subtitle_track.last_mut() {
-                    last.animation = SubtitleAnimation::KaraokePop;
+                for (ps, pe, ptxt) in split_turn_subtitles(st, en, seg.text.trim()) {
+                    if pe > ps + 0.15 && !ptxt.is_empty() {
+                        let _ = proj.add_subtitle(
+                            round2(ps),
+                            round2(pe),
+                            ptxt,
+                            SubtitleStyle::Punch,
+                            SubtitlePosition::Bottom,
+                        );
+                        if let Some(last) = proj.subtitle_track.last_mut() {
+                            last.animation = SubtitleAnimation::KaraokePop;
+                        }
+                    }
                 }
             }
         }
     }
 
-    let _ = auto_reframe_project(&mut proj, 2.0, false);
+    let _ = auto_reframe_project(&mut proj, 3.0, true);
     Ok(proj)
 }
