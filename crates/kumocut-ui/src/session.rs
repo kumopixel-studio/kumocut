@@ -18,15 +18,15 @@ use kumocut_render::{
     TextEditOptions, ThumbnailLayout, TranscriptImportBackend, align_cuts_to_speech,
     apply_brand_kit, apply_edge_safe_blur_fill, apply_genre_cinema_look,
     apply_smart_transitions_with_l_cut, apply_text_edits, apply_transcript_to_project,
-    audit_cut_continuity, audit_documentary, audit_subtitle_readability, auto_fix_quality_gate,
-    auto_generate_chapters, auto_grade_project, auto_punch_in_project, auto_reframe_project,
-    auto_sfx_project, build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    detect_available_hw_encoders, detect_framing_bars, detect_media_baked_text, director_auto_edit,
-    director_polish, duck_clip_ambience_for_voiceover, enhance_speech_file, evaluate_quality_gate,
-    export_animated_preview, export_documentary_bundle, export_multi_aspect,
-    export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
-    generate_project_proxies, plan_documentary_gaps, probe_media, probe_provider_account,
-    remix_bgm_to_duration, render_frame_rgba, render_project,
+    audit_cut_continuity, audit_documentary, audit_retention_pacing, audit_subtitle_readability,
+    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
+    auto_reframe_project, auto_sfx_project, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, detect_available_hw_encoders, detect_framing_bars,
+    detect_media_baked_text, director_auto_edit, director_polish, duck_clip_ambience_for_voiceover,
+    enhance_speech_file, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
+    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
+    generate_project_proxies, inject_pattern_interrupts, plan_documentary_gaps, probe_media,
+    probe_provider_account, remix_bgm_to_duration, render_frame_rgba, render_project,
     render_project_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
     snap_timeline_to_beats, synth_narration_segment, transcribe_media,
     try_auto_transcribe_for_shorts,
@@ -3348,6 +3348,79 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                 400,
                                 &serde_json::json!({ "ok": false, "error": err.to_string() }),
                             ),
+                        }
+                    }
+                    (Method::Post, "/audit/pacing") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let max_hold_sec = v
+                            .get("max_hold_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(4.5);
+                        let p_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            load_project(&core.project_path)
+                                .map(|p| audit_retention_pacing(&p, max_hold_sec))
+                                .map_err(|e| e.to_string())
+                        };
+                        match p_res {
+                            Ok(rep) => json_response(
+                                200,
+                                &serde_json::json!({ "ok": true, "report": rep }),
+                            ),
+                            Err(msg) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": msg }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/pattern-interrupts") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let genre_str = v
+                            .get("genre")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("explainer");
+                        let max_hold_sec = v.get("max_hold_sec").and_then(|x| x.as_f64());
+                        match genre_str.parse::<DirectorGenre>() {
+                            Err(msg) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": msg }),
+                            ),
+                            Ok(genre) => {
+                                let mut rep_opt = None;
+                                let update_res = {
+                                    let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                                    update_project_locked(&core.project_path, "ui", |project| {
+                                        rep_opt = Some(inject_pattern_interrupts(
+                                            project,
+                                            genre,
+                                            max_hold_sec,
+                                        ));
+                                        Ok(())
+                                    })
+                                };
+                                match update_res {
+                                    Ok(_) => match core.reload_metadata_only(true) {
+                                        Ok(snapshot) => json_response(
+                                            200,
+                                            &serde_json::json!({
+                                                "ok": true,
+                                                "report": rep_opt,
+                                                "snapshot": snapshot
+                                            }),
+                                        ),
+                                        Err(err) => json_response(
+                                            500,
+                                            &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                        ),
+                                    },
+                                    Err(err) => json_response(
+                                        400,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                }
+                            }
                         }
                     }
                     (Method::Post, "/export/storyboard") => {

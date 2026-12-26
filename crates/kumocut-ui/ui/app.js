@@ -43,6 +43,9 @@
     btnAuditReadability: document.getElementById("btn-audit-readability"),
     btnFixSafeZones: document.getElementById("btn-fix-safe-zones"),
     readabilityStatus: document.getElementById("readability-status"),
+    btnAuditPacing: document.getElementById("btn-audit-pacing"),
+    btnPatternInterrupts: document.getElementById("btn-pattern-interrupts"),
+    pacingStatus: document.getElementById("pacing-status"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -1913,6 +1916,44 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`安全区修复失败：${err}`, "error"); }
       finally { els.btnFixSafeZones.disabled = false; }
+    });
+
+    els.btnAuditPacing?.addEventListener("click", async () => {
+      els.btnAuditPacing.disabled = true;
+      showToast("正在诊断 3 秒留存 Hook 与长镜头防闷风险…");
+      try {
+        const res = await rpc("audit_pacing", "POST", "/audit/pacing", { max_hold_sec: 4.5 });
+        const r = res?.report || {};
+        const risks = (r.drop_off_risks || []).length;
+        const hookTxt = r.hook_ready ? "Hook ✓" : "Hook ⚠";
+        const msg = `留存分 ${r.retention_score_0_100 ?? 0}/100 · ASL ${Number(r.avg_shot_len_sec ?? 0).toFixed(1)}s · 防闷风险 ${risks} 处 · ${hookTxt}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, risks > 0 || !r.hook_ready ? "warn" : "ok");
+      } catch (err) { showToast(`留存诊断失败：${err}`, "error"); }
+      finally { els.btnAuditPacing.disabled = false; }
+    });
+
+    els.btnPatternInterrupts?.addEventListener("click", async () => {
+      els.btnPatternInterrupts.disabled = true;
+      showToast(`正在按 [${selectedGenre}] 注入节奏防闷运镜 / 推镜…`);
+      try {
+        const res = await rpc("pattern_interrupts", "POST", "/director/pattern-interrupts", {
+          genre: selectedGenre,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `节奏防闷完成：升级 ${r.interrupts_added ?? 0} 条长镜头（已动态 ${r.skipped_already_dynamic ?? 0} 条）`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`节奏防闷失败：${err}`, "error"); }
+      finally { els.btnPatternInterrupts.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

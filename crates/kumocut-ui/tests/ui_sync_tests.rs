@@ -2246,3 +2246,91 @@ fn v2067_ui_lcut_config_readability_audit_and_safe_zone_fix() {
         "{rrep2}"
     );
 }
+
+#[test]
+fn v2071_ui_retention_pacing_and_pattern_interrupts() {
+    let tmp = TempDir::new().unwrap();
+    let clip = tmp.path().join("static7_ui.mp4");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e293b:size=480x270:rate=24:duration=8.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let project_path = tmp.path().join("qa_v2071.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "qa_v2071",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            clip.to_string_lossy().to_string(),
+            0.0,
+            7.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (pc1, prep1) = http_request(
+        &base,
+        "POST",
+        "/audit/pacing",
+        Some(&json!({ "max_hold_sec": 4.5 }).to_string()),
+    );
+    assert_eq!(pc1, 200, "pacing failed: {prep1}");
+    assert_eq!(
+        prep1["report"]["drop_off_risks"].as_array().unwrap().len(),
+        1,
+        "{prep1}"
+    );
+
+    let (ic, irep) = http_request(
+        &base,
+        "POST",
+        "/director/pattern-interrupts",
+        Some(&json!({ "genre": "explainer" }).to_string()),
+    );
+    assert_eq!(ic, 200, "pattern-interrupts failed: {irep}");
+    assert_eq!(irep["report"]["interrupts_added"], 1, "{irep}");
+
+    let (pc2, prep2) = http_request(
+        &base,
+        "POST",
+        "/audit/pacing",
+        Some(&json!({ "max_hold_sec": 4.5 }).to_string()),
+    );
+    assert_eq!(pc2, 200, "pacing after fix failed: {prep2}");
+    assert!(
+        prep2["report"]["drop_off_risks"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{prep2}"
+    );
+    assert!(
+        prep2["report"]["retention_score_0_100"].as_u64().unwrap()
+            > prep1["report"]["retention_score_0_100"].as_u64().unwrap(),
+        "before={prep1} after={prep2}"
+    );
+}
