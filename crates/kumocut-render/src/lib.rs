@@ -69,7 +69,10 @@ pub use grade::{
     CinemaLookReport, QualityGateReport, apply_brand_kit, apply_genre_cinema_look,
     auto_fix_quality_gate, auto_grade_project, evaluate_quality_gate,
 };
-pub use highlight::{HighlightSelectionReport, HighlightWindow, select_best_clip_segment};
+pub use highlight::{
+    HighlightSelectionReport, HighlightWindow, ShotSimilarityReport, compare_media_shots,
+    select_best_clip_segment, select_best_clip_segment_with_face_weight, shot_signature_distance,
+};
 pub use hw::{
     HwEncoderInfo, HwEncoderKind, ProxyClipItem, ProxyGenerationReport,
     detect_available_hw_encoders, generate_project_proxies, preferred_hw_h264_codec,

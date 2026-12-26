@@ -19,6 +19,136 @@ pub struct HighlightWindow {
     pub motion: f64,
     pub face_bonus: f64,
     pub total_score: f64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub frame_sig: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShotSimilarityReport {
+    pub media_a: String,
+    pub time_a_sec: f64,
+    pub media_b: String,
+    pub time_b_sec: f64,
+    pub mean_rgb_diff: f64,
+    pub similarity_0_1: f64,
+    pub is_near_duplicate: bool,
+}
+
+const SIG_COLS: usize = 8;
+const SIG_ROWS: usize = 6;
+pub const NEAR_DUPLICATE_DIFF_THRESHOLD: f64 = 16.0;
+
+/// Computes an 8×6 spatial RGB cell-average signature (`144` bytes) from an `rgb24` frame.
+pub fn compute_rgb_grid_signature(rgb: &[u8], w: usize, h: usize) -> Vec<u8> {
+    if w == 0 || h == 0 || rgb.len() < w * h * 3 {
+        return Vec::new();
+    }
+    let mut sig = Vec::with_capacity(SIG_COLS * SIG_ROWS * 3);
+    for gy in 0..SIG_ROWS {
+        let y0 = gy * h / SIG_ROWS;
+        let y1 = ((gy + 1) * h / SIG_ROWS).max(y0 + 1).min(h);
+        for gx in 0..SIG_COLS {
+            let x0 = gx * w / SIG_COLS;
+            let x1 = ((gx + 1) * w / SIG_COLS).max(x0 + 1).min(w);
+            let mut r_sum = 0_u64;
+            let mut g_sum = 0_u64;
+            let mut b_sum = 0_u64;
+            let mut cnt = 0_u64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let i = (y * w + x) * 3;
+                    r_sum += rgb[i] as u64;
+                    g_sum += rgb[i + 1] as u64;
+                    b_sum += rgb[i + 2] as u64;
+                    cnt += 1;
+                }
+            }
+            let c = cnt.max(1);
+            sig.push((r_sum / c) as u8);
+            sig.push((g_sum / c) as u8);
+            sig.push((b_sum / c) as u8);
+        }
+    }
+    sig
+}
+
+/// Mean L1 per-channel distance (`0.0..=255.0`) between two RGB grid signatures.
+pub fn shot_signature_distance(a: &[u8], b: &[u8]) -> f64 {
+    if a.is_empty() || a.len() != b.len() {
+        return 255.0;
+    }
+    let sum: u64 = a
+        .iter()
+        .zip(b.iter())
+        .map(|(&x, &y)| x.abs_diff(y) as u64)
+        .sum();
+    sum as f64 / a.len() as f64
+}
+
+fn decode_single_rgb_sig(media: &Path, time_sec: f64) -> Result<Vec<u8>, RenderError> {
+    if !media.exists() {
+        return Err(RenderError::Probe(format!(
+            "media file does not exist: {}",
+            media.display()
+        )));
+    }
+    let info = probe_media(media)?;
+    let t = time_sec.max(0.0).min((info.duration_sec - 0.1).max(0.0));
+    let output = run_command(
+        "ffmpeg",
+        &[
+            "-v".to_string(),
+            "error".to_string(),
+            "-ss".to_string(),
+            format!("{t:.3}"),
+            "-i".to_string(),
+            media.to_string_lossy().to_string(),
+            "-vf".to_string(),
+            format!("scale={HL_W}:{HL_H}"),
+            "-frames:v".to_string(),
+            "1".to_string(),
+            "-f".to_string(),
+            "rawvideo".to_string(),
+            "-pix_fmt".to_string(),
+            "rgb24".to_string(),
+            "-".to_string(),
+        ],
+    )?;
+    let frame_bytes = HL_W * HL_H * 3;
+    if output.stdout.len() < frame_bytes {
+        return Err(RenderError::Probe(format!(
+            "failed to decode frame at {t:.2}s from {}",
+            media.display()
+        )));
+    }
+    Ok(compute_rgb_grid_signature(
+        &output.stdout[..frame_bytes],
+        HL_W,
+        HL_H,
+    ))
+}
+
+/// Compares two video timestamps perceptually using an 8×6 spatial RGB signature.
+pub fn compare_media_shots(
+    media_a: &Path,
+    time_a_sec: f64,
+    media_b: &Path,
+    time_b_sec: f64,
+) -> Result<ShotSimilarityReport, RenderError> {
+    ensure_ffmpeg()?;
+    let sig_a = decode_single_rgb_sig(media_a, time_a_sec)?;
+    let sig_b = decode_single_rgb_sig(media_b, time_b_sec)?;
+    let diff = shot_signature_distance(&sig_a, &sig_b);
+    let sim = (1.0 - diff / 255.0).clamp(0.0, 1.0);
+    Ok(ShotSimilarityReport {
+        media_a: media_a.to_string_lossy().to_string(),
+        time_a_sec: round3(time_a_sec.max(0.0)),
+        media_b: media_b.to_string_lossy().to_string(),
+        time_b_sec: round3(time_b_sec.max(0.0)),
+        mean_rgb_diff: round3(diff),
+        similarity_0_1: round3(sim),
+        is_near_duplicate: diff < NEAR_DUPLICATE_DIFF_THRESHOLD,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -106,6 +236,23 @@ pub fn select_best_clip_segment(
     max_windows: usize,
     use_face_bonus: bool,
 ) -> Result<HighlightSelectionReport, RenderError> {
+    select_best_clip_segment_with_face_weight(
+        media,
+        target_dur,
+        max_windows,
+        if use_face_bonus { 0.30 } else { 0.0 },
+    )
+}
+
+/// Same as [`select_best_clip_segment`], with signed `face_weight`:
+/// - `> 0.0`: reward visible faces (talking-head / portrait highlights).
+/// - `< 0.0`: penalize lone close/medium solo presenters (wordless B-roll montages).
+pub fn select_best_clip_segment_with_face_weight(
+    media: &Path,
+    target_dur: f64,
+    max_windows: usize,
+    face_weight: f64,
+) -> Result<HighlightSelectionReport, RenderError> {
     ensure_ffmpeg()?;
     if !media.exists() {
         return Err(RenderError::Probe(format!(
@@ -126,6 +273,7 @@ pub fn select_best_clip_segment(
             motion: 0.0,
             face_bonus: 0.0,
             total_score: 1.0,
+            frame_sig: Vec::new(),
         };
         return Ok(HighlightSelectionReport {
             source: media.to_string_lossy().to_string(),
@@ -195,6 +343,7 @@ pub fn select_best_clip_segment(
         let motion_norm = (motion / 24.0).min(1.0);
         let total = (sharp_norm * 0.45 + contrast_norm * 0.30 + motion_norm * 0.25) * exposure;
 
+        let frame_sig = compute_rgb_grid_signature(f0, HL_W, HL_H);
         entries.push((
             HighlightWindow {
                 start_sec: round3(win_start),
@@ -204,6 +353,7 @@ pub fn select_best_clip_segment(
                 motion: round3(motion),
                 face_bonus: 0.0,
                 total_score: round3(total),
+                frame_sig,
             },
             f0.to_vec(),
         ));
@@ -218,6 +368,7 @@ pub fn select_best_clip_segment(
             motion: 0.0,
             face_bonus: 0.0,
             total_score: 0.0,
+            frame_sig: Vec::new(),
         };
         return Ok(HighlightSelectionReport {
             source: media.to_string_lossy().to_string(),
@@ -230,20 +381,33 @@ pub fn select_best_clip_segment(
 
     entries.sort_by(|a, b| b.0.total_score.total_cmp(&a.0.total_score));
 
-    // Optional YuNet face bonus evaluated on top-2 windows only.
+    // Optional YuNet face reward (>0) or solo presenter avoidance (<0) for wordless montages.
     let model_path = default_face_model_path();
-    if use_face_bonus
+    if face_weight.abs() > f64::EPSILON
         && model_path.exists()
         && let Ok(detector) = YuNetDetector::load(&model_path)
     {
-        for (win, rgb) in entries.iter_mut().take(2) {
+        let inspect_n = if face_weight < 0.0 { 4 } else { 2 };
+        for (win, rgb) in entries.iter_mut().take(inspect_n) {
             let buf640 = letterbox_rgb640(rgb);
             if let Ok(faces) = detector.detect_rgb(&buf640, 0.78)
                 && !faces.is_empty()
             {
                 let max_score = faces.iter().map(|f| f.score as f64).fold(0.0_f64, f64::max);
-                win.face_bonus = round3(0.30 * max_score);
-                win.total_score = round3(win.total_score + win.face_bonus);
+                if face_weight > 0.0 {
+                    win.face_bonus = round3(face_weight * max_score);
+                    win.total_score = round3(win.total_score + win.face_bonus);
+                } else if faces.len() == 1 {
+                    let f = &faces[0];
+                    // Active 16:9 image occupies 640x360 inside 640x640 letterbox (0.5625 height ratio).
+                    let area_ratio = ((f.bbox_norm[2] - f.bbox_norm[0]).max(0.0)
+                        * (f.bbox_norm[3] - f.bbox_norm[1]).max(0.0))
+                        / (360.0 / 640.0);
+                    if area_ratio >= 0.012 {
+                        win.face_bonus = round3(face_weight * max_score);
+                        win.total_score = round3(win.total_score + win.face_bonus);
+                    }
+                }
             }
         }
         entries.sort_by(|a, b| b.0.total_score.total_cmp(&a.0.total_score));

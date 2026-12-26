@@ -6097,3 +6097,141 @@ fn v2042_detect_framing_bars_pillarbox_and_clean_frame() {
     assert!(!clean.has_letterbox, "unexpected letterbox: {:?}", clean);
     assert!(clean.recommended_crop.is_none());
 }
+
+#[test]
+fn v2045_perceptual_shot_dedup_chronological_acts_and_cut_aligned_title() {
+    use kumocut_render::{
+        DirectorAutoEditOptions, DirectorGenre, audit_cut_continuity, compare_media_shots,
+        director_auto_edit,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let act1 = dir.path().join("act1.mp4");
+    let tripod_act2 = dir.path().join("tripod_act2.mp4");
+    let act3 = dir.path().join("act3.mp4");
+
+    // act1: 4s red + 4s blue
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0xB02222:size=480x270:rate=24:duration=4.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x2244B0:size=480x270:rate=24:duration=4.0",
+        "-filter_complex",
+        "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        act1.to_str().unwrap(),
+    ]);
+    // tripod_act2: 8s solid dark green (simulates stationary camera)
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x1E5530:size=480x270:rate=24:duration=8.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        tripod_act2.to_str().unwrap(),
+    ]);
+    // act3: 4s amber + 4s purple
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0xC88820:size=480x270:rate=24:duration=4.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x7028A0:size=480x270:rate=24:duration=4.0",
+        "-filter_complex",
+        "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+        "-map",
+        "[v]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        act3.to_str().unwrap(),
+    ]);
+
+    let same_tripod = compare_media_shots(&tripod_act2, 1.0, &tripod_act2, 6.0).unwrap();
+    assert!(
+        same_tripod.is_near_duplicate && same_tripod.mean_rgb_diff < 5.0,
+        "expected tripod near-duplicate: {:?}",
+        same_tripod
+    );
+    let diff_act1 = compare_media_shots(&act1, 1.0, &act1, 6.0).unwrap();
+    assert!(
+        !diff_act1.is_near_duplicate && diff_act1.mean_rgb_diff > 40.0,
+        "expected distinct scenes in act1: {:?}",
+        diff_act1
+    );
+
+    let opts = DirectorAutoEditOptions {
+        project_name: "v2045_acts".to_string(),
+        genre: DirectorGenre::HypeMontage,
+        media_paths: vec![act1.clone(), tripod_act2.clone(), act3.clone()],
+        media_descriptions: Vec::new(),
+        voice_text: None,
+        voice_name: None,
+        voice_rate: None,
+        bgm_path: None,
+        bgm_source_in_sec: 0.0,
+        title: Some("ACT TEST".to_string()),
+        subtitle_author: None,
+        chapters: Vec::new(),
+        quote_highlight: None,
+        target_duration_sec: Some(14.0),
+        work_dir: dir.path().join("work"),
+        allow_offline_tts: false,
+    };
+    let (proj, _) = director_auto_edit(&opts).unwrap();
+    let tripod_uses = proj
+        .video_track
+        .iter()
+        .filter(|c| c.source == tripod_act2.to_string_lossy().as_ref())
+        .count();
+    let multi_uses = proj.video_track.len() - tripod_uses;
+    assert!(
+        tripod_uses <= 2 && tripod_uses < multi_uses,
+        "expected tripod skipped after first distinct shot: tripod={tripod_uses}, multi={multi_uses}, clips={:?}",
+        proj.video_track
+            .iter()
+            .map(|c| (&c.source, c.in_sec, c.out_sec))
+            .collect::<Vec<_>>()
+    );
+    let first_end = proj.inspect().video_clips[0].timeline_end_sec;
+    let title_vec = proj.vector_overlays.first().expect("opening LowerThird");
+    assert!(
+        title_vec.end_sec <= first_end + 0.01,
+        "expected cut-aligned title <= {first_end:.2}s, got {:.2}s",
+        title_vec.end_sec
+    );
+    let audit = audit_cut_continuity(&proj, None).unwrap();
+    assert!(
+        !audit
+            .pacing_warnings
+            .iter()
+            .any(|w| w.contains("duplicate source range")),
+        "unexpected duplicate warnings: {:?}",
+        audit.pacing_warnings
+    );
+}

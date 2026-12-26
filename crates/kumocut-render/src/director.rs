@@ -540,8 +540,15 @@ pub fn director_auto_edit(
     let mut cur_t = 0.0_f64;
     let mut idx = 0_usize;
     let mut used_windows: Vec<Vec<(f64, f64)>> = vec![Vec::new(); probed.len()];
+    let mut used_sigs: Vec<Vec<Vec<u8>>> = vec![Vec::new(); probed.len()];
     let mut hl_cache: Vec<Option<crate::highlight::HighlightSelectionReport>> =
         vec![None; probed.len()];
+    let wordless_montage = vo_segments.is_empty()
+        && matches!(opts.genre, DirectorGenre::HypeMontage | DirectorGenre::Tvc);
+    let chronological_montage = wordless_montage && semantic_plan.is_empty() && probed.len() >= 3;
+    let est_slots = (target_dur / base_shot_len)
+        .round()
+        .max(probed.len() as f64) as usize;
     while cur_t < target_dur - 0.15 {
         let slot_rem = target_dur - cur_t;
         if (slot_rem < 0.90 || (slot_rem <= 4.80 && idx >= probed.len()))
@@ -616,11 +623,67 @@ pub fn director_auto_edit(
                 }
             }
         }
-        let chosen_idx = semantic_plan
-            .get(idx)
-            .copied()
-            .unwrap_or(idx % probed.len())
-            % probed.len();
+        let mut chosen_idx = if let Some(&s_idx) = semantic_plan.get(idx) {
+            s_idx % probed.len()
+        } else if chronological_montage {
+            ((idx * probed.len()) / est_slots.max(probed.len())).min(probed.len() - 1)
+        } else {
+            idx % probed.len()
+        };
+        let tentative_len = (base_shot_len * PACE_WAVE[idx % PACE_WAVE.len()])
+            .max(1.2)
+            .min(slot_rem);
+        // Skip stationary/tripod sources that have no remaining perceptually distinct shots.
+        if !used_windows[chosen_idx].is_empty() && probed.len() >= 2 {
+            let has_vis_cand = |si: usize,
+                                hl_c: &mut [Option<
+                crate::highlight::HighlightSelectionReport,
+            >]|
+             -> bool {
+                let (sp, sinfo) = &probed[si];
+                if sinfo.duration_sec <= 0.25 {
+                    return false;
+                }
+                if used_windows[si].is_empty() {
+                    return true;
+                }
+                let s_len = tentative_len.min(sinfo.duration_sec.max(0.5));
+                if hl_c[si].is_none() && sinfo.duration_sec > s_len * 2.0 {
+                    hl_c[si] = if wordless_montage {
+                        crate::highlight::select_best_clip_segment_with_face_weight(
+                            sp, s_len, 8, -0.35,
+                        )
+                        .ok()
+                    } else {
+                        crate::highlight::select_best_clip_segment(sp, s_len, 8, false).ok()
+                    };
+                }
+                let Some(hl) = hl_c[si].as_ref() else {
+                    return false;
+                };
+                let max_d = sinfo.duration_sec.max(0.5);
+                hl.windows.iter().any(|w| {
+                    let cs = w.start_sec.min((max_d - s_len).max(0.0));
+                    let ce = (cs + s_len).min(max_d);
+                    let time_ok = used_windows[si]
+                        .iter()
+                        .all(|&(us, ue)| ce + 0.25 <= us || cs >= ue + 0.25);
+                    let vis_ok = w.frame_sig.is_empty()
+                        || used_sigs[si].iter().all(|prev| {
+                            crate::highlight::shot_signature_distance(&w.frame_sig, prev) >= 16.0
+                        });
+                    time_ok && vis_ok
+                })
+            };
+            if !has_vis_cand(chosen_idx, &mut hl_cache) {
+                for alt in (chosen_idx + 1..probed.len()).chain(0..chosen_idx) {
+                    if has_vis_cand(alt, &mut hl_cache) {
+                        chosen_idx = alt;
+                        break;
+                    }
+                }
+            }
+        }
         let (ref p, ref info) = probed[chosen_idx];
         let is_still = info.duration_sec <= 0.25;
         let varied_len = (base_shot_len * PACE_WAVE[idx % PACE_WAVE.len()]).max(1.2);
@@ -672,10 +735,17 @@ pub fn director_auto_edit(
             let max_d = info.duration_sec.max(0.5);
             shot_len = shot_len.min(max_d);
             if hl_cache[chosen_idx].is_none() && info.duration_sec > shot_len * 2.0 {
-                hl_cache[chosen_idx] =
-                    crate::highlight::select_best_clip_segment(p, shot_len, 8, false).ok();
+                hl_cache[chosen_idx] = if wordless_montage {
+                    crate::highlight::select_best_clip_segment_with_face_weight(
+                        p, shot_len, 8, -0.35,
+                    )
+                    .ok()
+                } else {
+                    crate::highlight::select_best_clip_segment(p, shot_len, 8, false).ok()
+                };
             }
             let used = &used_windows[chosen_idx];
+            let prev_sigs = &used_sigs[chosen_idx];
             let min_sep = (max_d * 0.15).clamp(3.0, 18.0).min(max_d * 0.25);
             let is_distinct = |cand_s: f64, require_sep: bool| -> bool {
                 let cand_e = (cand_s + shot_len).min(max_d);
@@ -686,12 +756,23 @@ pub fn director_auto_edit(
                     no_overlap && far_enough
                 })
             };
+            let is_vis_distinct = |sig: &[u8]| -> bool {
+                sig.is_empty()
+                    || prev_sigs
+                        .iter()
+                        .all(|prev| crate::highlight::shot_signature_distance(sig, prev) >= 16.0)
+            };
 
-            let picked_start = if used.is_empty() {
+            let (picked_start, picked_sig) = if used.is_empty() {
                 hl_cache[chosen_idx]
                     .as_ref()
-                    .map(|hl| hl.best.start_sec.min((max_d - shot_len).max(0.0)))
-                    .unwrap_or(0.0)
+                    .map(|hl| {
+                        (
+                            hl.best.start_sec.min((max_d - shot_len).max(0.0)),
+                            hl.best.frame_sig.clone(),
+                        )
+                    })
+                    .unwrap_or((0.0, Vec::new()))
             } else {
                 let mut sorted_cands: Vec<&crate::highlight::HighlightWindow> = hl_cache
                     [chosen_idx]
@@ -702,14 +783,27 @@ pub fn director_auto_edit(
 
                 sorted_cands
                     .iter()
-                    .map(|w| w.start_sec.min((max_d - shot_len).max(0.0)))
-                    .find(|&cs| is_distinct(cs, true))
+                    .map(|w| (w.start_sec.min((max_d - shot_len).max(0.0)), &w.frame_sig))
+                    .find(|(cs, sig)| is_distinct(*cs, true) && is_vis_distinct(sig))
                     .or_else(|| {
                         sorted_cands
                             .iter()
-                            .map(|w| w.start_sec.min((max_d - shot_len).max(0.0)))
-                            .find(|&cs| is_distinct(cs, false))
+                            .map(|w| (w.start_sec.min((max_d - shot_len).max(0.0)), &w.frame_sig))
+                            .find(|(cs, sig)| is_distinct(*cs, false) && is_vis_distinct(sig))
                     })
+                    .or_else(|| {
+                        sorted_cands
+                            .iter()
+                            .map(|w| (w.start_sec.min((max_d - shot_len).max(0.0)), &w.frame_sig))
+                            .find(|(cs, _)| is_distinct(*cs, true))
+                    })
+                    .or_else(|| {
+                        sorted_cands
+                            .iter()
+                            .map(|w| (w.start_sec.min((max_d - shot_len).max(0.0)), &w.frame_sig))
+                            .find(|(cs, _)| is_distinct(*cs, false))
+                    })
+                    .map(|(cs, sig)| (cs, sig.clone()))
                     .or_else(|| {
                         let mut sorted_used = used.clone();
                         sorted_used.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -728,12 +822,15 @@ pub fn director_auto_edit(
                         {
                             best_gap = Some((g_cursor, max_d));
                         }
-                        best_gap.map(|(a, b)| a + (b - a - shot_len) * 0.35)
+                        best_gap.map(|(a, b)| (a + (b - a - shot_len) * 0.35, Vec::new()))
                     })
-                    .unwrap_or(0.0)
+                    .unwrap_or((0.0, Vec::new()))
             };
             let picked_end = (picked_start + shot_len).min(max_d);
             used_windows[chosen_idx].push((picked_start, picked_end));
+            if !picked_sig.is_empty() {
+                used_sigs[chosen_idx].push(picked_sig);
+            }
             (picked_start, picked_end)
         };
 
@@ -969,9 +1066,28 @@ pub fn director_auto_edit(
             }
         }
     } else if let Some(title) = opts.title.as_deref().filter(|s| !s.trim().is_empty()) {
+        let insp = project.inspect();
+        let first_cut = insp
+            .video_clips
+            .first()
+            .map(|c| c.timeline_end_sec)
+            .unwrap_or(total_dur);
+        let second_cut = insp
+            .video_clips
+            .get(1)
+            .map(|c| c.timeline_end_sec)
+            .unwrap_or(total_dur);
+        let title_start = 0.15;
+        let title_end = (if first_cut >= 2.0 {
+            first_cut - 0.08
+        } else {
+            second_cut - 0.08
+        })
+        .clamp(1.2, 4.2)
+        .min((total_dur - 0.8).max(1.2));
         let _ = project.add_vector_overlay(
-            0.40,
-            (4.2_f64).min(total_dur - 0.8).max(1.5),
+            title_start,
+            title_end,
             0.22,
             0.70,
             VectorOverlayKind::LowerThird {
