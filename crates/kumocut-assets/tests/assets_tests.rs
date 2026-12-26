@@ -777,3 +777,122 @@ fn synthesize_cinema_luts_generates_six_valid_17x17x17_cubes() {
         assert_eq!(triplet_lines, 17 * 17 * 17, "bad LUT row count in {name}");
     }
 }
+
+#[test]
+fn v207_asset_library_canonical_ids_dedup_lifecycle_and_export() {
+    use kumocut_assets::{
+        AssetLibrary, AssetLifecycleState, PlatformKind, extract_canonical_work_id,
+    };
+
+    // Explicitly verify all 3 user Douyin reference Work IDs across URL shapes
+    assert_eq!(
+        extract_canonical_work_id(
+            "https://www.douyin.com/user/MS4wLjABAAAAQfPiU0ly7ONS_lg0HXyvX7H2YlwC5qFJqXidR_oIgPKAhJ1iiszrW4H47IKUE9Aq?from_tab_name=main&vid=7706331588564503843"
+        ),
+        (
+            PlatformKind::Douyin,
+            "douyin:7706331588564503843".to_string()
+        )
+    );
+    assert_eq!(
+        extract_canonical_work_id(
+            "https://www.douyin.com/user/MS4wLjABAAAAvPyh13DykQDm_qf52h1vslUoW-GoRn0Sdi0mVNv6m9VWkZhq7ioNOZ91vxu6gf8l?modal_id=7652280260511272226"
+        ),
+        (
+            PlatformKind::Douyin,
+            "douyin:7652280260511272226".to_string()
+        )
+    );
+    assert_eq!(
+        extract_canonical_work_id("https://www.douyin.com/video/7718077859868232996"),
+        (
+            PlatformKind::Douyin,
+            "douyin:7718077859868232996".to_string()
+        )
+    );
+
+    // Bilibili & YouTube
+    assert_eq!(
+        extract_canonical_work_id("https://www.bilibili.com/video/BV13MNFz1EE6/?spm_id_from=333"),
+        (PlatformKind::Bilibili, "bilibili:BV13MNFz1EE6".to_string())
+    );
+    assert_eq!(
+        extract_canonical_work_id("https://www.youtube.com/watch?v=C0jOKDJtK9s&t=42s"),
+        (PlatformKind::YouTube, "youtube:C0jOKDJtK9s".to_string())
+    );
+    assert_eq!(
+        extract_canonical_work_id("https://youtu.be/C0jOKDJtK9s"),
+        (PlatformKind::YouTube, "youtube:C0jOKDJtK9s".to_string())
+    );
+    assert_eq!(
+        extract_canonical_work_id("https://www.youtube.com/shorts/C0jOKDJtK9s"),
+        (PlatformKind::YouTube, "youtube:C0jOKDJtK9s".to_string())
+    );
+
+    let dir = TempDir::new().unwrap();
+    let sample_file = dir.path().join("demo.bin");
+    fs::write(&sample_file, b"identical-content-payload").unwrap();
+    let sample_copy = dir.path().join("demo_copy.bin");
+    fs::write(&sample_copy, b"identical-content-payload").unwrap();
+
+    let mut lib = AssetLibrary::default();
+    let r1 = lib
+        .register_link(
+            "https://www.douyin.com/video/7652280260511272226",
+            Some("Las Vegas Mole People".to_string()),
+            Some(&sample_file),
+            vec!["docu".to_string()],
+            None,
+        )
+        .unwrap();
+    assert!(!r1.deduped);
+
+    // Duplicate via ?modal_id=... URL shape collapses to same canonical_work_id
+    let r2 = lib
+        .register_link(
+            "https://www.douyin.com/user/abc?modal_id=7652280260511272226",
+            None,
+            None,
+            vec!["las_vegas".to_string()],
+            None,
+        )
+        .unwrap();
+    assert!(r2.deduped);
+    assert_eq!(r2.match_reason.as_deref(), Some("canonical_work_id"));
+    assert_eq!(r2.entry_id, r1.entry_id);
+
+    // Duplicate via identical file SHA-256 collapses to same entry
+    let r3 = lib
+        .register_link(
+            "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+            None,
+            Some(&sample_copy),
+            vec![],
+            None,
+        )
+        .unwrap();
+    assert!(r3.deduped);
+    assert_eq!(r3.match_reason.as_deref(), Some("sha256"));
+    assert_eq!(r3.entry_id, r1.entry_id);
+
+    // Lifecycle transitions & versioning
+    assert_eq!(AssetLifecycleState::ALL.len(), 9);
+    lib.set_state(&r1.entry_id, AssetLifecycleState::Narrated)
+        .unwrap();
+    let v2 = lib
+        .record_version(&r1.entry_id, Some(&sample_file), Some("re-graded".into()))
+        .unwrap();
+    assert_eq!(v2, 2);
+
+    let csv = lib.export_csv();
+    assert!(csv.contains("douyin:7652280260511272226"));
+    assert!(csv.contains("narrated"));
+    let json = lib.export_json().unwrap();
+    assert!(json.contains("las_vegas"));
+
+    let lib_path = dir.path().join("library.json");
+    lib.save(&lib_path).unwrap();
+    let loaded = AssetLibrary::load(&lib_path).unwrap();
+    assert_eq!(loaded.entries.len(), 1);
+    assert_eq!(loaded.entries[0].versions.len(), 2);
+}

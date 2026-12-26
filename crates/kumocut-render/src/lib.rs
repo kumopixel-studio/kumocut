@@ -10,6 +10,7 @@ pub mod ingest;
 pub mod music_remix;
 pub mod preview;
 pub mod probe;
+pub mod providers;
 pub mod reframe;
 pub mod render;
 pub mod storyboard;
@@ -60,6 +61,10 @@ pub use music_remix::{
 };
 pub use preview::{ContactSheetOptions, ContactSheetResult, generate_contact_sheet};
 pub use probe::{MediaProbeInfo, probe_media};
+pub use providers::{
+    AccountAuthMode, AccountProfile, ModelProfile, ProviderConfig, ProviderKind,
+    ProviderProbeReport, ProviderRegistry, WorkflowPreset, probe_provider_account,
+};
 pub use reframe::{
     AutoReframeClipReport, AutoReframeReport, ReframeMode, SubjectSample, SubjectTrajectory,
     auto_reframe_project, auto_reframe_project_with_mode, find_face_subtitle_overlaps,

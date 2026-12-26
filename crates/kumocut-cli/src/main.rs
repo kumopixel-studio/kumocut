@@ -11,27 +11,28 @@ use serde_json::json;
 use tempfile::TempDir;
 
 use kumocut_assets::{
-    AssetCatalog, AssetQuery, AssetTier, AssetType, LicenseKind, SplitVariationsOptions,
-    analyze_wav, fetch_bigsoundbank_cc0_starter, install_pack_from_source, split_audio_variations,
-    synthesize_cinema_luts, synthesize_cinema_sfx, synthesize_starter_sfx,
+    AssetCatalog, AssetLibrary, AssetLifecycleState, AssetQuery, AssetTier, AssetType, LicenseKind,
+    PlatformKind, SplitVariationsOptions, analyze_wav, fetch_bigsoundbank_cc0_starter,
+    install_pack_from_source, split_audio_variations, synthesize_cinema_luts,
+    synthesize_cinema_sfx, synthesize_starter_sfx,
 };
 use kumocut_mcp::run_stdio_server;
 use kumocut_render::{
-    AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions,
-    DirectorAutoEditOptions, DirectorGenre, FfmpegWhisperBackend, IngestOptions, MockAsrBackend,
-    OpenAiWhisperHttpBackend, ReframeMode, RenderBackend, RenderOptions, TextEditOptions,
-    TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
-    analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
-    apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
-    auto_cut_into_project, auto_grade_project, auto_reframe_project,
+    AccountAuthMode, AccountProfile, AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode,
+    ContactSheetOptions, DirectorAutoEditOptions, DirectorGenre, FfmpegWhisperBackend,
+    IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend, ProviderRegistry, ReframeMode,
+    RenderBackend, RenderOptions, TextEditOptions, TranscriptImportBackend, VoiceSynthOptions,
+    WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
+    apply_text_edits, apply_transcript_to_project, audit_audio, audit_cut_continuity,
+    audit_documentary, auto_cut_into_project, auto_grade_project, auto_reframe_project,
     auto_reframe_project_with_mode, build_editable_transcript,
     build_editable_transcript_from_subtitles, detect_faces_in_clip, detect_scene_cuts,
     detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
     download_face_model, download_whisper_model, enhance_speech_file, ensure_ffmpeg,
     export_documentary_bundle, generate_contact_sheet, ingest_media, plan_documentary_gaps,
-    probe_clip_color_stats, probe_media, probe_subject_trajectory, remix_bgm_to_duration,
-    render_project, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
-    synthesize_voiceover, transcribe_media, whisper_model_path,
+    probe_clip_color_stats, probe_media, probe_provider_account, probe_subject_trajectory,
+    remix_bgm_to_duration, render_project, snap_range_to_cuts, snap_timeline_to_beats,
+    synth_narration_segment, synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -670,6 +671,16 @@ enum Commands {
     Docu {
         #[command(subcommand)]
         action: Box<DocuCommands>,
+    },
+    /// Asset link history & canonical Work ID / SHA-256 deduplication library.
+    Library {
+        #[command(subcommand)]
+        action: Box<LibraryCommands>,
+    },
+    /// Compliant 4-layer AI provider / account registry (env/keychain refs & CODEX_HOME only).
+    Provider {
+        #[command(subcommand)]
+        action: Box<ProviderCommands>,
     },
     /// Render a timeline project into an MP4 video via FFmpeg or GPU shader pipeline.
     Render(Box<RenderArgs>),
@@ -1943,6 +1954,8 @@ fn real_main() -> Result<()> {
         Commands::Transcript { action } => handle_transcript(json_mode, *action),
         Commands::Audio { action } => handle_audio(json_mode, *action),
         Commands::Docu { action } => handle_docu(json_mode, *action),
+        Commands::Library { action } => handle_library(json_mode, *action),
+        Commands::Provider { action } => handle_provider(json_mode, *action),
         Commands::Render(args) => handle_render(json_mode, *args),
         Commands::Mcp => run_stdio_server(),
     }
@@ -4777,6 +4790,251 @@ fn handle_docu(json_mode: bool, action: DocuCommands) -> Result<()> {
                 json_mode,
                 &report,
                 &format!("Exported documentary bundle to {}", report.out_dir),
+            )
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum LibraryCommands {
+    /// Register a source URL or local path with canonical Work ID + SHA-256 deduplication.
+    Register {
+        library: PathBuf,
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        local_path: Option<PathBuf>,
+        #[arg(long)]
+        tags: Option<String>,
+        #[arg(long)]
+        notes: Option<String>,
+    },
+    /// List library entries filtered by platform, lifecycle state, or search query.
+    List {
+        library: PathBuf,
+        #[arg(long)]
+        platform: Option<String>,
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+    },
+    /// Update an entry's 9-state lifecycle stage.
+    SetState {
+        library: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        state: String,
+    },
+    /// Export the library as CSV or JSON (zero secrets).
+    Export {
+        library: PathBuf,
+        #[arg(long, default_value = "json")]
+        format: String,
+        #[arg(long)]
+        out: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ProviderCommands {
+    /// List configured providers, accounts, models, and workflow presets.
+    List {
+        #[arg(long)]
+        registry: Option<PathBuf>,
+    },
+    /// Add or update an account profile (CODEX_HOME, serial official session, or env var reference).
+    AddAccount {
+        #[arg(long)]
+        registry: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        provider_id: String,
+        #[arg(long)]
+        label: String,
+        #[arg(long)]
+        mode: String,
+        #[arg(long)]
+        value: Option<String>,
+    },
+    /// Probe binary availability and credential reference readiness (never reads secrets).
+    Probe {
+        provider_id: String,
+        #[arg(long)]
+        account_id: Option<String>,
+        #[arg(long)]
+        registry: Option<PathBuf>,
+    },
+}
+
+#[inline(never)]
+fn handle_library(json_mode: bool, action: LibraryCommands) -> Result<()> {
+    match action {
+        LibraryCommands::Register {
+            library,
+            url,
+            title,
+            local_path,
+            tags,
+            notes,
+        } => {
+            let mut lib = AssetLibrary::load(&library)?;
+            let parsed_tags: Vec<String> = tags
+                .unwrap_or_default()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let rep = lib.register_link(&url, title, local_path.as_deref(), parsed_tags, notes)?;
+            lib.save(&library)?;
+            emit(
+                json_mode,
+                &rep,
+                &format!(
+                    "{} {} ({})",
+                    if rep.deduped { "Deduped" } else { "Registered" },
+                    rep.entry_id,
+                    rep.canonical_work_id
+                ),
+            )
+        }
+        LibraryCommands::List {
+            library,
+            platform,
+            state,
+            query,
+        } => {
+            let lib = AssetLibrary::load(&library)?;
+            let p_filter =
+                platform
+                    .as_deref()
+                    .and_then(|s| match s.to_ascii_lowercase().as_str() {
+                        "douyin" => Some(PlatformKind::Douyin),
+                        "bilibili" => Some(PlatformKind::Bilibili),
+                        "youtube" => Some(PlatformKind::YouTube),
+                        "local" => Some(PlatformKind::Local),
+                        "other" => Some(PlatformKind::Other),
+                        _ => None,
+                    });
+            let s_filter = match state.as_deref() {
+                Some(s) => Some(s.parse::<AssetLifecycleState>().map_err(|e| anyhow!(e))?),
+                None => None,
+            };
+            let hits = lib.list_filtered(p_filter, s_filter, query.as_deref());
+            emit(
+                json_mode,
+                &hits,
+                &format!("{} library entry(ies)", hits.len()),
+            )
+        }
+        LibraryCommands::SetState { library, id, state } => {
+            let mut lib = AssetLibrary::load(&library)?;
+            let st: AssetLifecycleState = state.parse().map_err(|e: String| anyhow!(e))?;
+            lib.set_state(&id, st)?;
+            lib.save(&library)?;
+            let payload = json!({ "id": id, "state": st.as_str() });
+            emit(json_mode, &payload, &format!("Set {id} -> {}", st.as_str()))
+        }
+        LibraryCommands::Export {
+            library,
+            format,
+            out,
+        } => {
+            let lib = AssetLibrary::load(&library)?;
+            let body = match format.to_ascii_lowercase().as_str() {
+                "csv" => lib.export_csv(),
+                _ => lib.export_json()?,
+            };
+            if let Some(parent) = out.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            fs::write(&out, body)?;
+            let payload = json!({ "exported": out.to_string_lossy(), "count": lib.entries.len(), "format": format });
+            emit(
+                json_mode,
+                &payload,
+                &format!(
+                    "Exported {} entry(ies) to {}",
+                    lib.entries.len(),
+                    out.display()
+                ),
+            )
+        }
+    }
+}
+
+#[inline(never)]
+fn handle_provider(json_mode: bool, action: ProviderCommands) -> Result<()> {
+    match action {
+        ProviderCommands::List { registry } => {
+            let reg = match registry {
+                Some(p) => ProviderRegistry::load_or_init(&p)?,
+                None => ProviderRegistry::default_builtin(),
+            };
+            emit(
+                json_mode,
+                &reg,
+                &format!(
+                    "{} providers, {} accounts, {} models, {} workflows",
+                    reg.providers.len(),
+                    reg.accounts.len(),
+                    reg.models.len(),
+                    reg.workflows.len()
+                ),
+            )
+        }
+        ProviderCommands::AddAccount {
+            registry,
+            id,
+            provider_id,
+            label,
+            mode,
+            value,
+        } => {
+            let mut reg = ProviderRegistry::load_or_init(&registry)?;
+            let auth_mode = match mode.to_ascii_lowercase().replace('-', "_").as_str() {
+                "codex_home" => AccountAuthMode::CodexHome {
+                    dir: value.ok_or_else(|| anyhow!("--value <dir> required for codex_home"))?,
+                },
+                "serial_official_session" | "serial" => AccountAuthMode::SerialOfficialSession,
+                "api_key_env" | "env" => AccountAuthMode::ApiKeyEnv {
+                    env_var: value
+                        .ok_or_else(|| anyhow!("--value <ENV_VAR> required for api_key_env"))?,
+                },
+                "local_no_auth" | "local" => AccountAuthMode::LocalNoAuth,
+                other => return Err(anyhow!("unsupported auth mode '{other}'")),
+            };
+            reg.upsert_account(AccountProfile {
+                id: id.clone(),
+                provider_id: provider_id.clone(),
+                label,
+                auth_mode,
+                enabled: true,
+            })?;
+            reg.save(&registry)?;
+            let payload = json!({ "account_id": id, "provider_id": provider_id });
+            emit(json_mode, &payload, &format!("Saved account {id}"))
+        }
+        ProviderCommands::Probe {
+            provider_id,
+            account_id,
+            registry,
+        } => {
+            let reg = match registry {
+                Some(p) => ProviderRegistry::load_or_init(&p)?,
+                None => ProviderRegistry::default_builtin(),
+            };
+            let rep = probe_provider_account(&reg, &provider_id, account_id.as_deref());
+            emit(
+                json_mode,
+                &rep,
+                &format!("{} -> {} ({})", rep.provider_id, rep.status, rep.detail),
             )
         }
     }

@@ -4281,3 +4281,47 @@ fn v206_docustudio_reverse_ducking_cache_audit_bundle_and_explore_vlog() {
     assert_eq!(g, DirectorGenre::ExploreVlog);
     assert_eq!(g.label_zh(), "探索纪实");
 }
+
+#[test]
+fn v207_provider_registry_four_layers_zero_secrets_and_probe() {
+    use kumocut_render::{
+        AccountAuthMode, AccountProfile, ProviderRegistry, probe_provider_account,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let reg_path = dir.path().join("providers.json");
+
+    let mut reg = ProviderRegistry::default_builtin();
+    assert!(reg.providers.len() >= 7);
+    assert!(!reg.accounts.is_empty());
+    assert!(!reg.models.is_empty());
+    assert!(!reg.workflows.is_empty());
+
+    let codex_dir = dir.path().join("codex_profile_a");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    reg.upsert_account(AccountProfile {
+        id: "acc_codex_a".to_string(),
+        provider_id: "codex".to_string(),
+        label: "Codex Profile A".to_string(),
+        auth_mode: AccountAuthMode::CodexHome {
+            dir: codex_dir.to_string_lossy().to_string(),
+        },
+        enabled: true,
+    })
+    .unwrap();
+    reg.save(&reg_path).unwrap();
+
+    let raw_json = std::fs::read_to_string(&reg_path).unwrap();
+    assert!(
+        !raw_json.contains("sk-"),
+        "registry must never store raw API keys"
+    );
+
+    let loaded = ProviderRegistry::load_or_init(&reg_path).unwrap();
+    assert_eq!(loaded.accounts.len(), reg.accounts.len());
+
+    let whisper_probe = probe_provider_account(&loaded, "local_whisper", None);
+    assert!(whisper_probe.binary_found, "ffmpeg should be on PATH");
+    assert!(whisper_probe.credential_ref_ready);
+    assert_eq!(whisper_probe.status, "ready");
+}

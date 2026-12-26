@@ -154,9 +154,13 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 75);
+    assert_eq!(tools.len(), 79);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"library_register_link"));
+    assert!(tool_names.contains(&"library_list"));
+    assert!(tool_names.contains(&"provider_list"));
+    assert!(tool_names.contains(&"provider_probe"));
     assert!(tool_names.contains(&"docu_plan_gaps"));
     assert!(tool_names.contains(&"docu_add_narration"));
     assert!(tool_names.contains(&"docu_synth_segment"));

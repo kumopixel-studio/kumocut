@@ -9,14 +9,15 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use kumocut_assets::{
-    AssetCatalog, AssetQuery, AssetTier, AssetType, SplitVariationsOptions, analyze_wav,
-    fetch_bigsoundbank_cc0_starter, install_pack_from_source, split_audio_variations,
-    synthesize_cinema_luts, synthesize_cinema_sfx,
+    AssetCatalog, AssetLibrary, AssetLifecycleState, AssetQuery, AssetTier, AssetType,
+    PlatformKind, SplitVariationsOptions, analyze_wav, fetch_bigsoundbank_cc0_starter,
+    install_pack_from_source, split_audio_variations, synthesize_cinema_luts,
+    synthesize_cinema_sfx,
 };
 use kumocut_render::{
     AnalyzeOptions, AsrBackend, AsrOptions, AutoCutMode, ContactSheetOptions,
     DirectorAutoEditOptions, DirectorGenre, FfmpegWhisperBackend, IngestOptions, MockAsrBackend,
-    OpenAiWhisperHttpBackend, RenderBackend, RenderOptions, TextEditOptions,
+    OpenAiWhisperHttpBackend, ProviderRegistry, RenderBackend, RenderOptions, TextEditOptions,
     TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
     apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
@@ -25,9 +26,9 @@ use kumocut_render::{
     detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
     download_face_model, download_whisper_model, enhance_speech_file, ensure_ffmpeg,
     export_documentary_bundle, generate_contact_sheet, ingest_media, plan_documentary_gaps,
-    probe_clip_color_stats, probe_media, probe_subject_trajectory, remix_bgm_to_duration,
-    render_project, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
-    synthesize_voiceover, transcribe_media, whisper_model_path,
+    probe_clip_color_stats, probe_media, probe_provider_account, probe_subject_trajectory,
+    remix_bgm_to_duration, render_project, snap_range_to_cuts, snap_timeline_to_beats,
+    synth_narration_segment, synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -2237,6 +2238,67 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             )?;
             Ok(serde_json::to_value(report)?)
         }
+        "library_register_link" => {
+            let lib_path = Path::new(req_str(args, "library")?);
+            let url = req_str(args, "url")?;
+            let title = opt_str(args, "title").map(ToString::to_string);
+            let local_path = opt_str(args, "local_path").map(PathBuf::from);
+            let notes = opt_str(args, "notes").map(ToString::to_string);
+            let tags: Vec<String> = args
+                .get("tags")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToString::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut lib = AssetLibrary::load(lib_path)?;
+            let rep = lib.register_link(url, title, local_path.as_deref(), tags, notes)?;
+            lib.save(lib_path)?;
+            Ok(serde_json::to_value(rep)?)
+        }
+        "library_list" => {
+            let lib_path = Path::new(req_str(args, "library")?);
+            let lib = AssetLibrary::load(lib_path)?;
+            let platform =
+                opt_str(args, "platform").and_then(|s| match s.to_ascii_lowercase().as_str() {
+                    "douyin" => Some(PlatformKind::Douyin),
+                    "bilibili" => Some(PlatformKind::Bilibili),
+                    "youtube" => Some(PlatformKind::YouTube),
+                    "local" => Some(PlatformKind::Local),
+                    "other" => Some(PlatformKind::Other),
+                    _ => None,
+                });
+            let state = match opt_str(args, "state") {
+                Some(s) => Some(s.parse::<AssetLifecycleState>().map_err(|e| anyhow!(e))?),
+                None => None,
+            };
+            let query = opt_str(args, "query");
+            let hits = lib.list_filtered(platform, state, query);
+            Ok(serde_json::to_value(hits)?)
+        }
+        "provider_list" => {
+            let reg = match opt_str(args, "registry") {
+                Some(p) => ProviderRegistry::load_or_init(Path::new(p))?,
+                None => ProviderRegistry::default_builtin(),
+            };
+            Ok(serde_json::to_value(reg)?)
+        }
+        "provider_probe" => {
+            let provider_id = req_str(args, "provider_id")?;
+            let account_id = opt_str(args, "account_id");
+            let reg = match opt_str(args, "registry") {
+                Some(p) => ProviderRegistry::load_or_init(Path::new(p))?,
+                None => ProviderRegistry::default_builtin(),
+            };
+            Ok(serde_json::to_value(probe_provider_account(
+                &reg,
+                provider_id,
+                account_id,
+            ))?)
+        }
         "asset_fetch_cc0_starter" => {
             let out_dir = Path::new(req_str(args, "dir")?);
             let catalog = opt_str(args, "catalog").map(PathBuf::from);
@@ -3501,6 +3563,59 @@ fn tool_definitions() -> Value {
                     "target_lufs": { "type": "number" }
                 },
                 "required": ["project", "out_dir"]
+            }
+        }),
+        json!({
+            "name": "library_register_link",
+            "description": "Register a Douyin/Bilibili/YouTube/local asset link with canonical Work ID and optional SHA-256 deduplication.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "library": { "type": "string" },
+                    "url": { "type": "string" },
+                    "title": { "type": "string" },
+                    "local_path": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } },
+                    "notes": { "type": "string" }
+                },
+                "required": ["library", "url"]
+            }
+        }),
+        json!({
+            "name": "library_list",
+            "description": "List asset library entries filtered by platform, 9-state lifecycle stage, or query.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "library": { "type": "string" },
+                    "platform": { "type": "string" },
+                    "state": { "type": "string" },
+                    "query": { "type": "string" }
+                },
+                "required": ["library"]
+            }
+        }),
+        json!({
+            "name": "provider_list",
+            "description": "List the compliant 4-layer provider/account/model/workflow registry (stores env/keychain refs and CODEX_HOME paths only, never secrets).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "registry": { "type": "string" }
+                }
+            }
+        }),
+        json!({
+            "name": "provider_probe",
+            "description": "Probe local binary availability and credential reference readiness without reading secret values or copying CLI tokens.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "provider_id": { "type": "string" },
+                    "account_id": { "type": "string" },
+                    "registry": { "type": "string" }
+                },
+                "required": ["provider_id"]
             }
         }),
         json!({
