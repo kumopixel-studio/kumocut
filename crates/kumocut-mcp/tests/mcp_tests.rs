@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 142);
+    assert_eq!(tools.len(), 144);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"audit_clip_framing"));
+    assert!(tool_names.contains(&"timeline_upgrade_closing_hero"));
     assert!(tool_names.contains(&"timeline_apply_focal_ken_burns"));
     assert!(tool_names.contains(&"audit_audio_continuity"));
     assert!(tool_names.contains(&"timeline_reposition_overlays_for_subject"));
@@ -1615,4 +1617,81 @@ fn v2126_mcp_focal_ken_burns_and_audio_continuity() {
     assert!(ac["clip_gain_jumps"].as_u64().unwrap() >= 1, "{ac}");
     assert!(ac["bgm_fade_issues"].as_u64().unwrap() >= 1, "{ac}");
     assert!(ac["continuity_score_0_100"].as_u64().unwrap() < 90, "{ac}");
+}
+
+#[test]
+fn mcp_v2130_framing_audit_and_closing_hero() {
+    let dir = TempDir::new().expect("tempdir");
+    let hero_mp4 = dir.path().join("hero.mp4");
+    let weak_mp4 = dir.path().join("weak.mp4");
+
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=24:duration=7.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&hero_mp4)
+            .status()
+            .expect("hero ffmpeg")
+            .success()
+    );
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x707070:size=640x360:rate=24:duration=3.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&weak_mp4)
+            .status()
+            .expect("weak ffmpeg")
+            .success()
+    );
+
+    let project_path = dir.path().join("v2130.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2130","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":hero_mp4.to_string_lossy(),"in_sec":0.0,"out_sec":2.5}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":weak_mp4.to_string_lossy(),"in_sec":0.0,"out_sec":2.5}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"audit_clip_framing","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_upgrade_closing_hero","arguments":{"project":proj,"min_hold_sec":1.8}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_upgrade_closing_hero","arguments":{"project":proj,"min_hold_sec":1.8}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"audit_clip_framing","arguments":{"project":proj}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(3) {
+        parse_tool_payload(r);
+    }
+    let fr_before = parse_tool_payload(&resps[3]);
+    assert_eq!(fr_before["weak_closing_shot"], true, "{fr_before}");
+    let ch1 = parse_tool_payload(&resps[4]);
+    assert_eq!(ch1["upgraded"], true, "{ch1}");
+    let ch2 = parse_tool_payload(&resps[5]);
+    assert_eq!(ch2["upgraded"], false, "{ch2}");
+    let fr_after = parse_tool_payload(&resps[6]);
+    assert_eq!(fr_after["weak_closing_shot"], false, "{fr_after}");
+    assert_eq!(fr_after["framing_score_0_100"], 100, "{fr_after}");
 }

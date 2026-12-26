@@ -2328,3 +2328,102 @@ fn v2126_cli_focal_ken_burns_and_audio_continuity() {
     assert!(ac["bgm_fade_issues"].as_u64().unwrap() >= 1, "{ac}");
     assert!(ac["continuity_score_0_100"].as_u64().unwrap() < 90, "{ac}");
 }
+
+#[test]
+fn cli_v2130_audit_framing_and_closing_hero() {
+    let dir = TempDir::new().expect("tempdir");
+    let hero_mp4 = dir.path().join("hero.mp4");
+    let weak_mp4 = dir.path().join("weak.mp4");
+
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=640x360:rate=24:duration=7.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&hero_mp4)
+            .status()
+            .expect("hero ffmpeg")
+            .success()
+    );
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x707070:size=640x360:rate=24:duration=3.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&weak_mp4)
+            .status()
+            .expect("weak ffmpeg")
+            .success()
+    );
+
+    let proj_path = dir.path().join("v2130_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2130_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &hero_mp4.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "2.5",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &weak_mp4.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "2.5",
+    ]);
+
+    let fr_before = run_cli_json(&["audit", "framing", &proj]);
+    assert_eq!(fr_before["weak_closing_shot"], true, "{fr_before}");
+    assert!(fr_before["framing_score_0_100"].as_u64().unwrap() < 100);
+
+    let ch1 = run_cli_json(&["timeline", "closing-hero", &proj, "--min-hold-sec", "1.8"]);
+    assert_eq!(ch1["upgraded"], true, "{ch1}");
+    let ch2 = run_cli_json(&["timeline", "closing-hero", &proj, "--min-hold-sec", "1.8"]);
+    assert_eq!(ch2["upgraded"], false, "{ch2}");
+    assert_eq!(ch2["reason"], "already_optimized", "{ch2}");
+
+    let fr_after = run_cli_json(&["audit", "framing", &proj]);
+    assert_eq!(fr_after["weak_closing_shot"], false, "{fr_after}");
+    assert_eq!(fr_after["framing_score_0_100"], 100, "{fr_after}");
+}
