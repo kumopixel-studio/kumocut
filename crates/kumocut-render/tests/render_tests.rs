@@ -5583,3 +5583,93 @@ fn v2032_dark_low_key_scene_cut_fallback_splits_short() {
         short_p.video_track.len()
     );
 }
+
+#[test]
+fn v2033_short_hook_title_and_holdover_cap() {
+    use kumocut_render::{
+        AsrSegment, AsrTranscript, ShortCandidate, build_short_project_from_candidate,
+        extract_viral_shorts,
+    };
+    use kumocut_timeline::VectorOverlayKind;
+
+    let dir = TempDir::new().unwrap();
+    let vid = dir.path().join("hook_test.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x181818:duration=6.0:size=640x360:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=6.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        vid.to_str().unwrap(),
+    ]);
+
+    let tr = AsrTranscript {
+        backend: "mock".into(),
+        language: Some("zh".into()),
+        duration_sec: 6.0,
+        segments: vec![
+            AsrSegment {
+                id: 0,
+                start_sec: 0.2,
+                end_sec: 4.2,
+                text: "這是你?".into(),
+                words: vec![],
+            },
+            AsrSegment {
+                id: 1,
+                start_sec: 4.5,
+                end_sec: 5.5,
+                text: "不".into(),
+                words: vec![],
+            },
+        ],
+    };
+
+    let rep = extract_viral_shorts(&vid, Some(&tr), 4.0, 6.0, 1).unwrap();
+    assert_eq!(rep.candidates[0].suggested_title, "這是你?");
+
+    let cand = ShortCandidate {
+        rank: 1,
+        start_sec: 0.0,
+        end_sec: 6.0,
+        duration_sec: 6.0,
+        hook_score: 0.35,
+        speech_density: 0.3,
+        energy_score: 0.7,
+        suggested_title: rep.candidates[0].suggested_title.clone(),
+        excerpt: "這是你? 不".into(),
+    };
+    let short_p = build_short_project_from_candidate("s_hook", &vid, &cand, Some(&tr)).unwrap();
+    let hook_headline = short_p
+        .vector_overlays
+        .iter()
+        .find_map(|v| match &v.kind {
+            VectorOverlayKind::HookTitleCard { headline, .. } => Some(headline.as_str()),
+            _ => None,
+        })
+        .expect("hook card");
+    assert_eq!(hook_headline, "這是你?");
+    let q_sub = short_p
+        .subtitle_track
+        .iter()
+        .find(|s| s.text == "這是你?")
+        .expect("question subtitle");
+    assert!(
+        q_sub.end_sec - q_sub.start_sec <= 2.5,
+        "expected holdover trimmed <= 2.5s, got {:.2}s",
+        q_sub.end_sec - q_sub.start_sec
+    );
+}

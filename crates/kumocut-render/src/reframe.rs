@@ -297,11 +297,20 @@ fn simplify_keyframes(samples: &[SubjectSample], is_x: bool, tol: f32) -> Vec<Ke
     for s in samples.iter().skip(1) {
         let v = val(s);
         if (v - last_v).abs() >= tol {
+            let is_snap = (v - last_v).abs() > 0.40;
+            if is_snap && s.time_sec - kfs.last().unwrap().time_sec > 0.06 {
+                kfs.push(Keyframe {
+                    time_sec: ((s.time_sec - 0.033) * 1000.0).round() / 1000.0,
+                    property: prop,
+                    value: last_v as f64,
+                    easing: EasingKind::Linear,
+                });
+            }
             kfs.push(Keyframe {
                 time_sec: s.time_sec,
                 property: prop,
                 value: v as f64,
-                easing: if (v - last_v).abs() > 0.40 {
+                easing: if is_snap {
                     EasingKind::Linear
                 } else {
                     EasingKind::EaseInOut
@@ -458,6 +467,7 @@ fn trajectory_from_faces(
         });
     }
 
+    apply_leading_and_bleed_guards(&mut raw_samples, in_sec);
     let keyframes_x = simplify_keyframes(&raw_samples, true, 0.06);
     let keyframes_y = simplify_keyframes(&raw_samples, false, 0.06);
     SubjectTrajectory {
@@ -468,6 +478,27 @@ fn trajectory_from_faces(
         samples: raw_samples,
         keyframes_x,
         keyframes_y,
+    }
+}
+
+fn apply_leading_and_bleed_guards(raw_samples: &mut [SubjectSample], in_sec: f64) {
+    if let Some(first_real) = raw_samples.iter().position(|s| s.confidence > 0.20)
+        && first_real > 0
+    {
+        let fx = raw_samples[first_real].crop_x;
+        let fy = raw_samples[first_real].crop_y;
+        for s in &mut raw_samples[..first_real] {
+            s.crop_x = fx;
+            s.crop_y = fy;
+        }
+    }
+    if in_sec > 0.05
+        && raw_samples.len() >= 3
+        && (raw_samples[0].crop_x - raw_samples[1].crop_x).abs() > 0.35
+        && (raw_samples[1].crop_x - raw_samples[2].crop_x).abs() < 0.25
+    {
+        raw_samples[0].crop_x = raw_samples[1].crop_x;
+        raw_samples[0].crop_y = raw_samples[1].crop_y;
     }
 }
 
@@ -632,5 +663,88 @@ pub fn auto_punch_in_project(
         punch_ins_applied,
         j_cuts_applied,
         punch_scale: scale,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2033_cut_boundary_bleed_guard_and_step_snap() {
+        // 1. Leading no-face backfill + cut-boundary frame-0 bleed guard
+        let mut leading = vec![
+            SubjectSample {
+                time_sec: 0.0,
+                crop_x: 0.0,
+                crop_y: 0.0,
+                confidence: 0.15,
+            },
+            SubjectSample {
+                time_sec: 0.333,
+                crop_x: -0.92,
+                crop_y: -0.18,
+                confidence: 0.88,
+            },
+            SubjectSample {
+                time_sec: 0.667,
+                crop_x: -0.90,
+                crop_y: -0.17,
+                confidence: 0.89,
+            },
+        ];
+        apply_leading_and_bleed_guards(&mut leading, 45.25);
+        assert!((leading[0].crop_x - (-0.92)).abs() < 1e-4);
+
+        let mut bleed = vec![
+            SubjectSample {
+                time_sec: 0.0,
+                crop_x: -0.039,
+                crop_y: -0.15,
+                confidence: 0.86,
+            },
+            SubjectSample {
+                time_sec: 0.333,
+                crop_x: -0.954,
+                crop_y: -0.16,
+                confidence: 0.91,
+            },
+            SubjectSample {
+                time_sec: 0.667,
+                crop_x: -0.88,
+                crop_y: -0.16,
+                confidence: 0.90,
+            },
+        ];
+        apply_leading_and_bleed_guards(&mut bleed, 45.25);
+        assert!((bleed[0].crop_x - (-0.954)).abs() < 1e-4);
+
+        // 2. Step-hold keyframe emitted 33ms before hard virtual multi-cam snap
+        let snap_samples = vec![
+            SubjectSample {
+                time_sec: 0.0,
+                crop_x: -0.63,
+                crop_y: 0.0,
+                confidence: 0.9,
+            },
+            SubjectSample {
+                time_sec: 4.333,
+                crop_x: -0.63,
+                crop_y: 0.0,
+                confidence: 0.9,
+            },
+            SubjectSample {
+                time_sec: 4.667,
+                crop_x: 0.03,
+                crop_y: 0.0,
+                confidence: 0.9,
+            },
+        ];
+        let kfs = simplify_keyframes(&snap_samples, true, 0.06);
+        assert_eq!(kfs.len(), 3);
+        assert!((kfs[1].time_sec - 4.634).abs() < 1e-3);
+        assert!((kfs[1].value - (-0.63)).abs() < 1e-3);
+        assert!((kfs[2].time_sec - 4.667).abs() < 1e-3);
+        assert!((kfs[2].value - 0.03).abs() < 1e-3);
     }
 }

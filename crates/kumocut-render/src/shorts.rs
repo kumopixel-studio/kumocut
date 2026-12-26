@@ -81,8 +81,28 @@ fn score_hook_text(text: &str) -> f64 {
 
 fn make_short_title(excerpt: &str, rank: usize) -> String {
     let trimmed = excerpt.trim().replace(['\r', '\n'], " ");
+    // Prefer a crisp dramatic hook clause ending in `?`/`？`/`!`/`！` (2..=14 non-ws chars).
+    let mut start_byte = 0_usize;
+    for (idx, ch) in trimmed.char_indices() {
+        if matches!(ch, '?' | '？' | '!' | '！') {
+            let end_byte = idx + ch.len_utf8();
+            let raw_seg = &trimmed[start_byte..idx];
+            let phrase_core = raw_seg
+                .split(['。', '，', ',', '.', '…', ' ', '\t'])
+                .next_back()
+                .unwrap_or(raw_seg)
+                .trim();
+            let candidate = format!("{phrase_core}{ch}");
+            let n_chars = candidate.chars().filter(|c| !c.is_whitespace()).count();
+            if (2..=14).contains(&n_chars) {
+                return candidate;
+            }
+            start_byte = end_byte;
+        }
+    }
+
     let first_clause = trimmed
-        .split(['。', '！', '？', '!', '?', '.', '，', ',', '…'])
+        .split(['。', '！', '？', '!', '?', '.', '，', ',', '…', ' ', '\t'])
         .map(str::trim)
         .find(|s| s.chars().filter(|c| !c.is_whitespace()).count() >= 2)
         .or(if trimmed.is_empty() {
@@ -110,10 +130,22 @@ pub fn try_auto_transcribe_for_shorts(
     model_name: &str,
     language: &str,
 ) -> Option<AsrTranscript> {
-    let mp = whisper_model_path(model_name);
-    if !mp.is_file() {
-        return None;
-    }
+    let trimmed_model = model_name.trim();
+    let (resolved_name, mp) =
+        if trimmed_model.is_empty() || trimmed_model.eq_ignore_ascii_case("auto") {
+            ["large-v3-turbo", "medium", "small", "base", "tiny"]
+                .into_iter()
+                .find_map(|name| {
+                    let p = whisper_model_path(name);
+                    p.is_file().then_some((name, p))
+                })?
+        } else {
+            let p = whisper_model_path(trimmed_model);
+            if !p.is_file() {
+                return None;
+            }
+            (trimmed_model, p)
+        };
     let backend = FfmpegWhisperBackend::new(mp, true);
     let opts = AsrOptions {
         language: if language.trim().is_empty() {
@@ -121,7 +153,7 @@ pub fn try_auto_transcribe_for_shorts(
         } else {
             Some(language.trim().to_string())
         },
-        model: Some(model_name.trim().to_string()),
+        model: Some(resolved_name.to_string()),
         word_timestamps: false,
         ..Default::default()
     };
@@ -430,7 +462,12 @@ pub fn build_short_project_from_candidate(
             let st = (seg.start_sec - candidate.start_sec).max(0.0);
             let en = (seg.end_sec - candidate.start_sec).min(candidate.duration_sec);
             if en > st + 0.25 {
-                for (ps, pe, ptxt) in split_turn_subtitles(st, en, seg.text.trim()) {
+                for (ps, mut pe, ptxt) in split_turn_subtitles(st, en, seg.text.trim()) {
+                    // Trim excessive Whisper silence holdover on short dramatic clauses.
+                    let n_chars = ptxt.chars().filter(|c| !c.is_whitespace()).count();
+                    if n_chars <= 8 && (pe - ps) > 2.6 {
+                        pe = ps + (n_chars as f64 * 0.38).clamp(1.35, 2.45);
+                    }
                     if pe > ps + 0.15 && !ptxt.is_empty() {
                         let _ = proj.add_subtitle(
                             round2(ps),
@@ -450,4 +487,20 @@ pub fn build_short_project_from_candidate(
 
     let _ = auto_reframe_project(&mut proj, 3.0, true);
     Ok(proj)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2033_make_short_title_prefers_hook_question_clause() {
+        assert_eq!(
+            make_short_title("别怕 你別擔心我了 這是你?不 那才是", 1),
+            "這是你?"
+        );
+        assert_eq!(make_short_title("那... 官李是誰? 别怕", 2), "官李是誰?");
+        assert_eq!(make_short_title("真相揭开了！", 3), "真相揭开了！");
+        assert_eq!(make_short_title("", 4), "高光切片 #4");
+    }
 }
