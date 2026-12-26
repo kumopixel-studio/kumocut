@@ -247,6 +247,89 @@ fn letterbox_rgb640(src: &[u8]) -> Vec<u8> {
     dst
 }
 
+/// Returns `true` for dead-black leader/tail slates (`mean_y < 7 && max_y < 28`) or
+/// dead-white blank frames (`mean_y > 248 && min_y > 235`), preserving dark scenes with highlights.
+pub(crate) fn is_blank_rgb_frame(rgb: &[u8]) -> bool {
+    let px = rgb.as_chunks::<3>().0;
+    if px.is_empty() {
+        return true;
+    }
+    let mut sum = 0.0_f64;
+    let mut min_y = 255.0_f64;
+    let mut max_y = 0.0_f64;
+    for &[r, g, b] in px {
+        let y = 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64;
+        sum += y;
+        if y < min_y {
+            min_y = y;
+        }
+        if y > max_y {
+            max_y = y;
+        }
+    }
+    let mean_y = sum / px.len() as f64;
+    (mean_y < 7.0 && max_y < 28.0) || (mean_y > 248.0 && min_y > 235.0)
+}
+
+/// Scans a media file in one lightweight FFmpeg pass to find the active `[start_sec, end_sec]`
+/// span excluding leading/trailing dead-black or dead-white blank slates.
+pub fn detect_active_non_blank_span(media: &Path) -> Result<Option<(f64, f64)>, RenderError> {
+    if !media.exists() {
+        return Ok(None);
+    }
+    ensure_ffmpeg()?;
+    let info = probe_media(media)?;
+    let dur = info.duration_sec.max(0.1);
+    let fps = if dur <= 20.0 {
+        2.0
+    } else if dur <= 90.0 {
+        1.0
+    } else {
+        0.5
+    };
+    let output = run_command(
+        "ffmpeg",
+        &[
+            "-v".to_string(),
+            "error".to_string(),
+            "-i".to_string(),
+            media.to_string_lossy().to_string(),
+            "-vf".to_string(),
+            format!("fps={fps:.2},scale=96:54"),
+            "-f".to_string(),
+            "rawvideo".to_string(),
+            "-pix_fmt".to_string(),
+            "rgb24".to_string(),
+            "-".to_string(),
+        ],
+    )?;
+    let frame_bytes = 96_usize * 54_usize * 3_usize;
+    let count = output.stdout.len() / frame_bytes;
+    if count == 0 {
+        return Ok(Some((0.0, dur)));
+    }
+    let mut first_active: Option<f64> = None;
+    let mut last_active: Option<f64> = None;
+    for i in 0..count {
+        let slice = &output.stdout[i * frame_bytes..(i + 1) * frame_bytes];
+        if !is_blank_rgb_frame(slice) {
+            let t = i as f64 / fps;
+            if first_active.is_none() {
+                first_active = Some(t);
+            }
+            last_active = Some(t);
+        }
+    }
+    let (Some(fa), Some(la)) = (first_active, last_active) else {
+        return Ok(None);
+    };
+    let step = 1.0 / fps;
+    if fa < 0.45 && la + step >= dur - 0.45 {
+        return Ok(Some((0.0, dur)));
+    }
+    Ok(Some((fa.max(0.0), (la + step).min(dur))))
+}
+
 /// Evaluates evenly spaced candidate windows using fast input-seeking (`-ss` before `-i`)
 /// and ranks them by Laplacian sharpness, contrast, midtone balance, inter-frame motion, and optional YuNet face bonus.
 pub fn select_best_clip_segment(
@@ -304,8 +387,19 @@ pub fn select_best_clip_segment_with_face_weight(
     }
 
     let n = max_windows.clamp(3, 8);
-    let min_start = (dur * 0.03).max(0.0);
-    let max_start = ((dur - eff_target) * 0.97).max(min_start);
+    let (act_s, act_e) = detect_active_non_blank_span(media)
+        .ok()
+        .flatten()
+        .unwrap_or((0.0, dur));
+    let (min_start, max_start) = if act_e - act_s >= eff_target + 0.15 {
+        let ms = act_s + ((act_e - act_s) * 0.02);
+        let mx = (act_e - eff_target).max(ms);
+        (ms, mx)
+    } else {
+        let ms = (dur * 0.03).max(0.0);
+        let mx = ((dur - eff_target) * 0.97).max(ms);
+        (ms, mx)
+    };
     let frame_bytes = HL_W * HL_H * 3;
 
     let mut entries: Vec<(HighlightWindow, Vec<u8>)> = Vec::with_capacity(n);
@@ -413,10 +507,13 @@ pub fn select_best_clip_segment_with_face_weight(
         let contrast_norm = (contrast / 80.0).min(1.0);
         let motion_norm = (motion / 24.0).min(1.0);
         let color_norm = (color_richness / 0.35).min(1.0);
-        let total =
+        let total = if is_blank_rgb_frame(f_rep) {
+            -1.0
+        } else {
             (sharp_norm * 0.40 + contrast_norm * 0.25 + motion_norm * 0.20 + color_norm * 0.15)
                 * exposure
-                * edge_penalty;
+                * edge_penalty
+        };
 
         let frame_sig = compute_rgb_grid_signature(f_rep, HL_W, HL_H);
         entries.push((

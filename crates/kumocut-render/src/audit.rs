@@ -1225,7 +1225,7 @@ pub fn audit_cut_continuity(
     })
 }
 
-fn weighted_text_units(s: &str) -> f64 {
+pub(crate) fn weighted_text_units(s: &str) -> f64 {
     s.chars()
         .map(|c| if c.is_ascii() { 0.55 } else { 1.0 })
         .sum()
@@ -3341,21 +3341,19 @@ pub fn audit_baked_text_collisions(
         let is_portrait_src = crate::probe::probe_media(path)
             .map(|info| info.height > info.width)
             .unwrap_or(false);
-        let (ts, te) = insp
-            .get(idx)
-            .map(|c| (c.timeline_start_sec, c.timeline_end_sec))
-            .unwrap_or((0.0, dur));
+        let ts = insp.get(idx).map(|c| c.timeline_start_sec).unwrap_or(0.0);
         let best_hit = clip_has_baked_text(path, clip.in_sec, clip.out_sec, n);
 
         if let Some((score, zone, source_sec)) = best_hit {
+            let hit_tl_sec =
+                ts + (source_sec - clip.in_sec).max(0.0) / clip.effective_speed().max(0.1);
             let sub_overlap = project
                 .subtitle_track
                 .iter()
-                .any(|s| s.end_sec > ts + 0.05 && s.start_sec < te - 0.05);
-            let vec_overlap = project
-                .vector_overlays
-                .iter()
-                .any(|v| v.end_sec > ts + 0.05 && v.start_sec < te - 0.05 && v.y >= 0.55);
+                .any(|s| s.end_sec >= hit_tl_sec - 0.65 && s.start_sec <= hit_tl_sec + 0.65);
+            let vec_overlap = project.vector_overlays.iter().any(|v| {
+                v.end_sec >= hit_tl_sec - 0.65 && v.start_sec <= hit_tl_sec + 0.65 && v.y >= 0.55
+            });
             let collides_with_overlay = sub_overlap || vec_overlap;
             if is_portrait_src && zone == "lower_center" && !collides_with_overlay {
                 continue;
@@ -3861,6 +3859,158 @@ pub fn audit_subtitle_hygiene(
         double_subtitle_count,
         unscrimmed_glare_count,
         hygiene_score_0_100,
+        issues,
+        suggestions,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlankFrameIssue {
+    pub clip_id: String,
+    pub code: String,
+    pub time_sec: f64,
+    pub source_sec: f64,
+    pub mean_luma: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlankFrameAuditReport {
+    pub clips_checked: usize,
+    pub dead_black_clips: usize,
+    pub blank_leader_clips: usize,
+    pub blank_tail_clips: usize,
+    pub blank_frame_score_0_100: u32,
+    pub issues: Vec<BlankFrameIssue>,
+    pub suggestions: Vec<String>,
+}
+
+/// Audits raw source frames across every non-still video clip (ignoring rendered `FadeIn`/`FadeOut`)
+/// for dead-black/dead-white clips, blank leaders, and blank tails.
+pub fn audit_blank_frames(project: &TimelineProject) -> Result<BlankFrameAuditReport, RenderError> {
+    let insp = project.inspect().video_clips;
+    let fracs = [0.06_f64, 0.25, 0.50, 0.75, 0.94];
+    let mut clips_checked = 0_usize;
+    let mut dead_black_clips = 0_usize;
+    let mut blank_leader_clips = 0_usize;
+    let mut blank_tail_clips = 0_usize;
+    let mut issues = Vec::new();
+    let mut suggestions = Vec::new();
+
+    let extract_rgb = |path: &Path, t: f64| -> Option<(Vec<u8>, f64)> {
+        let out = run_command(
+            "ffmpeg",
+            &[
+                "-v".to_string(),
+                "error".to_string(),
+                "-ss".to_string(),
+                format!("{t:.3}"),
+                "-i".to_string(),
+                path.to_string_lossy().to_string(),
+                "-frames:v".to_string(),
+                "1".to_string(),
+                "-vf".to_string(),
+                "scale=96:54".to_string(),
+                "-f".to_string(),
+                "rawvideo".to_string(),
+                "-pix_fmt".to_string(),
+                "rgb24".to_string(),
+                "-".to_string(),
+            ],
+        )
+        .ok()?;
+        let expected = 96_usize * 54_usize * 3_usize;
+        if out.stdout.len() < expected {
+            return None;
+        }
+        let rgb = out.stdout[..expected].to_vec();
+        let px = rgb.as_chunks::<3>().0;
+        let mean_y = px
+            .iter()
+            .map(|&[r, g, b]| 0.299 * r as f64 + 0.587 * g as f64 + 0.114 * b as f64)
+            .sum::<f64>()
+            / px.len().max(1) as f64;
+        Some((rgb, mean_y))
+    };
+
+    for (idx, clip) in project.video_track.iter().enumerate() {
+        let dur = clip.out_sec - clip.in_sec;
+        let path = Path::new(&clip.source);
+        if crate::render::is_still_image_path(&clip.source) || !path.exists() || dur < 0.4 {
+            continue;
+        }
+        clips_checked += 1;
+        let ts = insp.get(idx).map(|c| c.timeline_start_sec).unwrap_or(0.0);
+        let mut samples: Vec<(f64, bool, f64)> = Vec::with_capacity(5);
+        for f in fracs {
+            let src_t = (clip.in_sec + dur * f).clamp(clip.in_sec, (clip.out_sec - 0.03).max(0.0));
+            if let Some((rgb, mean_y)) = extract_rgb(path, src_t) {
+                samples.push((src_t, crate::highlight::is_blank_rgb_frame(&rgb), mean_y));
+            }
+        }
+        if samples.len() < 5 {
+            continue;
+        }
+        let blank_count = samples.iter().filter(|s| s.1).count();
+        let mid_all_blank = samples[1].1 && samples[2].1 && samples[3].1;
+        if blank_count >= 3 || mid_all_blank {
+            dead_black_clips += 1;
+            issues.push(BlankFrameIssue {
+                clip_id: clip.id.clone(),
+                code: "dead_black_clip".to_string(),
+                time_sec: round2(ts),
+                source_sec: round2(samples[2].0),
+                mean_luma: round2(samples[2].2),
+                message: format!(
+                    "Clip '{}' is mostly blank/dead-black ({blank_count}/5 frames, mean_y={:.1})",
+                    clip.id, samples[2].2
+                ),
+            });
+        } else if samples[0].1 {
+            blank_leader_clips += 1;
+            issues.push(BlankFrameIssue {
+                clip_id: clip.id.clone(),
+                code: "blank_leader".to_string(),
+                time_sec: round2(ts),
+                source_sec: round2(samples[0].0),
+                mean_luma: round2(samples[0].2),
+                message: format!(
+                    "Clip '{}' starts on a blank/dead-black leader at {:.2}s (mean_y={:.1})",
+                    clip.id, samples[0].0, samples[0].2
+                ),
+            });
+        } else if samples[4].1 {
+            blank_tail_clips += 1;
+            issues.push(BlankFrameIssue {
+                clip_id: clip.id.clone(),
+                code: "blank_tail".to_string(),
+                time_sec: round2(ts),
+                source_sec: round2(samples[4].0),
+                mean_luma: round2(samples[4].2),
+                message: format!(
+                    "Clip '{}' ends on a blank/dead-black tail at {:.2}s (mean_y={:.1})",
+                    clip.id, samples[4].0, samples[4].2
+                ),
+            });
+        }
+    }
+
+    let blank_frame_score_0_100 = 100u32.saturating_sub(
+        (dead_black_clips as u32) * 25 + ((blank_leader_clips + blank_tail_clips) as u32) * 15,
+    );
+    if blank_frame_score_0_100 < 100 {
+        suggestions.push(
+            "Run `timeline clean-blanks` to trim, relocate, or drop dead-black/blank-frame clips."
+                .to_string(),
+        );
+    }
+
+    Ok(BlankFrameAuditReport {
+        clips_checked,
+        dead_black_clips,
+        blank_leader_clips,
+        blank_tail_clips,
+        blank_frame_score_0_100,
         issues,
         suggestions,
     })

@@ -1027,7 +1027,16 @@ pub fn probe_media_visual_profile(media: &Path) -> Result<VisualProfileReport, R
     let h = info.height.unwrap_or(0);
     let dur = info.duration_sec.max(0.1);
     let bars = detect_framing_bars(media, 2.5_f64.min(dur))?;
-    let color = crate::audit::probe_clip_color_stats(media, 0.0, dur.min(4.0)).ok();
+    let (act_s, act_e) = crate::highlight::detect_active_non_blank_span(media)
+        .ok()
+        .flatten()
+        .unwrap_or((0.0, dur));
+    let color = crate::audit::probe_clip_color_stats(
+        media,
+        act_s,
+        (act_s + 4.0).min(act_e.max(act_s + 0.5)),
+    )
+    .ok();
     let hl = crate::highlight::select_best_clip_segment(media, dur.clamp(0.5, 2.0), 3, true).ok();
 
     let mean_luma = color.as_ref().map(|c| c.y_avg).unwrap_or(100.0);
@@ -7625,6 +7634,61 @@ pub fn heal_subtitle_hygiene(
         scrim_enabled = true;
     }
 
+    // Trim short LiveDialogue holdovers (<=4.5 units held >2.6s) and breathe fast lines (<=9.2 units/s)
+    project
+        .subtitle_track
+        .sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+    let tl_dur = project.total_duration_sec();
+    let sub_len = project.subtitle_track.len();
+    for i in 0..sub_len {
+        let stripped = project.subtitle_track[i].text.replace("**", "");
+        let units = crate::audit::weighted_text_units(&stripped);
+        let dur =
+            (project.subtitle_track[i].end_sec - project.subtitle_track[i].start_sec).max(0.01);
+        if project.subtitle_track[i].source == kumocut_timeline::SubtitleSource::LiveDialogue
+            && units <= 4.5
+            && dur > 2.6
+        {
+            project.subtitle_track[i].end_sec =
+                ((project.subtitle_track[i].start_sec + 2.4) * 100.0).round() / 100.0;
+        }
+    }
+    for i in 0..sub_len {
+        let stripped = project.subtitle_track[i].text.replace("**", "");
+        let units = crate::audit::weighted_text_units(&stripped);
+        let cur_s = project.subtitle_track[i].start_sec;
+        let cur_e = project.subtitle_track[i].end_sec;
+        let dur = (cur_e - cur_s).max(0.01);
+        if units / dur > 9.3 {
+            let needed = (units / 9.1).max(dur);
+            let next_start = project
+                .subtitle_track
+                .get(i + 1)
+                .map(|s| s.start_sec)
+                .unwrap_or(tl_dur);
+            let prev_end = if i > 0 {
+                project.subtitle_track[i - 1].end_sec
+            } else {
+                0.0
+            };
+            let max_end = (next_start - 0.04)
+                .min((tl_dur - 0.12).max(cur_e))
+                .max(cur_e);
+            let mut new_e = (cur_s + needed).min(max_end);
+            let mut new_s = cur_s;
+            if units / (new_e - new_s).max(0.01) > 9.2 {
+                let min_start = (prev_end + 0.04).max(0.0).min(cur_s);
+                new_s = (new_e - needed).max(min_start);
+            }
+            new_s = (new_s * 100.0).round() / 100.0;
+            new_e = (new_e * 100.0).round() / 100.0;
+            if new_e > new_s + 0.2 {
+                project.subtitle_track[i].start_sec = new_s;
+                project.subtitle_track[i].end_sec = new_e;
+            }
+        }
+    }
+
     let after_score_0_100 = crate::audit::audit_subtitle_hygiene(project)?.hygiene_score_0_100;
     Ok(SubtitleHygieneHealReport {
         subtitles_checked,
@@ -7634,5 +7698,217 @@ pub fn heal_subtitle_hygiene(
         scrim_enabled,
         before_score_0_100: before.hygiene_score_0_100,
         after_score_0_100,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlankFrameCleanItem {
+    pub clip_id: String,
+    pub action: String,
+    pub old_in_sec: f64,
+    pub old_out_sec: f64,
+    pub new_in_sec: Option<f64>,
+    pub new_out_sec: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BlankFrameCleanReport {
+    pub clips_scanned: usize,
+    pub clips_trimmed: usize,
+    pub clips_relocated: usize,
+    pub clips_removed: usize,
+    pub before_score_0_100: u32,
+    pub after_score_0_100: u32,
+    pub items: Vec<BlankFrameCleanItem>,
+}
+
+/// Idempotently trims, relocates, or removes clips sitting on dead-black/dead-white slates.
+pub fn clean_blank_frames(
+    project: &mut TimelineProject,
+) -> Result<BlankFrameCleanReport, RenderError> {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let before = crate::audit::audit_blank_frames(project)?;
+    if before.issues.is_empty() {
+        return Ok(BlankFrameCleanReport {
+            clips_scanned: before.clips_checked,
+            clips_trimmed: 0,
+            clips_relocated: 0,
+            clips_removed: 0,
+            before_score_0_100: before.blank_frame_score_0_100,
+            after_score_0_100: before.blank_frame_score_0_100,
+            items: Vec::new(),
+        });
+    }
+
+    let mut span_cache: HashMap<String, Option<(f64, f64)>> = HashMap::new();
+    let mut clips_trimmed = 0_usize;
+    let mut clips_relocated = 0_usize;
+    let mut clips_removed = 0_usize;
+    let mut items = Vec::new();
+    let mut to_remove: Vec<usize> = Vec::new();
+
+    for issue in &before.issues {
+        let Some(idx) = project
+            .video_track
+            .iter()
+            .position(|c| c.id == issue.clip_id)
+        else {
+            continue;
+        };
+        let src = project.video_track[idx].source.clone();
+        let old_in = project.video_track[idx].in_sec;
+        let old_out = project.video_track[idx].out_sec;
+        let dur = (old_out - old_in).max(0.1);
+        let active = *span_cache.entry(src.clone()).or_insert_with(|| {
+            crate::highlight::detect_active_non_blank_span(Path::new(&src))
+                .ok()
+                .flatten()
+        });
+        let other_windows: Vec<(f64, f64)> = project
+            .video_track
+            .iter()
+            .enumerate()
+            .filter(|(i, c)| *i != idx && !to_remove.contains(i) && c.source == src)
+            .map(|(_, c)| (c.in_sec, c.out_sec))
+            .collect();
+        let overlaps_other = |cs: f64, ce: f64| -> bool {
+            other_windows
+                .iter()
+                .any(|&(os, oe)| !(ce + 0.20 <= os || cs >= oe + 0.20))
+        };
+
+        let Some((raw_s, raw_e)) = active else {
+            if project.video_track.len().saturating_sub(to_remove.len()) > 1 {
+                to_remove.push(idx);
+                clips_removed += 1;
+                items.push(BlankFrameCleanItem {
+                    clip_id: issue.clip_id.clone(),
+                    action: "removed_dead_black_clip".to_string(),
+                    old_in_sec: r2(old_in),
+                    old_out_sec: r2(old_out),
+                    new_in_sec: None,
+                    new_out_sec: None,
+                });
+            }
+            continue;
+        };
+        let act_s = raw_s + 0.08;
+        let act_e = (raw_e - 0.08).max(act_s);
+
+        if issue.code == "blank_leader" || issue.code == "blank_tail" {
+            let shifted_in = if issue.code == "blank_leader" {
+                r2(act_s.max(old_in))
+            } else {
+                r2((act_e - dur).max(act_s))
+            };
+            let shifted_out = r2(shifted_in + dur);
+            if shifted_out <= act_e + 0.02 && !overlaps_other(shifted_in, shifted_out) {
+                project.video_track[idx].in_sec = shifted_in;
+                project.video_track[idx].out_sec = shifted_out;
+                clips_trimmed += 1;
+                items.push(BlankFrameCleanItem {
+                    clip_id: issue.clip_id.clone(),
+                    action: "trimmed_blank_edge".to_string(),
+                    old_in_sec: r2(old_in),
+                    old_out_sec: r2(old_out),
+                    new_in_sec: Some(shifted_in),
+                    new_out_sec: Some(shifted_out),
+                });
+            } else {
+                let trim_in = r2(old_in.max(act_s));
+                let trim_out = r2(old_out.min(act_e));
+                if trim_out - trim_in >= 0.75 {
+                    project.video_track[idx].in_sec = trim_in;
+                    project.video_track[idx].out_sec = trim_out;
+                    clips_trimmed += 1;
+                    items.push(BlankFrameCleanItem {
+                        clip_id: issue.clip_id.clone(),
+                        action: "trimmed_blank_edge".to_string(),
+                        old_in_sec: r2(old_in),
+                        old_out_sec: r2(old_out),
+                        new_in_sec: Some(trim_in),
+                        new_out_sec: Some(trim_out),
+                    });
+                } else if project.video_track.len().saturating_sub(to_remove.len()) > 1 {
+                    to_remove.push(idx);
+                    clips_removed += 1;
+                    items.push(BlankFrameCleanItem {
+                        clip_id: issue.clip_id.clone(),
+                        action: "removed_dead_black_clip".to_string(),
+                        old_in_sec: r2(old_in),
+                        old_out_sec: r2(old_out),
+                        new_in_sec: None,
+                        new_out_sec: None,
+                    });
+                }
+            }
+        } else {
+            let mut found: Option<(f64, f64)> = None;
+            for target_len in [dur, (dur * 0.75).max(1.0)] {
+                let mut cursor = act_s;
+                while cursor + target_len <= act_e + 0.02 {
+                    let cs = r2(cursor);
+                    let ce = r2((cursor + target_len).min(act_e));
+                    if ce - cs >= 0.75 && !overlaps_other(cs, ce) {
+                        found = Some((cs, ce));
+                        break;
+                    }
+                    cursor += 0.5;
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            if let Some((ns, ne)) = found {
+                project.video_track[idx].in_sec = ns;
+                project.video_track[idx].out_sec = ne;
+                clips_relocated += 1;
+                items.push(BlankFrameCleanItem {
+                    clip_id: issue.clip_id.clone(),
+                    action: "relocated_from_blank".to_string(),
+                    old_in_sec: r2(old_in),
+                    old_out_sec: r2(old_out),
+                    new_in_sec: Some(ns),
+                    new_out_sec: Some(ne),
+                });
+            } else if project.video_track.len().saturating_sub(to_remove.len()) > 1 {
+                to_remove.push(idx);
+                clips_removed += 1;
+                items.push(BlankFrameCleanItem {
+                    clip_id: issue.clip_id.clone(),
+                    action: "removed_dead_black_clip".to_string(),
+                    old_in_sec: r2(old_in),
+                    old_out_sec: r2(old_out),
+                    new_in_sec: None,
+                    new_out_sec: None,
+                });
+            }
+        }
+    }
+
+    if !to_remove.is_empty() {
+        to_remove.sort_unstable();
+        to_remove.dedup();
+        for idx in to_remove.into_iter().rev() {
+            if idx < project.video_track.len() {
+                project.video_track.remove(idx);
+            }
+        }
+        let max_tr_idx = project.video_track.len().saturating_sub(1);
+        project
+            .transitions
+            .retain(|t| t.after_clip_index < max_tr_idx);
+        crate::grade::clamp_tracks_to_timeline_duration(project);
+    }
+
+    let after_score_0_100 = crate::audit::audit_blank_frames(project)?.blank_frame_score_0_100;
+    Ok(BlankFrameCleanReport {
+        clips_scanned: before.clips_checked,
+        clips_trimmed,
+        clips_relocated,
+        clips_removed,
+        before_score_0_100: before.blank_frame_score_0_100,
+        after_score_0_100,
+        items,
     })
 }

@@ -660,6 +660,19 @@ pub fn director_auto_edit(
     let mut used_sigs: Vec<Vec<Vec<u8>>> = vec![Vec::new(); probed.len()];
     let mut hl_cache: Vec<Option<crate::highlight::HighlightSelectionReport>> =
         vec![None; probed.len()];
+    let active_spans: Vec<(f64, f64)> = probed
+        .iter()
+        .map(|(p, info)| {
+            if info.duration_sec <= 0.25 {
+                (0.0, info.duration_sec)
+            } else {
+                crate::highlight::detect_active_non_blank_span(p)
+                    .ok()
+                    .flatten()
+                    .unwrap_or((0.0, info.duration_sec))
+            }
+        })
+        .collect();
     let wordless_montage = vo_segments.is_empty()
         && matches!(opts.genre, DirectorGenre::HypeMontage | DirectorGenre::Tvc);
     let chronological_montage = wordless_montage && semantic_spans.is_empty() && probed.len() >= 3;
@@ -891,10 +904,11 @@ pub fn director_auto_edit(
                 if dur <= 0.25 {
                     return None;
                 }
+                let (act_s, act_e) = active_spans[si];
                 let mut used_s = used_windows[si].clone();
                 used_s.sort_by(|a, b| a.0.total_cmp(&b.0));
                 let mut best = 0.0_f64;
-                let mut cur = 0.0_f64;
+                let mut cur = act_s;
                 for &(us, ue) in &used_s {
                     let g = (us - 0.25 - cur).max(0.0);
                     if g > best {
@@ -902,7 +916,7 @@ pub fn director_auto_edit(
                     }
                     cur = cur.max(ue + 0.25);
                 }
-                let tail = (dur - cur).max(0.0);
+                let tail = (act_e - cur).max(0.0);
                 if tail > best {
                     best = tail;
                 }
@@ -1221,6 +1235,27 @@ pub fn director_auto_edit(
         }
         let (ref p, ref info) = probed[chosen_idx];
         let is_still = info.duration_sec <= 0.25;
+        if vo_segments.is_empty() && !is_still && project.video_track.len() >= 2 {
+            let any_unused_gap = (0..probed.len()).any(|si| {
+                let (as_, ae_) = active_spans[si];
+                if probed[si].1.duration_sec <= 0.25 {
+                    return false;
+                }
+                let mut us = used_windows[si].clone();
+                us.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut cur = as_;
+                for &(a, b) in &us {
+                    if a - 0.25 - cur >= 1.2 {
+                        return true;
+                    }
+                    cur = cur.max(b + 0.25);
+                }
+                ae_ - cur >= 1.2
+            });
+            if !any_unused_gap {
+                break;
+            }
+        }
         let mut varied_len = (base_shot_len * PACE_WAVE[idx % PACE_WAVE.len()]).max(1.2);
         if opts.genre == DirectorGenre::ShortDrama && vo_dur_opt.is_none() && idx == 0 {
             varied_len = varied_len.min(2.60);
@@ -1286,8 +1321,10 @@ pub fn director_auto_edit(
         let (in_s, out_s) = if is_still {
             (0.0, shot_len.max(1.0))
         } else {
-            let max_d = info.duration_sec.max(0.5);
-            shot_len = shot_len.min(max_d);
+            let (act_s, act_e) = active_spans[chosen_idx];
+            let max_d = act_e.max(act_s + 0.5).min(info.duration_sec.max(0.5));
+            let active_len = (max_d - act_s).max(0.5);
+            shot_len = shot_len.min(active_len);
             if hl_cache[chosen_idx].is_none() && info.duration_sec > shot_len * 2.0 {
                 hl_cache[chosen_idx] = if wordless_montage {
                     crate::highlight::select_best_clip_segment_with_face_weight(
@@ -1300,15 +1337,16 @@ pub fn director_auto_edit(
             }
             let used = &used_windows[chosen_idx];
             let prev_sigs = &used_sigs[chosen_idx];
-            let min_sep = (max_d * 0.15).clamp(3.0, 18.0).min(max_d * 0.25);
+            let min_sep = (active_len * 0.15).clamp(3.0, 18.0).min(active_len * 0.25);
             let is_distinct = |cand_s: f64, require_sep: bool| -> bool {
                 let cand_e = (cand_s + shot_len).min(max_d);
-                used.iter().all(|&(us, ue)| {
-                    let pad = if require_sep { 0.5 } else { 0.25 };
-                    let no_overlap = cand_e + pad <= us || cand_s >= ue + pad;
-                    let far_enough = !require_sep || (cand_s - us).abs() >= min_sep;
-                    no_overlap && far_enough
-                })
+                cand_s >= act_s - 0.01
+                    && used.iter().all(|&(us, ue)| {
+                        let pad = if require_sep { 0.5 } else { 0.25 };
+                        let no_overlap = cand_e + pad <= us || cand_s >= ue + pad;
+                        let far_enough = !require_sep || (cand_s - us).abs() >= min_sep;
+                        no_overlap && far_enough
+                    })
             };
             let is_vis_distinct = |sig: &[u8]| -> bool {
                 sig.is_empty()
@@ -1329,11 +1367,13 @@ pub fn director_auto_edit(
                     .as_ref()
                     .map(|hl| {
                         (
-                            hl.best.start_sec.min((max_d - shot_len).max(0.0)),
+                            hl.best
+                                .start_sec
+                                .clamp(act_s, (max_d - shot_len).max(act_s)),
                             hl.best.frame_sig.clone(),
                         )
                     })
-                    .unwrap_or((0.0, Vec::new()))
+                    .unwrap_or((act_s, Vec::new()))
             } else {
                 let mut sorted_cands: Vec<&crate::highlight::HighlightWindow> = hl_cache
                     [chosen_idx]
@@ -1344,30 +1384,55 @@ pub fn director_auto_edit(
 
                 sorted_cands
                     .iter()
-                    .map(|w| (w.start_sec.min((max_d - shot_len).max(0.0)), &w.frame_sig))
+                    .map(|w| {
+                        (
+                            w.start_sec.clamp(act_s, (max_d - shot_len).max(act_s)),
+                            &w.frame_sig,
+                        )
+                    })
                     .find(|(cs, sig)| is_distinct(*cs, true) && is_vis_distinct_global(sig))
                     .or_else(|| {
                         sorted_cands
                             .iter()
-                            .map(|w| (w.start_sec.min((max_d - shot_len).max(0.0)), &w.frame_sig))
+                            .map(|w| {
+                                (
+                                    w.start_sec.clamp(act_s, (max_d - shot_len).max(act_s)),
+                                    &w.frame_sig,
+                                )
+                            })
                             .find(|(cs, sig)| is_distinct(*cs, true) && is_vis_distinct(sig))
                     })
                     .or_else(|| {
                         sorted_cands
                             .iter()
-                            .map(|w| (w.start_sec.min((max_d - shot_len).max(0.0)), &w.frame_sig))
+                            .map(|w| {
+                                (
+                                    w.start_sec.clamp(act_s, (max_d - shot_len).max(act_s)),
+                                    &w.frame_sig,
+                                )
+                            })
                             .find(|(cs, sig)| is_distinct(*cs, false) && is_vis_distinct(sig))
                     })
                     .or_else(|| {
                         sorted_cands
                             .iter()
-                            .map(|w| (w.start_sec.min((max_d - shot_len).max(0.0)), &w.frame_sig))
+                            .map(|w| {
+                                (
+                                    w.start_sec.clamp(act_s, (max_d - shot_len).max(act_s)),
+                                    &w.frame_sig,
+                                )
+                            })
                             .find(|(cs, _)| is_distinct(*cs, true))
                     })
                     .or_else(|| {
                         sorted_cands
                             .iter()
-                            .map(|w| (w.start_sec.min((max_d - shot_len).max(0.0)), &w.frame_sig))
+                            .map(|w| {
+                                (
+                                    w.start_sec.clamp(act_s, (max_d - shot_len).max(act_s)),
+                                    &w.frame_sig,
+                                )
+                            })
                             .find(|(cs, _)| is_distinct(*cs, false))
                     })
                     .map(|(cs, sig)| (cs, sig.clone()))
@@ -1375,7 +1440,7 @@ pub fn director_auto_edit(
                         let mut sorted_used = used.clone();
                         sorted_used.sort_by(|a, b| a.0.total_cmp(&b.0));
                         let mut best_gap: Option<(f64, f64)> = None;
-                        let mut g_cursor = 0.0_f64;
+                        let mut g_cursor = act_s;
                         for &(us, ue) in &sorted_used {
                             if us - g_cursor >= shot_len
                                 && best_gap.is_none_or(|(ba, bb)| us - g_cursor > bb - ba)
@@ -1391,7 +1456,7 @@ pub fn director_auto_edit(
                         }
                         best_gap.map(|(a, b)| (a + (b - a - shot_len) * 0.35, Vec::new()))
                     })
-                    .unwrap_or((0.0, Vec::new()))
+                    .unwrap_or((act_s, Vec::new()))
             };
             let picked_end = (picked_start + shot_len).min(max_d);
             used_windows[chosen_idx].push((picked_start, picked_end));
@@ -2735,12 +2800,25 @@ pub fn director_master_finish(
             }
         }
         DirectorGenre::HypeMontage | DirectorGenre::Tvc => {
+            let saved_curve_track = project.video_track.clone();
+            let saved_curve_markers = project.markers.clone();
+            let pre_curve_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+                .map(|g| g.score_0_100)
+                .unwrap_or(100);
             let pr = crate::social::shape_pacing_curve(project, "accelerando")?;
-            pacing_clips_adjusted = pr.clips_adjusted;
-            if pacing_clips_adjusted > 0 {
-                steps_applied.push(format!(
-                    "shaped accelerando curve ({pacing_clips_adjusted} clip(s))"
-                ));
+            if pr.clips_adjusted > 0 {
+                let post_curve_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+                    .map(|g| g.score_0_100)
+                    .unwrap_or(pre_curve_gate);
+                if post_curve_gate >= pre_curve_gate {
+                    pacing_clips_adjusted = pr.clips_adjusted;
+                    steps_applied.push(format!(
+                        "shaped accelerando curve ({pacing_clips_adjusted} clip(s))"
+                    ));
+                } else {
+                    project.video_track = saved_curve_track;
+                    project.markers = saved_curve_markers;
+                }
             }
             let vr = crate::social::spot_vector_sfx(project, sfx_dir, None, 0.8)?;
             vector_sfx_added = vr.sfx_added;
@@ -2752,12 +2830,25 @@ pub fn director_master_finish(
             if climax_stings_added > 0 {
                 steps_applied.push(format!("injected {climax_stings_added} climax sting(s)"));
             }
+            let saved_ramp_track = project.video_track.clone();
+            let saved_ramp_markers = project.markers.clone();
+            let pre_ramp_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+                .map(|g| g.score_0_100)
+                .unwrap_or(100);
             let rr = crate::social::apply_choreographed_speed_ramps(project, genre, 3);
-            speed_ramps_applied = rr.ramps_applied;
-            if speed_ramps_applied > 0 {
-                steps_applied.push(format!(
-                    "applied {speed_ramps_applied} choreographed speed ramp(s)"
-                ));
+            if rr.ramps_applied > 0 {
+                let post_ramp_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+                    .map(|g| g.score_0_100)
+                    .unwrap_or(pre_ramp_gate);
+                if post_ramp_gate >= pre_ramp_gate {
+                    speed_ramps_applied = rr.ramps_applied;
+                    steps_applied.push(format!(
+                        "applied {speed_ramps_applied} choreographed speed ramp(s)"
+                    ));
+                } else {
+                    project.video_track = saved_ramp_track;
+                    project.markers = saved_ramp_markers;
+                }
             }
         }
         DirectorGenre::PodcastClip => {
@@ -2856,6 +2947,37 @@ pub fn director_master_finish(
         }
     }
 
+    // 3.22. Clean dead-black/dead-white blank slates before framing/color passes (gate-monotonic)
+    if !project.video_track.is_empty() {
+        let saved_track = project.video_track.clone();
+        let saved_tr = project.transitions.clone();
+        let saved_fx = project.effects.clone();
+        let pre_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+            .map(|g| g.score_0_100)
+            .unwrap_or(100);
+        if let Ok(bf) = crate::social::clean_blank_frames(project)
+            && (bf.clips_trimmed + bf.clips_relocated + bf.clips_removed) > 0
+        {
+            let post_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+                .map(|g| g.score_0_100)
+                .unwrap_or(pre_gate);
+            if post_gate >= pre_gate {
+                steps_applied.push(format!(
+                    "cleaned blank frames (trimmed={}, relocated={}, removed={}, {}->{})",
+                    bf.clips_trimmed,
+                    bf.clips_relocated,
+                    bf.clips_removed,
+                    bf.before_score_0_100,
+                    bf.after_score_0_100
+                ));
+            } else {
+                project.video_track = saved_track;
+                project.transitions = saved_tr;
+                project.effects = saved_fx;
+            }
+        }
+    }
+
     // 3.25. Upgrade weak/intruded closing shot gently (zero drift, story-locked, idempotent)
     if matches!(
         genre,
@@ -2864,6 +2986,7 @@ pub fn director_master_finish(
             | DirectorGenre::Documentary
             | DirectorGenre::Explainer
             | DirectorGenre::KnowledgeTalk
+            | DirectorGenre::HypeMontage
     ) && project.video_track.len() >= 2
         && let Ok(hero) = crate::social::upgrade_closing_hero_shot(project, 1.8)
         && hero.upgraded

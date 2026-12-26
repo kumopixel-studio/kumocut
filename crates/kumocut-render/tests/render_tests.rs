@@ -12099,3 +12099,173 @@ fn v2157_subtitle_hygiene_glare_scrim_and_portrait_baked_text() {
     assert!(!n_heal2.scrim_enabled);
     assert_eq!(n_heal2.after_score_0_100, 100);
 }
+
+#[test]
+fn v2161_blank_frames_audit_clean_active_span_and_t2s_breather() {
+    use kumocut_render::{
+        audit_blank_frames, clean_blank_frames, clean_chinese_asr_text,
+        detect_active_non_blank_span, heal_subtitle_hygiene, probe_media_visual_profile,
+    };
+    use kumocut_timeline::{SubtitlePosition, SubtitleSource, SubtitleStyle};
+
+    let dir = TempDir::new().unwrap();
+    let slate_clip = dir.path().join("leader_black_then_bright.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=black:size=320x180:rate=24:duration=3.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=320x180:rate=24:duration=3.0",
+                "-filter_complex",
+                "[0:v][1:v]concat=n=2:v=1:a=0[v]",
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&slate_clip)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // 1. Active non-blank span + visual-profile avoids misreading black leader as low_key_night
+    let span = detect_active_non_blank_span(&slate_clip).unwrap().unwrap();
+    assert!(span.0 >= 2.5 && span.1 >= 5.5, "unexpected span: {span:?}");
+    let vp = probe_media_visual_profile(&slate_clip).unwrap();
+    assert!(
+        vp.mean_luma >= 40.0,
+        "expected bright active span luma, got {vp:?}"
+    );
+    assert_ne!(vp.lighting_mood, "low_key_night", "{vp:?}");
+
+    // 2. Dead black clip audit & clean
+    let mut dproj = TimelineProject::new_with_preset("v2161_dead", ProjectPreset::Landscape16x9);
+    dproj
+        .add_video_clip(
+            slate_clip.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    dproj
+        .add_video_clip(
+            slate_clip.to_string_lossy().to_string(),
+            3.2,
+            5.8,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    let bad = audit_blank_frames(&dproj).unwrap();
+    assert_eq!(bad.dead_black_clips, 1, "{bad:?}");
+    assert_eq!(bad.blank_frame_score_0_100, 75, "{bad:?}");
+    let cl1 = clean_blank_frames(&mut dproj).unwrap();
+    assert_eq!(cl1.after_score_0_100, 100, "{cl1:?}");
+    let cl2 = clean_blank_frames(&mut dproj).unwrap();
+    assert_eq!(
+        cl2.clips_trimmed + cl2.clips_relocated + cl2.clips_removed,
+        0,
+        "{cl2:?}"
+    );
+
+    // 3. Blank leader clip trim/shift
+    let mut lproj = TimelineProject::new_with_preset("v2161_lead", ProjectPreset::Landscape16x9);
+    lproj
+        .add_video_clip(
+            slate_clip.to_string_lossy().to_string(),
+            2.0,
+            4.5,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    let lb = audit_blank_frames(&lproj).unwrap();
+    assert_eq!(lb.blank_leader_clips, 1, "{lb:?}");
+    assert_eq!(lb.blank_frame_score_0_100, 85, "{lb:?}");
+    let lc = clean_blank_frames(&mut lproj).unwrap();
+    assert_eq!(lc.after_score_0_100, 100, "{lc:?}");
+    assert!(
+        lproj.video_track[0].in_sec >= 2.9,
+        "{:?}",
+        lproj.video_track[0]
+    );
+
+    // 4. Expanded Traditional -> Simplified Whisper cleanup
+    assert_eq!(
+        clean_chinese_asr_text("醫生說你腿上的傷得癢幾天"),
+        "医生说你腿上的伤得痒几天"
+    );
+
+    // 5. Short holdover cap + reading-speed breather in heal_subtitle_hygiene
+    let mut sproj = TimelineProject::new_with_preset("v2161_subs", ProjectPreset::Landscape16x9);
+    sproj
+        .add_video_clip(
+            slate_clip.to_string_lossy().to_string(),
+            3.0,
+            6.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    sproj
+        .add_video_clip(
+            slate_clip.to_string_lossy().to_string(),
+            3.0,
+            6.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    sproj
+        .add_subtitle(
+            0.0,
+            4.2,
+            "行吧最好".to_string(),
+            SubtitleStyle::Punch,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    sproj.subtitle_track[0].source = SubtitleSource::LiveDialogue;
+    sproj
+        .add_subtitle(
+            4.3,
+            5.0,
+            "医生说你腿上的伤得痒几天".to_string(),
+            SubtitleStyle::Punch,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    sproj.subtitle_track[1].source = SubtitleSource::LiveDialogue;
+    let _ = heal_subtitle_hygiene(&mut sproj).unwrap();
+    let s0 = &sproj.subtitle_track[0];
+    let s1 = &sproj.subtitle_track[1];
+    assert!(
+        s0.end_sec - s0.start_sec <= 2.5,
+        "holdover not capped: {s0:?}"
+    );
+    let s1_cps = 11.0 / (s1.end_sec - s1.start_sec).max(0.01);
+    assert!(
+        s1_cps <= 9.5,
+        "expected cps <= 9.5, got {s1_cps:.2} ({s1:?})"
+    );
+}
