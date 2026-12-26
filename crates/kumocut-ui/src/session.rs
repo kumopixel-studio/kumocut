@@ -16,12 +16,13 @@ use kumocut_render::{
     AsrOptions, DirectorAutoEditOptions, DirectorGenre, HwEncoderInfo, ProviderRegistry,
     RenderBackend, RenderError, RenderOptions, RenderResult, TextEditOptions, ThumbnailLayout,
     TranscriptImportBackend, apply_genre_cinema_look, apply_text_edits,
-    apply_transcript_to_project, audit_cut_continuity, audit_documentary, auto_grade_project,
-    auto_punch_in_project, auto_reframe_project, build_editable_transcript_from_subtitles,
-    build_short_project_from_candidate, detect_available_hw_encoders, director_auto_edit,
-    director_polish, enhance_speech_file, evaluate_quality_gate, export_documentary_bundle,
-    export_multi_aspect, extract_viral_shorts, generate_project_proxies, plan_documentary_gaps,
-    probe_media, probe_provider_account, remix_bgm_to_duration, render_frame_rgba, render_project,
+    apply_transcript_to_project, audit_cut_continuity, audit_documentary, auto_fix_quality_gate,
+    auto_grade_project, auto_punch_in_project, auto_reframe_project,
+    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
+    detect_available_hw_encoders, director_auto_edit, director_polish, enhance_speech_file,
+    evaluate_quality_gate, export_documentary_bundle, export_multi_aspect, extract_viral_shorts,
+    generate_project_proxies, plan_documentary_gaps, probe_media, probe_provider_account,
+    remix_bgm_to_duration, render_frame_rgba, render_project,
     render_project_thumbnail_poster_with_layout, snap_timeline_to_beats, synth_narration_segment,
     transcribe_media, try_auto_transcribe_for_shorts,
 };
@@ -2742,6 +2743,44 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                             Ok(val) => json_response(200, &val),
                             Err(err) => json_response(
                                 500,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/audit/fix") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let apply_grade = v
+                            .get("apply_grade")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(true);
+                        let mut rep_opt = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                let r = auto_fix_quality_gate(project, apply_grade)
+                                    .map_err(|e| TimelineError::InvalidParam(e.to_string()))?;
+                                rep_opt = Some(r);
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match core.reload_metadata_only(true) {
+                                Ok(snapshot) => json_response(
+                                    200,
+                                    &serde_json::json!({
+                                        "ok": true,
+                                        "report": rep_opt,
+                                        "snapshot": snapshot
+                                    }),
+                                ),
+                                Err(err) => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
                                 &serde_json::json!({ "ok": false, "error": err.to_string() }),
                             ),
                         }

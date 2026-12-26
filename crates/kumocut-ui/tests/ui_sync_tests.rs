@@ -1378,3 +1378,104 @@ fn v2031_ui_quality_gate_and_cinema_look_routes() {
     let saved = load_project(&project_path).unwrap();
     assert!(saved.cinema.is_some());
 }
+
+#[test]
+fn v2035_ui_audit_fix_heals_subtitle_overlap_to_100() {
+    let dir = TempDir::new().unwrap();
+    let vid = dir.path().join("fix_ui.mp4");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=duration=5.0:size=1280x720:rate=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:duration=5.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-shortest",
+            "-y",
+            vid.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let project_path = dir.path().join("v2035.timeline.json");
+    let mut project = TimelineProject::new_with_preset("v2035_ui", ProjectPreset::Landscape16x9);
+    project
+        .add_video_clip(
+            vid.to_string_lossy().to_string(),
+            0.0,
+            2.4,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            vid.to_string_lossy().to_string(),
+            2.4,
+            4.8,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_subtitle(
+            0.5,
+            2.55,
+            "第一句",
+            kumocut_timeline::SubtitleStyle::Cinema,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    project
+        .add_subtitle(
+            2.50,
+            4.4,
+            "第二句",
+            kumocut_timeline::SubtitleStyle::Cinema,
+            kumocut_timeline::SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (gc1, grep1) = http_request(&base, "GET", "/audit/gate", None);
+    assert_eq!(gc1, 200, "initial GET /audit/gate failed: {grep1}");
+    assert!(
+        grep1["report"]["score_0_100"].as_u64().unwrap() < 100,
+        "expected <100 score on overlapping subtitles, got {grep1}"
+    );
+    assert_eq!(grep1["report"]["passed"], false);
+
+    let (fc, frep) = http_request(
+        &base,
+        "POST",
+        "/audit/fix",
+        Some(&json!({ "apply_grade": false }).to_string()),
+    );
+    assert_eq!(fc, 200, "POST /audit/fix failed: {frep}");
+    assert_eq!(frep["report"]["after_score"], 100);
+    assert_eq!(frep["report"]["passed_after"], true);
+
+    let (gc2, grep2) = http_request(&base, "GET", "/audit/gate", None);
+    assert_eq!(gc2, 200, "post-fix GET /audit/gate failed: {grep2}");
+    assert_eq!(grep2["report"]["score_0_100"], 100);
+    assert_eq!(grep2["report"]["passed"], true);
+}

@@ -1457,6 +1457,33 @@
         srow.textContent = `建议：${sug}`;
         els.healthPopover.appendChild(srow);
       }
+      if ((lastGate.warning_count || 0) > 0 || (lastGate.error_count || 0) > 0 || !lastGate.passed) {
+        const fixWrap = document.createElement("div");
+        fixWrap.style.padding = "6px 8px 4px";
+        const fixBtn = document.createElement("button");
+        fixBtn.id = "btn-audit-fix";
+        fixBtn.type = "button";
+        fixBtn.className = "btn btn-accent btn-sm btn-block";
+        fixBtn.textContent = "一键修复门禁告警（目标 100 分）";
+        fixBtn.addEventListener("click", async () => {
+          fixBtn.disabled = true;
+          fixBtn.textContent = "正在自动修复门禁告警…";
+          try {
+            const res = await rpc("audit_auto_fix", "POST", "/audit/fix", { apply_grade: true });
+            if (res?.snapshot) applySnapshot(res.snapshot, false);
+            await refreshHealthAudit();
+            renderHealthPopover();
+            const r = res?.report || {};
+            showToast(`门禁自动修复：${r.before_score ?? "-"}分 → ${r.after_score ?? "-"}分（修复 ${(r.fixes_applied || []).length} 项）`, "ok");
+          } catch (err) {
+            fixBtn.disabled = false;
+            fixBtn.textContent = "一键修复门禁告警（目标 100 分）";
+            showToast(`门禁自动修复失败：${err}`, "error");
+          }
+        });
+        fixWrap.appendChild(fixBtn);
+        els.healthPopover.appendChild(fixWrap);
+      }
     }
     const rep = lastAudit?.report;
     const items = [];
