@@ -13,12 +13,13 @@ use image::codecs::png::{CompressionType, FilterType, PngEncoder};
 use image::{ExtendedColorType, ImageEncoder, Rgba, RgbaImage};
 use kumocut_assets::{analyze_wav, synthesize_starter_sfx};
 use kumocut_render::{
-    AsrOptions, DirectorAutoEditOptions, DirectorGenre, RenderError, RenderOptions, RenderResult,
-    TextEditOptions, TranscriptImportBackend, apply_text_edits, apply_transcript_to_project,
-    audit_cut_continuity, auto_grade_project, auto_reframe_project,
-    build_editable_transcript_from_subtitles, director_auto_edit, director_polish,
-    enhance_speech_file, probe_media, remix_bgm_to_duration, render_frame_rgba, render_project,
-    snap_timeline_to_beats, transcribe_media,
+    AsrOptions, DirectorAutoEditOptions, DirectorGenre, ProviderRegistry, RenderError,
+    RenderOptions, RenderResult, TextEditOptions, TranscriptImportBackend, apply_text_edits,
+    apply_transcript_to_project, audit_cut_continuity, audit_documentary, auto_grade_project,
+    auto_reframe_project, build_editable_transcript_from_subtitles, director_auto_edit,
+    director_polish, enhance_speech_file, export_documentary_bundle, plan_documentary_gaps,
+    probe_media, probe_provider_account, remix_bgm_to_duration, render_frame_rgba, render_project,
+    snap_timeline_to_beats, synth_narration_segment, transcribe_media,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
@@ -1982,6 +1983,180 @@ impl SessionCore {
         Ok(serde_json::json!({ "report": report, "snapshot": snap }))
     }
 
+    fn docu_state_value(project: &TimelineProject) -> serde_json::Value {
+        let audit = audit_documentary(project);
+        serde_json::json!({
+            "docu_mode": project.docu_mode,
+            "docu_style": project.docu_style,
+            "original_duck_db": project.original_duck_db,
+            "protected_zones": project.protected_zones,
+            "narration_segments": project.narration_segments,
+            "audit": audit,
+        })
+    }
+
+    fn get_docu_state(&self) -> Result<serde_json::Value, UiError> {
+        let project = with_project_lock(&self.project_path, || load_project(&self.project_path))?;
+        Ok(Self::docu_state_value(&project))
+    }
+
+    fn run_docu_plan_gaps(
+        &self,
+        min_gap_sec: f64,
+        speech_pad_sec: f64,
+        reserve_ambient_ratio: f64,
+        emit_event: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let mut rep_opt = None;
+        let mut state_val = None;
+        update_project_locked(&self.project_path, "ui", |project| {
+            let rep =
+                plan_documentary_gaps(project, min_gap_sec, speech_pad_sec, reserve_ambient_ratio);
+            state_val = Some(Self::docu_state_value(project));
+            rep_opt = Some(rep);
+            Ok(())
+        })?;
+        let snap = self.reload_metadata_only(emit_event)?;
+        Ok(serde_json::json!({
+            "report": rep_opt,
+            "state": state_val,
+            "snapshot": snap
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_docu_update_narration(
+        &self,
+        id: &str,
+        start_sec: Option<f64>,
+        end_sec: Option<f64>,
+        text: Option<String>,
+        voice_name: Option<String>,
+        voice_rate: Option<String>,
+        evidence_note: Option<String>,
+        fact_checked: Option<bool>,
+        emit_event: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let mut state_val = None;
+        update_project_locked(&self.project_path, "ui", |project| {
+            project.update_narration_segment(
+                id,
+                start_sec,
+                end_sec,
+                text,
+                voice_name,
+                voice_rate,
+                evidence_note,
+                fact_checked,
+            )?;
+            state_val = Some(Self::docu_state_value(project));
+            Ok(())
+        })?;
+        let snap = self.reload_metadata_only(emit_event)?;
+        Ok(serde_json::json!({ "state": state_val, "snapshot": snap }))
+    }
+
+    fn run_docu_synth_segment(
+        &self,
+        seg_id: &str,
+        allow_offline_tts: bool,
+        emit_event: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let parent = self
+            .project_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let cache_dir = parent.join("narr_cache");
+        let mut rep_opt = None;
+        let mut state_val = None;
+        update_project_locked(&self.project_path, "ui", |project| {
+            let rep = synth_narration_segment(project, seg_id, &cache_dir, allow_offline_tts)
+                .map_err(|e| TimelineError::InvalidParam(e.to_string()))?;
+            state_val = Some(Self::docu_state_value(project));
+            rep_opt = Some(rep);
+            Ok(())
+        })?;
+        let snap = self.reload_metadata_only(emit_event)?;
+        Ok(serde_json::json!({
+            "report": rep_opt,
+            "state": state_val,
+            "snapshot": snap
+        }))
+    }
+
+    fn run_docu_lock_narration(
+        &self,
+        seg_id: &str,
+        locked: bool,
+        emit_event: bool,
+    ) -> Result<serde_json::Value, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let mut state_val = None;
+        update_project_locked(&self.project_path, "ui", |project| {
+            project.set_narration_locked(seg_id, locked)?;
+            state_val = Some(Self::docu_state_value(project));
+            Ok(())
+        })?;
+        let snap = self.reload_metadata_only(emit_event)?;
+        Ok(serde_json::json!({ "state": state_val, "snapshot": snap }))
+    }
+
+    fn get_docu_audit(&self) -> Result<serde_json::Value, UiError> {
+        let project = with_project_lock(&self.project_path, || load_project(&self.project_path))?;
+        Ok(serde_json::to_value(audit_documentary(&project))?)
+    }
+
+    fn run_docu_export_bundle(
+        &self,
+        out_dir: Option<PathBuf>,
+        crf: u8,
+        preset: String,
+        target_lufs: Option<f64>,
+    ) -> Result<serde_json::Value, UiError> {
+        let _op = self.op_mutex.lock().expect("op_mutex poisoned");
+        let project = with_project_lock(&self.project_path, || load_project(&self.project_path))?;
+        let dest = out_dir.unwrap_or_else(|| {
+            self.project_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .join("docu_bundle")
+        });
+        let rep = export_documentary_bundle(
+            &project,
+            &dest,
+            RenderOptions {
+                output_path: dest.join("final.mp4"),
+                crf,
+                preset,
+                font_name: None,
+                backend: kumocut_render::RenderBackend::Auto,
+                target_lufs,
+            },
+        )?;
+        Ok(serde_json::to_value(rep)?)
+    }
+
+    fn list_providers_with_probes(&self) -> serde_json::Value {
+        let reg = ProviderRegistry::default_builtin();
+        let probes: Vec<_> = reg
+            .providers
+            .iter()
+            .map(|p| probe_provider_account(&reg, &p.id, None))
+            .collect();
+        let ready_count = probes.iter().filter(|p| p.status == "ready").count();
+        serde_json::json!({
+            "providers": reg.providers,
+            "probes": probes,
+            "ready_count": ready_count,
+            "total_count": probes.len(),
+        })
+    }
+
     fn update_clip_props(
         &self,
         req: ClipPropsUpdate,
@@ -2552,6 +2727,133 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                 &serde_json::json!({ "ok": false, "error": err.to_string() }),
                             ),
                         }
+                    }
+                    (Method::Get, "/docu/state") => match core.get_docu_state() {
+                        Ok(val) => json_response(200, &val),
+                        Err(err) => json_response(
+                            500,
+                            &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                        ),
+                    },
+                    (Method::Post, "/docu/plan-gaps") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let min_gap = v.get("min_gap_sec").and_then(|x| x.as_f64()).unwrap_or(1.5);
+                        let pad = v
+                            .get("speech_pad_sec")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.25);
+                        let reserve = v
+                            .get("reserve_ambient_ratio")
+                            .and_then(|x| x.as_f64())
+                            .unwrap_or(0.28);
+                        match core.run_docu_plan_gaps(min_gap, pad, reserve, true) {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/docu/narration/update") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("");
+                        let start_sec = v.get("start_sec").and_then(|x| x.as_f64());
+                        let end_sec = v.get("end_sec").and_then(|x| x.as_f64());
+                        let text = v.get("text").and_then(|x| x.as_str()).map(String::from);
+                        let voice_name = v
+                            .get("voice_name")
+                            .and_then(|x| x.as_str())
+                            .map(String::from);
+                        let voice_rate = v
+                            .get("voice_rate")
+                            .and_then(|x| x.as_str())
+                            .map(String::from);
+                        let evidence_note = v
+                            .get("evidence_note")
+                            .and_then(|x| x.as_str())
+                            .map(String::from);
+                        let fact_checked = v.get("fact_checked").and_then(|x| x.as_bool());
+                        match core.run_docu_update_narration(
+                            id,
+                            start_sec,
+                            end_sec,
+                            text,
+                            voice_name,
+                            voice_rate,
+                            evidence_note,
+                            fact_checked,
+                            true,
+                        ) {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/docu/narration/synth") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let seg_id = v.get("seg_id").and_then(|x| x.as_str()).unwrap_or("");
+                        let allow_offline = v
+                            .get("allow_offline_tts")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(true);
+                        match core.run_docu_synth_segment(seg_id, allow_offline, true) {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/docu/narration/lock") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let seg_id = v.get("seg_id").and_then(|x| x.as_str()).unwrap_or("");
+                        let locked = v.get("locked").and_then(|x| x.as_bool()).unwrap_or(true);
+                        match core.run_docu_lock_narration(seg_id, locked, true) {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Get, "/docu/audit") => match core.get_docu_audit() {
+                        Ok(val) => json_response(200, &val),
+                        Err(err) => json_response(
+                            500,
+                            &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                        ),
+                    },
+                    (Method::Post, "/docu/export-bundle") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let out_dir = v
+                            .get("out_dir")
+                            .and_then(|x| x.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .map(PathBuf::from);
+                        let crf = v.get("crf").and_then(|x| x.as_u64()).unwrap_or(20) as u8;
+                        let preset = v
+                            .get("preset")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("veryfast")
+                            .to_string();
+                        let target_lufs = v.get("target_lufs").and_then(|x| x.as_f64());
+                        match core.run_docu_export_bundle(out_dir, crf, preset, target_lufs) {
+                            Ok(val) => json_response(200, &val),
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Get, "/providers") => {
+                        json_response(200, &core.list_providers_with_probes())
                     }
                     (Method::Get, "/transcript") => {
                         let min_pause = query_map

@@ -36,6 +36,7 @@
         <button id="btn-export" class="btn btn-sm btn-accent" title="导出 MP4 成片">导出 MP4</button>
       </div>
       <div class="sync-bar">
+        <span id="provider-status-pill" class="badge badge-prov" title="AI Provider 状态">providers: -</span>
         <span id="sync-actor-badge" class="badge badge-neutral">actor: -</span>
         <span id="sync-rev-badge" class="badge badge-rev">rev 0</span>
         <span id="sync-url-badge" class="badge badge-url" title="Local HTTP streaming & AI sync bridge">bridge: -</span>
@@ -51,6 +52,7 @@
       <aside class="left-pane">
         <div class="tab-bar">
           <button class="tab-btn active" data-tab="director">AI 导演</button>
+          <button class="tab-btn" data-tab="docu">纪录片</button>
           <button class="tab-btn" data-tab="transcript">文字剪辑</button>
           <button class="tab-btn" data-tab="library">素材库</button>
           <button class="tab-btn" data-tab="pack">包装</button>
@@ -58,7 +60,7 @@
         </div>
 
         <div id="tab-director" class="tab-body active">
-          <div class="section-label">选择剪辑品类（9 大 AI 模板）</div>
+          <div class="section-label">选择剪辑品类（10 大 AI 模板）</div>
           <div class="genre-grid" id="genre-grid">
             <button type="button" class="genre-card active" data-genre="explainer">深度解说</button>
             <button type="button" class="genre-card" data-genre="tvc">品牌广告</button>
@@ -69,6 +71,7 @@
             <button type="button" class="genre-card" data-genre="podcast_clip">播客切片</button>
             <button type="button" class="genre-card" data-genre="documentary">人文纪录</button>
             <button type="button" class="genre-card" data-genre="knowledge_talk">知识口播</button>
+            <button type="button" class="genre-card" data-genre="explore_vlog">探索纪实</button>
           </div>
           <div class="stack-form">
             <textarea id="dir-voice-text" rows="3" placeholder="输入旁白文案（留空则仅按当前素材自动编排）…"></textarea>
@@ -104,6 +107,17 @@
             </div>
             <button id="btn-dir-remix" type="button" class="chip-btn btn-primary-outline btn-block">BGM 自动重混（匹配片长收尾）</button>
           </div>
+        </div>
+
+        <div id="tab-docu" class="tab-body">
+          <div id="docu-status" class="docu-status-box muted mono">加载纪录片状态中…</div>
+          <div class="docu-actions-row">
+            <button id="btn-docu-plan" type="button" class="btn btn-sm">规划留白空档</button>
+            <button id="btn-docu-audit" type="button" class="btn btn-sm">纪实体检</button>
+          </div>
+          <button id="btn-docu-bundle" type="button" class="btn btn-accent btn-sm btn-block">导出纪录片成片包 (MP4+双SRT+分轨)</button>
+          <div class="section-label">分段旁白与证据核查</div>
+          <div id="docu-segments" class="docu-segments-list"></div>
         </div>
 
         <div id="tab-transcript" class="tab-body">
@@ -214,6 +228,7 @@
           <span class="mode-group">
             <button id="mode-live" class="pill-btn active" title="HTML5 原生 60fps 有声播放">60fps 实时有声</button>
             <button id="mode-gpu" class="pill-btn" title="wgpu 着色器精确单帧预览">GPU 单帧精确</button>
+            <button id="btn-ab-toggle" class="pill-btn ab-toggle" title="快速对比原片现场声画 (A) 与旁白成片 (B)">成片 (B)</button>
           </span>
           <span id="player-status" class="muted mono">准备就绪</span>
         </div>

@@ -1,8 +1,8 @@
 # kumocut
 
-**AI-Native video editor & AI Director engine written in Rust** — CLI, **60-tool MCP server**, declarative Timeline IR, `wgpu` + WGSL GPU shader engine, `cosmic-text` + `tiny-skia` vector graphics, **9-genre AI Director**, dynamic subject-tracking `auto-reframe`, low-key-preserving `auto-grade`, dual-mode **Tauri v2 desktop + `--web` AI Studio**, and a license-aware CC0 asset hub.
+**AI-Native video editor & AI Director engine written in Rust (`v2.0.8`)** — CLI, **79-tool MCP server**, declarative Timeline IR, `wgpu` + WGSL GPU shader engine, `cosmic-text` + `tiny-skia` vector graphics, **10-genre AI Director**, pure-Rust **YuNet neural face/landmark `auto-reframe`**, **Descript-style text-based editing**, broadcast vocal DSP & **bar-aligned BGM auto-remix**, **DocuStudio documentary core** (protected zones, reverse ducking, hash-cached narration, 6-file delivery bundle), **canonical link dedup library**, **compliant 4-layer provider registry**, dual-mode **Tauri v2 desktop + `--web` cinema workstation**, and a license-aware CC0 asset hub.
 
-> **中文简介**：`kumocut` 是一款用 Rust 编写、专为 AI Agent 原生设计的开源视频剪辑与导演引擎（对标 `ego-browser` 为 AI 设计浏览器的理念）。在 `v2.0` 中，它提供 **60 个 MCP 工具**、**9 大 AI 导演预设品类**（实战验证 **10 类成片**）、`auto-reframe` 横转竖滑动窗口主体追焦、`auto-grade` 暗调保影自动调色、`20ms` 瞬态 / BPM / 小节 / 乐句 / 段落节拍分析与 `snap-beats` 卡点吸附、`KaraokePop` 逐词高亮字幕、分屏 / 边框画中画 / 动态 `BarChart` / 原生 FFmpeg `AudioVisualizer` 频谱、**18 种 GPU 转场与 18 种特效**、**10 种矢量包装组件**、`edge-tts` + SAPI 配音与 `MainDialogue` 真侧链闪避，以及支持浏览器直连的 **`kumocut-ui --web` AI 剪辑工作台**。
+> **中文简介**：`kumocut` 是一款用 Rust 编写、专为 AI Agent 原生设计的开源视频剪辑与导演引擎。在 `v2.0.8` 中，它提供 **79 个 MCP 工具**、**10 大 AI 导演预设品类**（新增 `explore_vlog` 探索纪实）、**15 种矢量包装组件**（新增 `CalloutPointer`、`HighlightBox`、`ProgressTracker`、`HookTitleCard`、`LocationStamp`）、**6 套原创 CC0 17×17×17 `.cube` 3D LUT**、纯 Rust `tract-onnx` + MIT YuNet 神经人脸追踪与活跃说话人切镜、Descript 风格词级文字剪辑（口癖/气口修剪与 Paper Edit）、广播级人声精修（`PodcastStudio` / `VoiceIsolation` / `BroadcastWarm`）+ `rubberband` 保调变速 + 小节级 BGM 自动重混、**DocuStudio 纪录片引擎**（原片保留模式、无环反向闪避、单段 SHA-256 哈希缓存配音、证据核查锁、6 文件成片包导出）、跨平台链接去重库（Douyin / Bilibili / YouTube），以及合规的 **4 层 Provider 注册表** 和 6 标签影院级 **`kumocut-ui --web`** 工作台。
 
 ---
 
@@ -20,28 +20,31 @@
 - **`kumocut-ui`**: Dual-mode **Tauri v2 desktop app + `--web` / `--headless` browser AI Studio** (`tiny_http` serving bundled `ui/{index.html, app.js, styles.css}` with zero `/api` prefix): 4-tab workspace featuring **AI 导演** (9 genre cards + smart assistants), live **Health Badge** popover with jump-to-warning, **LUFS** target selector, **`A0 配音/环境`** track with `VP` pill, and full clip **Inspector**.
 - **`kumocut-cli`**: `kumocut` binary with `--json` output across all commands and an 8 MB main-thread stack runner on Windows.
 
-## Capabilities Snapshot (`v2.0`)
+## Capabilities Snapshot (`v2.0.8`)
 
 | Layer | Built-in Support |
 | --- | --- |
-| **AI Director Genres (9 Presets)** | `explainer`, `tvc`, `short-drama`, `vlog`, `compare`, `hype-montage`, `podcast-clip`, `documentary`, `knowledge-talk` |
-| **MCP Tools** | **60** JSON-RPC 2.0 tools over stdio |
-| **Transitions / VFX** | **18** GPU transitions · **18** effects (incl. `LightSweep`, `FilmHalation`, `RgbGlitch`, `CameraImpact`, `ColorPulse`) |
-| **Vector Graphics** | **10** `cosmic-text` + `tiny-skia` kinds (incl. `ChapterBar`, `CompareLabel`, `QuoteCard`, animated `BarChart`) |
-| **Captions & Audio** | **7** subtitle animations (incl. `KaraokePop`, CJK auto-wrap) · `edge-tts` / SAPI VO · `voice_polish` · `MainDialogue` sidechain ducking · `AudioVisualizer` (`Waveform` / `SpectrumBars`) |
-| **Smart Editing** | `auto-reframe` (16:9→9:16 sliding-window tracking), `auto-grade` (low-key preserving `signalstats`), `snap-beats` (20ms onset / BPM / bar / phrase / section), `add-split-screen`, bordered PiP |
-| **Studio UI** | Native Tauri v2 desktop & `kumocut-ui --web` browser studio with live undo/redo, markers, Range media streaming (`206`), waveforms, thumbnails, and `audit cut` health popover |
+| **AI Director Genres (10 Presets)** | `explainer`, `tvc`, `short-drama`, `vlog`, `compare`, `hype-montage`, `podcast-clip`, `documentary`, `knowledge-talk`, `explore-vlog` |
+| **MCP Tools** | **79** JSON-RPC 2.0 tools over stdio |
+| **Transitions / VFX / LUTs** | **18** GPU transitions · **18** effects · **6** procedural CC0 `17x17x17` `.cube` 3D LUTs (`kodak_2383_warm`, `fuji_eterna_soft`, `teal_orange_blockbuster`, `tokyo_cyber_night`, `apple_clean_tech`, `bleach_bypass_drama`) |
+| **Vector Graphics** | **15** `cosmic-text` + `tiny-skia` kinds (incl. `CalloutPointer`, `HighlightBox`, `ProgressTracker`, `HookTitleCard`, `LocationStamp`, `BarChart`, `QuoteCard`, `ChapterBar`, `CompareLabel`) |
+| **Neural & Text Editing** | Pure-Rust `tract-onnx` + MIT YuNet (`face_detection_yunet_2023mar.onnx`) active-speaker tracking · Descript-style word-timed filler/pause trimming & Paper Edit · `edge-tts` WordBoundary + FFmpeg 9.1 Whisper JSONL |
+| **Studio Audio** | `VoicePolishPreset::{Standard, PodcastStudio, VoiceIsolation, BroadcastWarm}` · `rubberband` pitch-safe speed · pink-filtered `room_tone_db` · bar-aligned `remix-bgm` · acyclic reverse ducking (`original_duck_db`) |
+| **DocuStudio Core** | `PreserveOriginal` / `HighlightRecut` modes · `ProtectedZone` · dual-track ivory/champagne-amber ASS subtitles · SHA-256 hash-cached single-segment narration · lock & fact-check audit · 6-file bundle (`final.mp4`, dual/combined SRT, `script.txt`, `narration_stem.wav`) |
+| **Library & Providers** | Canonical Work ID (Douyin/Bilibili/YouTube) + SHA-256 link dedup · 9-state lifecycle · CSV/JSON export · compliant 4-layer Provider/Account registry (env/keychain refs & `CODEX_HOME` only — zero secret copying/rotation) |
+| **Cinema Studio UI** | Native Tauri v2 desktop & `kumocut-ui --web` 6-tab workstation (`AI 导演`, `纪录片`, `文字剪辑`, `素材库`, `包装`, `协作`) with A-B preview toggle, protected-zone bands, narration editor & Provider status pill |
 
-## Verified Release Evolution (`v1.1` → `v2.0`)
+## Verified Release Evolution (`v1.1` → `v2.0.8`)
 
-Every milestone was dogfooded on real footage and self-reviewed end-to-end with audio + frames:
-
-- **`v1.1` (`793a6c5`)** — Multi-platform style study (`market_editing_atlas`), `KaraokePop`, bar/phrase/section beat analysis, `snap-beats`, `ChapterBar` / `CompareLabel` / `QuoteCard`.
-- **`v1.2` (`d512a8b`)** — Dynamic `CropX`/`CropY` keyframes, sliding-window `auto-reframe`, low-key-preserving `auto-grade`. Verified on raw 16:9 two-shot footage converted to 9:16 with zero manual crop/brightness (`cuts=8`, **0 audit warnings**).
-- **`v1.3` (`bab111e`)** — Bordered PiP, `add-split-screen`, animated `BarChart`, native FFmpeg `AudioVisualizer`, `RgbGlitch` / `CameraImpact` / `ColorPulse`. Verified on a 16:9 rocket comparison film & a beat-snapped hype montage (both **0 audit warnings**).
-- **`v1.4` (`63a1d66`)** — `director.rs` engine (9 genres, 60 MCP tools) + permanent Windows 8 MB CLI stack runner. Verified on a one-command `podcast-clip` auto-edit (`6 -> 1` warnings after refining punctuation-first CJK splitting and still-image skipping).
-- **`v1.5` (`8ea93d2`)** — Dual-mode `kumocut-ui --web` AI Studio with `AI 导演` tab, clickable Health Badge, `A0` lane, and upgraded Inspector (`ui_sync_tests 6/6`, visually QA'd in Chromium with 0 console errors).
-- **`v1.6`–`v1.8`** — End-to-end dogfood films for `knowledge-talk` (科普口播) and `documentary` (人文纪录片 with 5.2 s natural ambience cold-open & L-cut), both passing `audit cut` with **0 warnings**.
+- **`v1.1`–`v2.0` (`5a3f1da`)** — 9-genre AI Director, 18 transitions/VFX, 10 vector overlays, 60 MCP tools, live `--web` Studio.
+- **`v2.0.1` (`bff00c5`)** — Word-timed `TimedWord` IR, `edge-tts` `WordBoundary`, FFmpeg 9.1 Whisper JSONL, real `KaraokePop`.
+- **`v2.0.2` (`a055550`)** — Descript-style text-based editing (`20.46s -> 8.48s`, `58.6%` saved), MCP `63`.
+- **`v2.0.3` (`d5c0721`)** — Pure-Rust `tract-onnx` YuNet neural face/landmark tracking & active-speaker hard-cut reframing (`0` warnings), MCP `65`.
+- **`v2.0.4` (`adb275e`)** — Broadcast vocal DSP presets, `rubberband` pitch-safe speed, `room_tone_db`, smart bar-aligned `remix-bgm` (`128.64s -> 28.00s`), MCP `67`.
+- **`v2.0.5` (`9409b6e`)** — 5 retention/docu vector components, safe card edge clamping, 6 CC0 `.cube` LUTs, DocuStudio cinema palette, `文字剪辑` UI tab, MCP `70`.
+- **`v2.0.6` (`bdbfa71`)** — DocuStudio IR, dual-track ivory/amber ASS, acyclic reverse ducking, `docu.rs` hash-cached narration & 6-file bundle, `ExploreVlog` 10th genre (`video=audio=23.70s`, `0 err / 0 warn`, `45.2%` breathing room), MCP `75`.
+- **`v2.0.7` (`fb854fe`)** — Canonical Work ID + SHA-256 link dedup library & compliant 4-layer provider/account registry, MCP `79`.
+- **`v2.0.8`** — 6-tab DocuStudio cinema workstation UI (`纪录片` tab, A-B preview toggle, protected-zone bands, narration editor, Provider pill) & updated docs.
 
 ## Quickstart
 
@@ -108,7 +111,7 @@ kumocut preview ui ./project.json
 kumocut-ui --web --project ./project.json
 ```
 
-### 3. Launch MCP Server (60 Tools)
+### 3. Launch MCP Server (79 Tools)
 
 ```bash
 kumocut mcp
@@ -132,16 +135,18 @@ kumocut asset import ./local-packs/starter-sfx \
 All routes are served directly at `http://127.0.0.1:<port>/` (**no `/api` prefix**):
 
 - **Static UI**: `GET /`, `/index.html`, `/app.js`, `/styles.css`
-- **Read / Media**: `GET /state`, `GET /audit/cut`, `GET /media?path=...` (HTTP `206` byte-range streaming), `GET /waveform?path=...`, `GET /thumb?path=...`, `GET /vector-meta`, `GET /vector-png`
+- **Read / Media**: `GET /state`, `GET /audit/cut`, `GET /providers`, `GET /media?path=...` (HTTP `206` byte-range streaming), `GET /waveform?path=...`, `GET /thumb?path=...`, `GET /vector-meta`, `GET /vector-png`
+- **Transcript & Studio Audio**: `GET /transcript`, `POST /transcript/trim-fillers`, `POST /transcript/apply`, `POST /director/remix-bgm`, `POST /director/enhance-speech`
+- **DocuStudio**: `GET /docu/state`, `POST /docu/plan-gaps`, `POST /docu/narration/update`, `POST /docu/narration/synth`, `POST /docu/narration/lock`, `GET /docu/audit`, `POST /docu/export-bundle`
 - **AI Director**: `POST /director/auto-edit`, `/director/auto-reframe`, `/director/auto-grade`, `/director/snap-beats`, `/director/polish`
 - **Timeline / Session**: `POST /notify`, `/seek`, `/marker`, `/undo`, `/redo`, `/split`, `/clip/update`, `/subtitle/add`, `/effect/add`, `/transition/add`, `/demo-clip`, `/remove`, `/export`
 
-## Honest Scope & Known Limitations (`v2.0`)
+## Honest Scope & Known Limitations (`v2.0.8`)
 
-- **Heuristic tracking, not neural detection**: `auto-reframe` uses skin/motion/edge sliding-window attention density rather than a neural face/pose tracker (works cleanly on clear subjects, can lag on occluded multi-person scenes).
-- **No word-level transcript timeline deletion**: Unlike Descript, deleting text words does not yet cut the underlying video timeline automatically; subtitle-to-voice timing is sentence/cue level via WebVTT or ASR.
-- **Local-first asset model**: There is no built-in cloud stock video or template marketplace; users bring local media or CC0 packs via `kumocut pack install` / BYOA import.
-- **Third-party social platform access**: No scraping, DRM bypass, or CORS workaround is included.
+- **Local Whisper model size**: Default `ggml-base.bin` (148 MB) can produce occasional homophones on dramatic ancient-Chinese dialogue or footsteps hallucinations; supply `--asr-model small` for higher accuracy.
+- **Source-duration bounds check**: `timeline add-clip` does not yet automatically reject `--out` past source duration (Wave 3 hardening).
+- **Single-threaded HTTP bridge**: `tiny_http` queues requests sequentially, so initial thumbnail extraction can momentarily delay tab data loads on cold start.
+- **Local-first & strictly compliant**: No cloud stock marketplace, no CLI token copying or quota-evasion rotation, and no login/CAPTCHA/DRM/CORS bypass.
 
 ## Asset Policy
 

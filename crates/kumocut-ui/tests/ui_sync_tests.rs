@@ -729,3 +729,117 @@ fn v205_transcript_and_studio_audio_http_routes() {
     assert_eq!(ec, 200, "POST /director/enhance-speech failed: {enh}");
     assert_eq!(enh["report"]["preset"], "broadcast_warm");
 }
+
+#[test]
+fn v208_docustudio_http_routes_and_providers() {
+    use kumocut_timeline::{DocuEditMode, SubtitleSource};
+
+    let dir = TempDir::new().unwrap();
+    let video_path = dir.path().join("docu_clip.mp4");
+    let project_path = dir.path().join("v208.timeline.json");
+    create_synthetic_video(&video_path);
+
+    let mut project =
+        TimelineProject::new_with_preset("v208_docu_ui", ProjectPreset::Landscape16x9);
+    project.canvas.width = 320;
+    project.canvas.height = 180;
+    project.docu_mode = DocuEditMode::PreserveOriginal;
+    project.original_duck_db = Some(-11.0);
+    project
+        .add_video_clip(
+            video_path.to_string_lossy().as_ref(),
+            0.0,
+            2.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_subtitle_with_source(
+            0.2,
+            0.9,
+            "现场原声。",
+            SubtitleStyle::Cinema,
+            SubtitlePosition::Bottom,
+            SubtitleSource::LiveDialogue,
+        )
+        .unwrap();
+    let seg_id = project
+        .add_narration_segment(
+            1.1,
+            1.9,
+            "夜色安静下来。",
+            None,
+            None,
+            Some("实拍记录".into()),
+            true,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (pc, prov) = http_request(&base, "GET", "/providers", None);
+    assert_eq!(pc, 200, "GET /providers failed: {prov}");
+    assert!(prov["total_count"].as_u64().unwrap() >= 7);
+
+    let (sc, st) = http_request(&base, "GET", "/docu/state", None);
+    assert_eq!(sc, 200, "GET /docu/state failed: {st}");
+    assert_eq!(st["narration_segments"].as_array().unwrap().len(), 1);
+
+    let (gc, gp) = http_request(
+        &base,
+        "POST",
+        "/docu/plan-gaps",
+        Some(r#"{"min_gap_sec":0.5,"speech_pad_sec":0.1,"reserve_ambient_ratio":0.28}"#),
+    );
+    assert_eq!(gc, 200, "POST /docu/plan-gaps failed: {gp}");
+    assert_eq!(gp["report"]["seeded_zones_added"], 1);
+
+    let (uc, upd) = http_request(
+        &base,
+        "POST",
+        "/docu/narration/update",
+        Some(&json!({ "id": seg_id, "text": "城市慢慢归于平静。" }).to_string()),
+    );
+    assert_eq!(uc, 200, "POST /docu/narration/update failed: {upd}");
+    assert_eq!(upd["state"]["narration_segments"][0]["version"], 2);
+
+    let (lc, lk) = http_request(
+        &base,
+        "POST",
+        "/docu/narration/lock",
+        Some(&json!({ "seg_id": seg_id, "locked": true }).to_string()),
+    );
+    assert_eq!(lc, 200, "POST /docu/narration/lock failed: {lk}");
+    assert_eq!(lk["state"]["narration_segments"][0]["locked"], true);
+
+    let (ac, aud) = http_request(&base, "GET", "/docu/audit", None);
+    assert_eq!(ac, 200, "GET /docu/audit failed: {aud}");
+    assert!(aud.get("breathing_room_ratio").is_some());
+
+    let bundle_dir = dir.path().join("ui_bundle");
+    let (bc, brep) = http_request(
+        &base,
+        "POST",
+        "/docu/export-bundle",
+        Some(
+            &json!({ "out_dir": bundle_dir.to_string_lossy(), "crf": 28, "preset": "ultrafast" })
+                .to_string(),
+        ),
+    );
+    assert_eq!(bc, 200, "POST /docu/export-bundle failed: {brep}");
+    for key in [
+        "video_path",
+        "dialogue_srt",
+        "narration_srt",
+        "combined_srt",
+        "script_txt",
+        "narration_stem_wav",
+    ] {
+        let p = brep[key].as_str().unwrap();
+        assert!(Path::new(p).is_file(), "missing bundle file {key}: {p}");
+    }
+}

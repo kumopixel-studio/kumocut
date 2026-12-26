@@ -31,6 +31,13 @@
     dirVoicePreset: document.getElementById("dir-voice-preset"),
     btnDirEnhance: document.getElementById("btn-dir-enhance"),
     btnDirRemix: document.getElementById("btn-dir-remix"),
+    providerPill: document.getElementById("provider-status-pill"),
+    btnAbToggle: document.getElementById("btn-ab-toggle"),
+    docuStatus: document.getElementById("docu-status"),
+    btnDocuPlan: document.getElementById("btn-docu-plan"),
+    btnDocuAudit: document.getElementById("btn-docu-audit"),
+    btnDocuBundle: document.getElementById("btn-docu-bundle"),
+    docuSegments: document.getElementById("docu-segments"),
     btnTrRefresh: document.getElementById("btn-tr-refresh"),
     btnTrTrim: document.getElementById("btn-tr-trim"),
     btnTrApply: document.getElementById("btn-tr-apply"),
@@ -101,6 +108,7 @@
   let lastAudit = null;
   let lastTranscript = null;
   let deletedTokenIds = new Set();
+  let abOriginalOnly = false;
   let pxPerSec = 80;
   let previewMode = "live"; // "live" | "gpu"
   let masterVolume = 0.9;
@@ -212,12 +220,14 @@
 
   function renderSubtitleOverlay(t) {
     const subs = snap?.inspection?.subtitle_track || [];
-    const active = subs.find((s) => t >= s.start_sec && t <= s.end_sec);
+    const active = subs.find(
+      (s) => t >= s.start_sec && t <= s.end_sec && (!abOriginalOnly || s.source !== "ai_narration")
+    );
     els.subtitleLayer.innerHTML = "";
     if (!active) return;
     els.subtitleLayer.className = `subtitle-layer pos-${active.position || "bottom"}`;
     const div = document.createElement("div");
-    div.className = `sub-bubble style-${active.style || "default"}`;
+    div.className = `sub-bubble style-${active.style || "default"} src-${active.source || "standard"}`;
 
     // Safe DOM rendering for **keyword** highlights (no raw innerHTML)
     let rest = String(active.text || "");
@@ -503,6 +513,7 @@
         invoke("sync_playhead", { timeSec: masterTimeSec, isPlaying: true }).catch(() => {});
       }
     }
+    refreshProviders();
     requestAnimationFrame(rafLoop);
   }
 
@@ -768,6 +779,19 @@
 
     // Clear A0 lane before re-rendering
     if (els.laneBeds) els.laneBeds.innerHTML = "";
+    // Render DocuStudio protected zone bands across V1 & A0
+    for (const pz of snap?.project?.protected_zones || []) {
+      const zW = Math.max(8, (pz.end_sec - pz.start_sec) * pxPerSec);
+      for (const lane of [els.laneVideo, els.laneBeds]) {
+        if (!lane) continue;
+        const band = document.createElement("div");
+        band.className = "protected-zone-band";
+        band.style.left = `${pz.start_sec * pxPerSec}px`;
+        band.style.width = `${zW}px`;
+        band.title = `受保护区 (${pz.kind}): ${pz.label || pz.id} [${pz.start_sec.toFixed(2)}s–${pz.end_sec.toFixed(2)}s]`;
+        lane.appendChild(band);
+      }
+    }
     for (const bed of snap?.project?.audio_beds || []) {
       const bStart = Number(bed.start_sec) || 0;
       const bEnd = bed.end_sec ?? totalDuration();
@@ -1173,6 +1197,152 @@
     }
   }
 
+  async function refreshProviders() {
+    if (!els.providerPill) return;
+    try {
+      const data = await rpc("list_providers", "GET", "/providers", null);
+      const ready = Number(data?.ready_count || 0);
+      const total = Number(data?.total_count || 0);
+      els.providerPill.textContent = `providers: ${ready}/${total}`;
+      els.providerPill.title = (data?.probes || [])
+        .map((p) => `${p.provider_id}: ${p.status} (${p.detail})`)
+        .join("\n");
+    } catch {
+      els.providerPill.textContent = "providers: -";
+    }
+  }
+
+  function renderDocuState(st) {
+    if (!els.docuStatus || !els.docuSegments) return;
+    const audit = st?.audit || {};
+    const duckStr = st?.original_duck_db != null ? `${st.original_duck_db} dB` : "关闭";
+    const breathPct = ((Number(audit.breathing_room_ratio ?? 1)) * 100).toFixed(1);
+    const pzCount = (st?.protected_zones || []).length;
+    els.docuStatus.textContent = `模式 ${st?.docu_mode || "standard"} · 反向闪避 ${duckStr} · 留白 ${breathPct}% · 保护区 ${pzCount} · 错误 ${audit.error_count || 0} / 告警 ${audit.warning_count || 0}`;
+
+    els.docuSegments.innerHTML = "";
+    const segs = st?.narration_segments || [];
+    if (segs.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "muted";
+      empty.textContent = "暂无分段旁白（点击「规划留白空档」或通过 CLI/MCP 添加）。";
+      els.docuSegments.appendChild(empty);
+      return;
+    }
+
+    for (const seg of segs) {
+      const card = document.createElement("div");
+      card.className = `docu-card ${seg.locked ? "locked" : ""}`;
+      const head = document.createElement("div");
+      head.className = "docu-card-head";
+      const ts = document.createElement("span");
+      ts.className = "mono muted";
+      ts.textContent = `${seg.id} · ${Number(seg.start_sec).toFixed(2)}–${Number(seg.end_sec).toFixed(2)}s (v${seg.version || 1})`;
+      head.appendChild(ts);
+
+      const badges = document.createElement("div");
+      badges.className = "docu-badges";
+      const slotDur = Math.max(0.05, Number(seg.end_sec) - Number(seg.start_sec));
+      if (seg.audio_duration_sec != null && seg.audio_duration_sec > slotDur + 0.15) {
+        const ov = document.createElement("span");
+        ov.className = "docu-badge docu-badge-err";
+        ov.textContent = `+${(seg.audio_duration_sec - slotDur).toFixed(2)}s 溢出`;
+        badges.appendChild(ov);
+      }
+      const fc = document.createElement("span");
+      fc.className = `docu-badge ${seg.fact_checked ? "docu-badge-ok" : "docu-badge-warn"}`;
+      fc.textContent = seg.fact_checked ? "✓ 已核查" : "待核查";
+      badges.appendChild(fc);
+      head.appendChild(badges);
+      card.appendChild(head);
+
+      const ta = document.createElement("textarea");
+      ta.rows = 2;
+      ta.value = seg.text || "";
+      ta.disabled = Boolean(seg.locked);
+      card.appendChild(ta);
+
+      if (seg.evidence_note) {
+        const ev = document.createElement("div");
+        ev.className = "muted";
+        ev.textContent = `证据：${seg.evidence_note}`;
+        card.appendChild(ev);
+      }
+
+      const actions = document.createElement("div");
+      actions.className = "docu-card-actions";
+
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      saveBtn.className = "btn btn-sm";
+      saveBtn.textContent = "保存";
+      saveBtn.disabled = Boolean(seg.locked);
+      saveBtn.addEventListener("click", async () => {
+        try {
+          const res = await rpc("docu_update_narration", "POST", "/docu/narration/update", {
+            id: seg.id,
+            text: ta.value,
+          });
+          if (res?.snapshot) applySnapshot(res.snapshot, false);
+          if (res?.state) renderDocuState(res.state);
+          showToast(`已保存旁白 ${seg.id}`, "ok");
+        } catch (err) { showToast(`保存失败：${err}`, "error"); }
+      });
+
+      const synthBtn = document.createElement("button");
+      synthBtn.type = "button";
+      synthBtn.className = "btn btn-primary btn-sm";
+      synthBtn.textContent = "↻ 配音";
+      synthBtn.addEventListener("click", async () => {
+        synthBtn.disabled = true;
+        try {
+          const res = await rpc("docu_synth_segment", "POST", "/docu/narration/synth", {
+            seg_id: seg.id,
+            allow_offline_tts: true,
+          });
+          if (res?.snapshot) applySnapshot(res.snapshot, false);
+          if (res?.state) renderDocuState(res.state);
+          const rep = res?.report || {};
+          showToast(`${seg.id} 配音完成（缓存命中=${rep.cache_hit}，溢出=${rep.overflow_sec || 0}s）`, "ok");
+        } catch (err) { showToast(`配音失败：${err}`, "error"); }
+        finally { synthBtn.disabled = false; }
+      });
+
+      const lockBtn = document.createElement("button");
+      lockBtn.type = "button";
+      lockBtn.className = "btn btn-sm";
+      lockBtn.textContent = seg.locked ? "🔒 解锁" : "🔓 锁定";
+      lockBtn.addEventListener("click", async () => {
+        try {
+          const res = await rpc("docu_lock_narration", "POST", "/docu/narration/lock", {
+            seg_id: seg.id,
+            locked: !seg.locked,
+          });
+          if (res?.snapshot) applySnapshot(res.snapshot, false);
+          if (res?.state) renderDocuState(res.state);
+          showToast(`${seg.id} ${!seg.locked ? "已锁定" : "已解锁"}`, "ok");
+        } catch (err) { showToast(`锁定切换失败：${err}`, "error"); }
+      });
+
+      actions.appendChild(saveBtn);
+      actions.appendChild(synthBtn);
+      actions.appendChild(lockBtn);
+      card.appendChild(actions);
+      els.docuSegments.appendChild(card);
+    }
+  }
+
+  async function refreshDocuState() {
+    if (!els.docuStatus) return;
+    els.docuStatus.textContent = "正在加载纪录片状态…";
+    try {
+      const st = await rpc("get_docu_state", "GET", "/docu/state", null);
+      renderDocuState(st);
+    } catch (err) {
+      els.docuStatus.textContent = `加载失败：${err}`;
+    }
+  }
+
   function renderTranscriptTokens(tr) {
     lastTranscript = tr;
     if (!els.trTokens || !els.trSummary) return;
@@ -1321,7 +1491,45 @@
         document.querySelectorAll(".tab-btn").forEach((b) => b.classList.toggle("active", b === btn));
         document.querySelectorAll(".tab-body").forEach((p) => p.classList.toggle("active", p.id === `tab-${target}`));
         if (target === "transcript") refreshTranscript();
+        if (target === "docu") refreshDocuState();
       });
+    });
+
+    els.btnAbToggle?.addEventListener("click", () => {
+      abOriginalOnly = !abOriginalOnly;
+      els.btnAbToggle.classList.toggle("ab-original", abOriginalOnly);
+      els.btnAbToggle.textContent = abOriginalOnly ? "原片预览 (A)" : "成片 (B)";
+      renderSubtitleOverlay(masterTimeSec);
+      showToast(abOriginalOnly ? "已切换至原片现场声画预览 (A)" : "已切换至旁白成片预览 (B)", "info");
+    });
+
+    els.btnDocuPlan?.addEventListener("click", async () => {
+      try {
+        const res = await rpc("docu_plan_gaps", "POST", "/docu/plan-gaps", {
+          min_gap_sec: 1.5, speech_pad_sec: 0.25, reserve_ambient_ratio: 0.28,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        if (res?.state) renderDocuState(res.state);
+        showToast(`规划完成：${(res?.report?.gaps || []).length} 处留白空档（新增保护区 ${res?.report?.seeded_zones_added || 0}）`, "ok");
+      } catch (err) { showToast(`规划失败：${err}`, "error"); }
+    });
+
+    els.btnDocuAudit?.addEventListener("click", async () => {
+      try {
+        const aud = await rpc("docu_audit", "GET", "/docu/audit", null);
+        showToast(`纪实体检：错误 ${aud?.error_count || 0} / 告警 ${aud?.warning_count || 0} · 留白 ${((aud?.breathing_room_ratio || 0) * 100).toFixed(1)}%`, aud?.error_count ? "error" : "ok");
+        refreshDocuState();
+      } catch (err) { showToast(`体检失败：${err}`, "error"); }
+    });
+
+    els.btnDocuBundle?.addEventListener("click", async () => {
+      els.btnDocuBundle.disabled = true;
+      showToast("正在导出 DocuStudio 完整交付包（MP4+双SRT+脚本+纯旁白分轨）…");
+      try {
+        const rep = await rpc("docu_export_bundle", "POST", "/docu/export-bundle", { crf: 22, preset: "fast", target_lufs: -16 });
+        showToast(`导出成功：${rep?.out_dir || "-"}`, "ok");
+      } catch (err) { showToast(`导出失败：${err}`, "error"); }
+      finally { els.btnDocuBundle.disabled = false; }
     });
 
     // Ruler scrub
@@ -1665,6 +1873,7 @@
         showToast(`连接本地预览桥失败：${err}`, "error");
       }
     }
+    refreshProviders();
     requestAnimationFrame(rafLoop);
   }
 

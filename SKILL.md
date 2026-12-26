@@ -1,9 +1,9 @@
 ---
 name: kumocut
-description: Use kumocut v2.0 (CLI, 60-tool MCP server, or kumocut-ui --web AI Studio) as a native-multimodal-first AI video director across 9 built-in genre presets (10 verified dogfood genres: explainer, TVC, 9:16 short drama, healing vlog, annual recap, smart reframe, comparison, hype montage, podcast clip, knowledge talk, and documentary): run director auto-edit/polish/review-pack, track subjects dynamically with auto-reframe, match low-key exposure with auto-grade, snap cuts to 20ms onsets/bars/phrases, compose split-screens, animated BarCharts, bordered PiP, KaraokePop captions, native AudioVisualizers, and gbrp optical/glitch VFX, audit cut continuity, self-review lightweight proxies SOLO, and collaborate live in kumocut-ui.
+description: Use kumocut v2.0.8 (CLI, 79-tool MCP server, or 6-tab kumocut-ui --web cinema workstation) as a native-multimodal-first AI video director across 10 genre presets (including explore_vlog): DocuStudio PreserveOriginal documentary core (protected zones, reverse ducking, hash-cached narration, 6-file delivery bundle), YuNet neural face/landmark auto-reframe, Descript-style text-based editing, broadcast vocal DSP & bar-aligned BGM auto-remix, 15 vector overlay kinds, 6 CC0 procedural 3D LUTs, canonical link dedup library, and compliant 4-layer provider registry.
 ---
 
-# kumocut v2.0 AI Director & Editor Playbook
+# kumocut v2.0.8 AI Director & Editor Playbook
 
 Editing is **emotion, story progression, audio-visual continuity, and restraint** — never pasting static stickers, mismatched music, or cluttered captions onto footage. Use `kumocut` CLI/MCP end-to-end instead of shelling out to raw `ffmpeg`.
 
@@ -28,6 +28,9 @@ Editing is **emotion, story progression, audio-visual continuity, and restraint*
 | `podcast-clip` (9:16 播客金句切片) | `director auto-edit` + punctuation-first CJK split | `AudioVisualizer` (`y=0.56, h=0.07`) + dual `QuoteCard` + `KaraokePop` | `voice_polish` + ducked warm piano bed |
 | `knowledge-talk` (知识口播/科普) | Clear voice explanation + visual proof | `ChapterBar` + `StatCallout` + animated `BarChart` + clean PiP (clear of faces/headsets) | Crisp VO (`+4%`) + `-15 dB` ducked track |
 | `documentary` (人文纪录片) | 5s natural ambience cold-open + L-cut (`audio_lag=1.0–1.6s`) | `FilmHalation` + `QuoteCard` + minimal bottom captions | Restrained piano bloom after natural sound |
+| `explore_vlog` (探索纪实) | 5-act quest spine (`抵达→初印象→探寻→困境→落点`), `PreserveOriginal` | `LocationStamp` + `ProgressTracker` + dual-track ivory/amber ASS | Reverse ducking (`-11 dB`) preserving live ambience (`>=28%` breathing room) |
+
+*(Added in `v2.0.1`–`v2.0.8`: word-timed `KaraokePop`, Descript `transcript` edit, YuNet `auto-reframe --mode neural`, `audio remix-bgm` / `enhance-speech`, `asset synth-luts`, `docu` suite, `library` dedup, and compliant `provider` registry — **79 MCP tools**, **15 vector overlays**, **6 CC0 `.cube` LUTs**.)*
 
 *(Annual recap and standalone 16:9→9:16 smart-reframe pipelines are also verified using combinations of these primitives.)*
 
