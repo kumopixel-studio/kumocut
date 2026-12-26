@@ -1,9 +1,9 @@
 ---
 name: kumocut
-description: Use kumocut v2.0.16 (CLI, 85-tool MCP server, or 6-tab kumocut-ui --web cinema workstation) as a native-multimodal-first AI video director across 10 genre presets (including semantic-B-roll explore_vlog): DocuStudio PreserveOriginal documentary core, FCPXML 1.10 / CMX 3600 EDL export, optical-flow slow-mo, smart highlight selector, multi-aspect batch export (-16 LUFS default), clean raw-frame gradient thumbnail studio, YuNet neural face/landmark auto-reframe, Descript-style text-based editing, broadcast vocal DSP & bar-aligned BGM auto-remix, 15 vector overlay kinds, 6 CC0 procedural 3D LUTs, canonical link dedup library, and compliant 4-layer provider registry.
+description: Use kumocut v2.0.20 (CLI, 89-tool MCP server, or 6-tab kumocut-ui --web cinema workstation) as a native-multimodal-first AI video director across 10 genre presets (including semantic-B-roll explore_vlog): DocuStudio PreserveOriginal documentary core, bilingual subtitles & SRT/VTT/chapters publish pack, HW H.264 probe/fallback (h264_amf verified) & proxy generator, viral Shorts extractor, FCPXML 1.10 / CMX 3600 EDL export, optical-flow slow-mo, smart highlight selector, multi-aspect batch export (-16 LUFS default), clean raw-frame gradient thumbnail studio, YuNet (0.78) neural face/landmark auto-reframe, Descript-style text-based editing, broadcast vocal DSP & bar-aligned BGM auto-remix, 15 vector overlay kinds (frosted LocationStamp), 6 CC0 procedural 3D LUTs, canonical link dedup library, and compliant 4-layer provider registry.
 ---
 
-# kumocut v2.0.16 AI Director & Editor Playbook
+# kumocut v2.0.20 AI Director & Editor Playbook
 
 Editing is **emotion, story progression, audio-visual continuity, and restraint** — never pasting static stickers, mismatched music, or cluttered captions onto footage. Use `kumocut` CLI/MCP end-to-end instead of shelling out to raw `ffmpeg`.
 
@@ -30,7 +30,7 @@ Editing is **emotion, story progression, audio-visual continuity, and restraint*
 | `documentary` (人文纪录片) | 5s natural ambience cold-open + L-cut (`audio_lag=1.0–1.6s`) | `FilmHalation` + `QuoteCard` + minimal bottom captions | Restrained piano bloom after natural sound |
 | `explore_vlog` (探索纪实) | 5-act quest spine (`抵达→初印象→探寻→困境→落点`), `PreserveOriginal` | `LocationStamp` + `ProgressTracker` + dual-track ivory/amber ASS | Reverse ducking (`-11 dB`) preserving live ambience (`>=28%` breathing room) |
 
-*(Added in `v2.0.1`–`v2.0.16`: word-timed `KaraokePop`, Descript `transcript` edit, YuNet `auto-reframe --mode neural`, `audio remix-bgm` / `enhance-speech`, `asset synth-luts`, `docu` suite, `library` dedup, compliant `provider` registry, source-duration clamp & bounded UI media workers, `export fcpxml|edl`, `--optical-flow` slow-mo, `director auto-edit --media-desc`, `director match-broll`, `render-batch` (`-16 LUFS` default), `media select-highlight`, `media thumbnail --project` (smoothstep gradient), and `--web` delivery/poster panel — **85 MCP tools**, **15 vector overlays**, **6 CC0 `.cube` LUTs**.)*
+*(Added in `v2.0.1`–`v2.0.20`: word-timed `KaraokePop`, Descript `transcript` edit, YuNet `auto-reframe --mode neural` (`0.78` threshold), `audio remix-bgm` / `enhance-speech`, `asset synth-luts`, `docu` suite, `library` dedup, compliant `provider` registry, source-duration clamp & bounded UI media workers, `export fcpxml|edl|srt|vtt|chapters`, bilingual `--secondary-text` subtitles, frosted `LocationStamp` border, `media probe-hw` & `--hw-accel` H.264 fallback, `media make-proxies`, `director extract-shorts`, `--optical-flow` slow-mo, `director auto-edit --media-desc`, `director match-broll`, `render-batch` (`-16 LUFS` default), `media select-highlight`, `media thumbnail --project` (smoothstep gradient), and `--web` dedup library / publish pack / `/system/hw` / delivery/poster panel — **89 MCP tools**, **15 vector overlays**, **6 CC0 `.cube` LUTs**.)*
 
 *(Annual recap and standalone 16:9→9:16 smart-reframe pipelines are also verified using combinations of these primitives.)*
 
@@ -91,7 +91,7 @@ Editing is **emotion, story progression, audio-visual continuity, and restraint*
 ### 7. Dual-Mode Collaboration (`kumocut-ui` Desktop & `--web` Studio)
 - Desktop: `kumocut preview ui <project>`
 - Browser AI Studio: `kumocut-ui --web --project <project>` (prints `UI_URL=http://127.0.0.1:<port>/`).
-- Direct HTTP routes (**no `/api` prefix**): `/state`, `/audit/cut`, `/media?path=...` (`206` Range), `/waveform?path=...`, `/thumb?path=...`, `/vector-meta`, `/vector-png`, `/director/{auto-edit,auto-reframe,auto-grade,snap-beats,polish}`, `/undo`, `/redo`, `/split`, `/clip/update`, `/subtitle/add`, `/effect/add`, `/transition/add`, `/demo-clip`, `/remove`, `/export`, `/seek`, `/marker`, `/notify`.
+- Direct HTTP routes (**no `/api` prefix**): `/state`, `/audit/cut`, `/providers`, `/system/hw`, `/library`, `/library/register`, `/export/publish`, `/export/nle`, `/export/batch`, `/media/thumbnail`, `/media?path=...` (`206` Range), `/waveform?path=...`, `/thumb?path=...`, `/vector-meta`, `/vector-png`, `/director/{auto-edit,auto-reframe,auto-grade,snap-beats,polish}`, `/undo`, `/redo`, `/split`, `/clip/update`, `/subtitle/add`, `/effect/add`, `/transition/add`, `/demo-clip`, `/remove`, `/export`, `/seek`, `/marker`, `/notify`.
 - Every CLI/MCP mutation syncs via `<project>.preview.json` and records atomic undo snapshots in `<project>.history.json`.
 
 ## Compliance & Engineering Guardrails
