@@ -24,12 +24,13 @@ use kumocut_render::{
     MockAsrBackend, OpenAiWhisperHttpBackend, ProviderRegistry, ReframeMode, RenderBackend,
     RenderOptions, TextEditOptions, ThumbnailLayout, TranscriptImportBackend, VoiceSynthOptions,
     WhisperCliBackend, align_cuts_to_speech, analyze_audio_energy_with_spacing,
-    analyze_media_library, analyze_video, apply_brand_kit, apply_edge_safe_blur_fill,
-    apply_genre_cinema_look, apply_smart_transitions_with_l_cut, apply_text_edits,
-    apply_transcript_to_project, audit_audio, audit_audio_mix_balance, audit_cut_continuity,
-    audit_documentary, audit_retention_pacing, audit_subtitle_readability, auto_cut_into_project,
-    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project, build_cold_open_hook,
+    analyze_media_library, analyze_video, apply_brand_kit, apply_dialogue_j_cuts,
+    apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_smart_transitions_with_l_cut,
+    apply_text_edits, apply_transcript_to_project, audit_audio, audit_audio_mix_balance,
+    audit_cut_continuity, audit_documentary, audit_retention_pacing, audit_subtitle_readability,
+    auto_balance_audio_mix, auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters,
+    auto_grade_project, auto_punch_in_project, auto_reframe_project,
+    auto_reframe_project_with_mode, auto_sfx_project, build_cold_open_hook,
     build_editable_transcript, build_editable_transcript_from_subtitles,
     build_short_project_from_candidate, compare_media_shots, detect_available_hw_encoders,
     detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
@@ -960,6 +961,20 @@ enum TimelineCommands {
         sfx_dir: Option<PathBuf>,
         #[arg(long)]
         teaser_text: Option<String>,
+    },
+    /// Idempotently balance speech/BGM/SFX gain staging, voice polish, sidechain ducking & ambience attenuation.
+    AutoMix {
+        project: PathBuf,
+        #[arg(long, default_value = "explainer")]
+        genre: String,
+    },
+    /// Apply handle-safe idempotent dialogue J-cuts ("声音先入", audio_lead_sec) across internal cuts.
+    ApplyJCuts {
+        project: PathBuf,
+        #[arg(long)]
+        lead_sec: Option<f64>,
+        #[arg(long, default_value = "short-drama")]
+        genre: String,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -3445,6 +3460,49 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                     report.timeline_shift_sec,
                     report.transition_id,
                     report.sfx_id
+                ),
+            )
+        }
+        TimelineCommands::AutoMix { project, genre } => {
+            let parsed_genre: DirectorGenre = genre.parse().map_err(|e: String| anyhow!(e))?;
+            let (report, _) =
+                mutate_and_save(&project, |p| Ok(auto_balance_audio_mix(p, parsed_genre)?))?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Auto-mix ({}): {} -> {}/100 vo_polish={} ducking={} bgm_adj={} sfx_tamed={} orig_duck={}",
+                    report.genre,
+                    report.before_score,
+                    report.after_score,
+                    report.vo_polished,
+                    report.ducking_added,
+                    report.bgm_adjusted,
+                    report.sfx_tamed,
+                    report.original_duck_set
+                ),
+            )
+        }
+        TimelineCommands::ApplyJCuts {
+            project,
+            lead_sec,
+            genre,
+        } => {
+            let parsed_genre: DirectorGenre = genre.parse().map_err(|e: String| anyhow!(e))?;
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(apply_dialogue_j_cuts(p, lead_sec, parsed_genre))
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Dialogue J-cuts ({}): applied={} target_lead={:.2}s skipped_muted={} skipped_no_headroom={} skipped_existing={}",
+                    report.genre,
+                    report.j_cuts_applied,
+                    report.target_lead_sec,
+                    report.skipped_muted,
+                    report.skipped_no_headroom,
+                    report.skipped_existing
                 ),
             )
         }

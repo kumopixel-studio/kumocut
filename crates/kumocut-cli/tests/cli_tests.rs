@@ -1099,3 +1099,63 @@ fn v2074_cli_cold_open_hook_and_audit_mix() {
     );
     assert_eq!(mix["bgm_ducked"], false, "{mix}");
 }
+
+#[test]
+fn v2078_cli_auto_mix_and_apply_j_cuts() {
+    let dir = TempDir::new().unwrap();
+    let clip = dir.path().join("src12.mp4");
+    let bgm = dir.path().join("bgm.wav");
+    synth_mp4_with_tone(&clip, "0x1d2633", "320x180", 12.0, 440);
+    write_pcm16_wav(&bgm, 16000, &vec![3000_i16; 16000 * 6]);
+
+    let proj_path = dir.path().join("v2078_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2078_cli",
+        "--preset",
+        "short-drama-9x16",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &clip.to_string_lossy(),
+        "--in",
+        "0",
+        "--out",
+        "4",
+        "--volume",
+        "1.0",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &clip.to_string_lossy(),
+        "--in",
+        "1.5",
+        "--out",
+        "5.5",
+        "--volume",
+        "1.0",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-bgm",
+        &proj,
+        "--source",
+        &bgm.to_string_lossy(),
+        "--volume-db",
+        "-6.0",
+    ]);
+
+    let am = run_cli_json(&["timeline", "auto-mix", &proj, "--genre", "short-drama"]);
+    assert_eq!(am["after_score"], 100, "{am}");
+    let jc = run_cli_json(&["timeline", "apply-j-cuts", &proj, "--genre", "short-drama"]);
+    assert_eq!(jc["j_cuts_applied"], 1, "{jc}");
+}

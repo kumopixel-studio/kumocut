@@ -21,12 +21,12 @@ use kumocut_render::{
     OpenAiWhisperHttpBackend, ProviderRegistry, RenderBackend, RenderOptions, TextEditOptions,
     ThumbnailLayout, TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     align_cuts_to_speech, analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
-    apply_brand_kit, apply_edge_safe_blur_fill, apply_genre_cinema_look,
+    apply_brand_kit, apply_dialogue_j_cuts, apply_edge_safe_blur_fill, apply_genre_cinema_look,
     apply_smart_transitions_with_l_cut, apply_text_edits, apply_transcript_to_project, audit_audio,
     audit_audio_mix_balance, audit_cut_continuity, audit_documentary, audit_retention_pacing,
-    audit_subtitle_readability, auto_cut_into_project, auto_fix_quality_gate,
-    auto_generate_chapters, auto_grade_project, auto_punch_in_project, auto_reframe_project,
-    auto_sfx_project, build_cold_open_hook, build_editable_transcript,
+    audit_subtitle_readability, auto_balance_audio_mix, auto_cut_into_project,
+    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
+    auto_reframe_project, auto_sfx_project, build_cold_open_hook, build_editable_transcript,
     build_editable_transcript_from_subtitles, build_short_project_from_candidate,
     compare_media_shots, detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
     detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
@@ -1954,6 +1954,26 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             Ok(serde_json::to_value(audit_audio_mix_balance(
                 &proj, video, genre,
             )?)?)
+        }
+        "timeline_auto_balance_mix" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let genre: DirectorGenre = opt_str(args, "genre")
+                .unwrap_or("explainer")
+                .parse()
+                .map_err(|e: String| anyhow!(e))?;
+            let (report, _) = mutate_project(proj_path, |p| Ok(auto_balance_audio_mix(p, genre)?))?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "timeline_apply_j_cuts" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let lead_sec = opt_f64(args, "lead_sec");
+            let genre: DirectorGenre = opt_str(args, "genre")
+                .unwrap_or("short-drama")
+                .parse()
+                .map_err(|e: String| anyhow!(e))?;
+            let (report, _) =
+                mutate_project(proj_path, |p| Ok(apply_dialogue_j_cuts(p, lead_sec, genre)))?;
+            Ok(serde_json::to_value(report)?)
         }
         "timeline_apply_look" => {
             let proj_path = Path::new(req_str(args, "project")?);
@@ -3948,6 +3968,31 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "project": { "type": "string" },
                     "video": { "type": "string" },
+                    "genre": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_auto_balance_mix",
+            "description": "Idempotently balance speech/BGM/SFX gain staging, enable voice_polish on voiceover beds, add sidechain ducking, attenuate unmuted camera ambience under VO, tame hot SFX below -6 dB, and add room tone when needed.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "genre": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_apply_j_cuts",
+            "description": "Apply handle-safe idempotent dialogue J-cuts (audio_lead_sec, incoming audio enters early before visual cut) across unmuted internal cuts with sufficient in_sec headroom.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "lead_sec": { "type": "number" },
                     "genre": { "type": "string" }
                 },
                 "required": ["project"]
