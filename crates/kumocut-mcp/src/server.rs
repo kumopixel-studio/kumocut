@@ -21,20 +21,21 @@ use kumocut_render::{
     OpenAiWhisperHttpBackend, ProviderRegistry, RenderBackend, RenderOptions, TextEditOptions,
     ThumbnailLayout, TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_brand_kit,
-    apply_genre_cinema_look, apply_text_edits, apply_transcript_to_project, audit_audio,
-    audit_cut_continuity, audit_documentary, auto_cut_into_project, auto_fix_quality_gate,
-    auto_grade_project, auto_punch_in_project, auto_reframe_project, build_editable_transcript,
-    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    detect_available_hw_encoders, detect_faces_in_clip, detect_scene_cuts, detect_silence_gaps,
-    director_auto_edit, director_polish, director_review_pack, download_face_model,
-    download_whisper_model, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
-    export_animated_preview, export_documentary_bundle, export_multi_aspect, extract_viral_shorts,
-    generate_contact_sheet, generate_project_proxies, ingest_media, match_broll_to_script,
-    plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_provider_account,
-    probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
-    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
-    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
+    apply_edge_safe_blur_fill, apply_genre_cinema_look, apply_text_edits,
+    apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
+    auto_cut_into_project, auto_fix_quality_gate, auto_grade_project, auto_punch_in_project,
+    auto_reframe_project, build_editable_transcript, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, detect_available_hw_encoders, detect_faces_in_clip,
+    detect_framing_bars, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
+    director_polish, director_review_pack, download_face_model, download_whisper_model,
+    enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate, export_animated_preview,
+    export_documentary_bundle, export_multi_aspect, extract_viral_shorts, generate_contact_sheet,
+    generate_project_proxies, ingest_media, match_broll_to_script, plan_documentary_gaps,
+    probe_clip_color_stats, probe_media, probe_provider_account, probe_subject_trajectory,
+    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
+    render_thumbnail_poster_with_layout, select_best_clip_segment, snap_range_to_cuts,
+    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
+    try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1785,6 +1786,16 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let (report, _) = mutate_project(proj_path, |p| Ok(apply_brand_kit(p, &opts)))?;
             Ok(serde_json::to_value(report)?)
         }
+        "timeline_edge_safe_reframe" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let threshold = opt_f64(args, "threshold").unwrap_or(0.85) as f32;
+            let (upgraded, _) =
+                mutate_project(proj_path, |p| Ok(apply_edge_safe_blur_fill(p, threshold)))?;
+            Ok(json!({
+                "upgraded_clips": upgraded,
+                "threshold": threshold,
+            }))
+        }
         "timeline_apply_look" => {
             let proj_path = Path::new(req_str(args, "project")?);
             let genre: DirectorGenre = opt_str(args, "genre")
@@ -2485,6 +2496,13 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             };
             Ok(serde_json::to_value(export_animated_preview(
                 media, out, &opts,
+            )?)?)
+        }
+        "media_detect_framing_bars" => {
+            let media = Path::new(req_str(args, "media")?);
+            let sample_sec = opt_f64(args, "sample_sec").unwrap_or(4.0);
+            Ok(serde_json::to_value(detect_framing_bars(
+                media, sample_sec,
             )?)?)
         }
         "director_extract_shorts" => {
@@ -3578,6 +3596,18 @@ fn tool_definitions() -> Value {
             }
         }),
         json!({
+            "name": "timeline_edge_safe_reframe",
+            "description": "Upgrade extreme edge-clamped 9:16 Cover clips to BlurFill so off-center subjects entering frame edges are never cropped out.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "threshold": { "type": "number" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
             "name": "timeline_apply_look",
             "description": "Apply a restrained genre-appropriate CinemaStyleConfig (and optional matching CC0 .cube LUT from lut_dir).",
             "inputSchema": {
@@ -4157,6 +4187,18 @@ fn tool_definitions() -> Value {
                     "fps": { "type": "integer" }
                 },
                 "required": ["media", "out"]
+            }
+        }),
+        json!({
+            "name": "media_detect_framing_bars",
+            "description": "Sample a video with FFmpeg cropdetect to detect baked pillarbox/letterbox framing bars and return the recommended crop region.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "string" },
+                    "sample_sec": { "type": "number" }
+                },
+                "required": ["media"]
             }
         }),
         json!({

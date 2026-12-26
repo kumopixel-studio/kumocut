@@ -6045,3 +6045,55 @@ fn v2041_director_multipass_distinct_windows_and_duplicate_audit() {
     let gate = evaluate_quality_gate(&dup, None, 0).unwrap();
     assert_eq!(gate.score_0_100, 93, "expected 93/100, got {:?}", gate);
 }
+
+#[test]
+fn v2042_detect_framing_bars_pillarbox_and_clean_frame() {
+    use kumocut_render::detect_framing_bars;
+
+    let dir = TempDir::new().unwrap();
+    let pb_vid = dir.path().join("pillarbox.mp4");
+    let clean_vid = dir.path().join("clean_full.mp4");
+
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=320x360:duration=2.0:rate=24",
+        "-vf",
+        "pad=640:360:160:0:black",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        pb_vid.to_str().unwrap(),
+    ]);
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=640x360:duration=2.0:rate=24",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        clean_vid.to_str().unwrap(),
+    ]);
+
+    let pb = detect_framing_bars(&pb_vid, 1.5).unwrap();
+    assert!(pb.has_pillarbox, "expected pillarbox: {:?}", pb);
+    assert!(!pb.has_letterbox, "unexpected letterbox: {:?}", pb);
+    assert!(pb.horizontal_bar_ratio >= 0.40, "ratio too low: {:?}", pb);
+    assert!(pb.recommended_crop.is_some());
+    assert!(pb.samples > 0);
+
+    let clean = detect_framing_bars(&clean_vid, 1.5).unwrap();
+    assert!(!clean.has_pillarbox, "unexpected pillarbox: {:?}", clean);
+    assert!(!clean.has_letterbox, "unexpected letterbox: {:?}", clean);
+    assert!(clean.recommended_crop.is_none());
+}

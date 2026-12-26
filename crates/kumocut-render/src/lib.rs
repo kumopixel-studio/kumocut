@@ -96,7 +96,10 @@ pub use shorts::{
     ShortCandidate, ShortsExtractReport, build_short_project_from_candidate, extract_viral_shorts,
     try_auto_transcribe_for_shorts,
 };
-pub use social::{GifExportOptions, GifExportReport, export_animated_preview};
+pub use social::{
+    FramingBarsReport, GifExportOptions, GifExportReport, detect_framing_bars,
+    export_animated_preview,
+};
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};
 pub use text_edit::{
     EditableTranscript, TextEditOptions, TextEditReport, TokenKind, TranscriptToken,
