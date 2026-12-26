@@ -591,6 +591,17 @@ pub fn director_auto_edit(
     let wordless_montage = vo_segments.is_empty()
         && matches!(opts.genre, DirectorGenre::HypeMontage | DirectorGenre::Tvc);
     let chronological_montage = wordless_montage && semantic_spans.is_empty() && probed.len() >= 3;
+    let base_shot_len = if chronological_montage
+        && probed
+            .last()
+            .map(|(_, info)| info.duration_sec)
+            .unwrap_or(99.0)
+            < 9.0
+    {
+        base_shot_len * 1.08
+    } else {
+        base_shot_len
+    };
     let est_slots = (target_dur / base_shot_len)
         .round()
         .max(probed.len() as f64) as usize;
@@ -2479,6 +2490,23 @@ pub fn director_master_finish(
         }
     }
 
+    // 2.75. Soften harsh luminance seams on narrative/contemplative genres only
+    if matches!(
+        genre,
+        DirectorGenre::Documentary
+            | DirectorGenre::Vlog
+            | DirectorGenre::ExploreVlog
+            | DirectorGenre::Explainer
+    ) && project.video_track.len() >= 2
+        && let Ok(sm) = crate::social::smooth_cut_luminance_seams(project, genre, 52.0)
+        && (sm.transitions_added > 0 || sm.brightness_nudged > 0)
+    {
+        steps_applied.push(format!(
+            "smoothed cut seams (transitions={}, brightness={})",
+            sm.transitions_added, sm.brightness_nudged
+        ));
+    }
+
     // 3. Genre-native craft stack (spot vector SFX BEFORE climax stings so climax frames stay unlocked)
     match genre {
         DirectorGenre::ShortDrama => {
@@ -2655,4 +2683,189 @@ pub fn director_master_finish(
         target_lufs: project.target_lufs,
         steps_applied,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SocialDeliveryPackReport {
+    pub out_dir: String,
+    pub genre: String,
+    pub publish_grade: String,
+    pub publish_ready: bool,
+    pub overall_score_0_100: u32,
+    pub manifest_json: String,
+    pub metadata_md: String,
+    pub thumbnail_png: String,
+    pub srt_path: Option<String>,
+    pub vtt_path: Option<String>,
+    pub chapters_path: String,
+    pub suggested_titles: Vec<String>,
+    pub hashtags: Vec<String>,
+    pub files_written: usize,
+}
+
+/// Builds a local zero-network social delivery pack: publish-readiness scorecard,
+/// SRT/VTT/chapters, genre-matched poster thumbnail, bilingual title suggestions & hashtags.
+pub fn build_social_delivery_pack(
+    project: &TimelineProject,
+    out_dir: &Path,
+    rendered_video: Option<&Path>,
+    genre: DirectorGenre,
+) -> Result<SocialDeliveryPackReport, RenderError> {
+    fs::create_dir_all(out_dir)?;
+    let ready = crate::grade::audit_publish_readiness(project, rendered_video, Some(genre))?;
+
+    let mut files_written = 0_usize;
+    let srt_path = if !project.subtitle_track.is_empty() {
+        let p = out_dir.join("subtitles.srt");
+        fs::write(&p, kumocut_timeline::export_srt(project))?;
+        files_written += 1;
+        Some(p.to_string_lossy().to_string())
+    } else {
+        None
+    };
+    let vtt_path = if !project.subtitle_track.is_empty() {
+        let p = out_dir.join("subtitles.vtt");
+        fs::write(&p, kumocut_timeline::export_vtt(project))?;
+        files_written += 1;
+        Some(p.to_string_lossy().to_string())
+    } else {
+        None
+    };
+    let chapters_text = kumocut_timeline::export_chapters_text(project);
+    let chapters_file = out_dir.join("chapters.txt");
+    fs::write(&chapters_file, &chapters_text)?;
+    files_written += 1;
+
+    // Derive headline from opening HookTitleCard / LowerThird / project name
+    let headline = project
+        .vector_overlays
+        .iter()
+        .find_map(|ov| match &ov.kind {
+            VectorOverlayKind::HookTitleCard { headline, .. } if !headline.trim().is_empty() => {
+                Some(headline.trim().to_string())
+            }
+            VectorOverlayKind::LowerThird { title, .. } if !title.trim().is_empty() => {
+                Some(title.trim().to_string())
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| project.name.clone());
+
+    let is_vert = project.canvas.height > project.canvas.width;
+    let (tw, th) = if is_vert { (720, 1280) } else { (1280, 720) };
+    let layout = match genre {
+        DirectorGenre::ShortDrama | DirectorGenre::HypeMontage => {
+            crate::thumbnail::ThumbnailLayout::Center
+        }
+        DirectorGenre::Documentary | DirectorGenre::ExploreVlog => {
+            crate::thumbnail::ThumbnailLayout::BottomLeft
+        }
+        _ => crate::thumbnail::ThumbnailLayout::BottomCenter,
+    };
+    let thumb_file = out_dir.join("thumbnail_poster.png");
+    crate::thumbnail::render_project_thumbnail_poster_with_layout(
+        project,
+        &thumb_file,
+        &headline,
+        &format!("{} · GRADE {}", genre.label_zh(), ready.grade),
+        "KUMOCUT",
+        "#F59E0B",
+        tw,
+        th,
+        3,
+        layout,
+    )?;
+    files_written += 1;
+
+    let (genre_en, genre_tags) = match genre {
+        DirectorGenre::ShortDrama => ("Short Drama", vec!["#短剧", "#竖屏剧", "#ShortDrama"]),
+        DirectorGenre::HypeMontage => ("Highlight Reel", vec!["#混剪", "#高燃卡点", "#Reel"]),
+        DirectorGenre::Explainer => ("Explainer", vec!["#科技解析", "#知识分享", "#Explainer"]),
+        DirectorGenre::Documentary => ("Documentary", vec!["#纪录片", "#人文影像", "#Documentary"]),
+        DirectorGenre::ExploreVlog => (
+            "Explore Vlog",
+            vec!["#探索纪实", "#旅行Vlog", "#ExploreVlog"],
+        ),
+        DirectorGenre::PodcastClip => ("Podcast Clip", vec!["#播客切片", "#金句", "#Podcast"]),
+        DirectorGenre::KnowledgeTalk => ("Knowledge Talk", vec!["#科普", "#干货", "#Creator"]),
+        DirectorGenre::Tvc => ("Commercial Spot", vec!["#广告片", "#TVC", "#Film"]),
+        DirectorGenre::Compare => ("Comparison", vec!["#测评对比", "#横评", "#Review"]),
+        DirectorGenre::Vlog => ("Vlog", vec!["#日常Vlog", "#摄影", "#Vlog"]),
+    };
+    let suggested_titles = vec![
+        format!("{headline} | {}", genre.label_zh()),
+        format!("{headline} — {genre_en} (KumoCut Master)"),
+        format!(
+            "这才是真正的{headline} · {:.0}秒精华版",
+            project.total_duration_sec().max(1.0)
+        ),
+    ];
+    let mut hashtags: Vec<String> = vec![
+        "#KumoCut".to_string(),
+        "#AI剪辑".to_string(),
+        "#VideoEditing".to_string(),
+    ];
+    for t in genre_tags {
+        hashtags.push(t.to_string());
+    }
+
+    let md_file = out_dir.join("metadata_cn_en.md");
+    let mut md = String::new();
+    md.push_str(&format!("# Delivery Pack — {headline}\n\n"));
+    md.push_str(&format!(
+        "- **Genre**: `{}` ({})\n- **Publish Grade**: **{}** ({}/100, ready={})\n",
+        genre.as_str(),
+        genre.label_zh(),
+        ready.grade,
+        ready.overall_score_0_100,
+        ready.publish_ready
+    ));
+    md.push_str(&format!(
+        "- **4-Pillar Scorecard**: Gate `{}` · Pacing `{}` · Mix `{}` · Readability `{}`\n",
+        ready.gate_score_0_100,
+        ready.pacing_score_0_100,
+        ready.mix_score_0_100,
+        ready.readability_score_0_100
+    ));
+    md.push_str(&format!(
+        "- **Audio EBU R128**: LUFS `{:?}` · True Peak `{:?}` dBTP (target `{:.1}`)\n\n",
+        ready.integrated_lufs, ready.true_peak_dbtp, ready.target_lufs
+    ));
+    md.push_str("## Suggested Titles (CN / EN)\n");
+    for (i, t) in suggested_titles.iter().enumerate() {
+        md.push_str(&format!("{}. {t}\n", i + 1));
+    }
+    md.push_str("\n## Hashtags\n");
+    md.push_str(&hashtags.join(" "));
+    md.push_str("\n\n## Chapters\n");
+    if chapters_text.trim().is_empty() {
+        md.push_str("00:00 Intro\n");
+    } else {
+        md.push_str(&chapters_text);
+        if !chapters_text.ends_with('\n') {
+            md.push('\n');
+        }
+    }
+    fs::write(&md_file, md)?;
+    files_written += 1;
+
+    let manifest_file = out_dir.join("delivery_manifest.json");
+    let report = SocialDeliveryPackReport {
+        out_dir: out_dir.to_string_lossy().to_string(),
+        genre: genre.as_str().to_string(),
+        publish_grade: ready.grade,
+        publish_ready: ready.publish_ready,
+        overall_score_0_100: ready.overall_score_0_100,
+        manifest_json: manifest_file.to_string_lossy().to_string(),
+        metadata_md: md_file.to_string_lossy().to_string(),
+        thumbnail_png: thumb_file.to_string_lossy().to_string(),
+        srt_path,
+        vtt_path,
+        chapters_path: chapters_file.to_string_lossy().to_string(),
+        suggested_titles,
+        hashtags,
+        files_written: files_written + 1,
+    };
+    fs::write(&manifest_file, serde_json::to_string_pretty(&report)?)?;
+    Ok(report)
 }

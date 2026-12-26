@@ -4378,16 +4378,41 @@ pub fn polish_subtitles(
             if let Some(v) = cache.get(src) {
                 return v.clone();
             }
-            let segs = crate::autocut::detect_silence_gaps(Path::new(src), -35.0, 0.25, 0.04)
-                .map(|r| {
-                    r.speech_segments
+            let mut segs = crate::autocut::detect_silence_gaps(Path::new(src), -35.0, 0.25, 0.04)
+                .map(|r| (r.duration_sec, r.speech_segments))
+                .map(|(dur, ss)| {
+                    let v = ss
                         .into_iter()
                         .map(|s| (s.start_sec, s.end_sec))
-                        .collect::<Vec<_>>()
+                        .collect::<Vec<_>>();
+                    (dur, v)
                 })
-                .unwrap_or_default();
-            cache.insert(src.to_string(), segs.clone());
-            segs
+                .unwrap_or((0.0, Vec::new()));
+            let covers_most = segs.0 > 0.5
+                && segs.1.len() <= 1
+                && segs
+                    .1
+                    .first()
+                    .is_some_and(|&(s, e)| (e - s) > segs.0 * 0.85);
+            if covers_most
+                && let Ok(retry) =
+                    crate::autocut::detect_silence_gaps(Path::new(src), -26.0, 0.25, 0.04)
+            {
+                let rv: Vec<(f64, f64)> = retry
+                    .speech_segments
+                    .into_iter()
+                    .map(|s| (s.start_sec, s.end_sec))
+                    .collect();
+                let trims_lead = rv
+                    .first()
+                    .zip(segs.1.first())
+                    .is_some_and(|(a, b)| a.0 >= b.0 + 0.20);
+                if rv.len() >= 2 || trims_lead {
+                    segs.1 = rv;
+                }
+            }
+            cache.insert(src.to_string(), segs.1.clone());
+            segs.1
         };
 
         let clips = project.inspect().video_clips;
@@ -4532,6 +4557,182 @@ pub fn polish_subtitles(
         glossary_replacements,
         timing_nudged,
         clamped_short_or_overlap,
+        items,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CutSeamSmoothItem {
+    pub after_clip_index: usize,
+    pub cut_time_sec: f64,
+    pub delta_y: f64,
+    pub action: String,
+    pub transition_kind: Option<String>,
+    pub brightness_delta_left: f32,
+    pub brightness_delta_right: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CutSeamSmoothReport {
+    pub cuts_scanned: usize,
+    pub harsh_seams_found: usize,
+    pub transitions_added: usize,
+    pub brightness_nudged: usize,
+    pub skipped_existing: usize,
+    pub items: Vec<CutSeamSmoothItem>,
+}
+
+/// Genre-aware idempotent luminance-seam smoother:
+/// - Narrative/contemplative genres (`Documentary`, `Vlog`, `ExploreVlog`, `Explainer`, `KnowledgeTalk`):
+///   inserts handle-safe `Crossfade` / `BurnBlack` dissolves across harsh luminance jumps.
+/// - High-energy/hard-cut genres (`HypeMontage`, `Tvc`, `ShortDrama`, `Compare`, `PodcastClip`):
+///   gently nudges brightness across the seam (protecting low-key dark shots) instead of slowing cuts;
+///   `HypeMontage`/`Tvc` also add a crisp `0.18s` `FlashCut` on extreme (`>= 72`) jumps.
+pub fn smooth_cut_luminance_seams(
+    project: &mut TimelineProject,
+    genre: DirectorGenre,
+    min_delta_y: f64,
+) -> Result<CutSeamSmoothReport, RenderError> {
+    let thresh = min_delta_y.clamp(20.0, 90.0);
+    let cont = crate::audit::audit_cut_continuity(project, None)?;
+    let cuts_scanned = cont.cut_jumps.len();
+    let narrative = matches!(
+        genre,
+        DirectorGenre::Documentary
+            | DirectorGenre::Vlog
+            | DirectorGenre::ExploreVlog
+            | DirectorGenre::Explainer
+            | DirectorGenre::KnowledgeTalk
+    );
+
+    let mut harsh_seams_found = 0_usize;
+    let mut transitions_added = 0_usize;
+    let mut brightness_nudged = 0_usize;
+    let mut skipped_existing = 0_usize;
+    let mut items = Vec::new();
+    let mut dur_cache: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
+
+    for jump in cont.cut_jumps {
+        if jump.delta_y < thresh {
+            continue;
+        }
+        harsh_seams_found += 1;
+        let idx = jump.after_clip_index;
+        if idx + 1 >= project.video_track.len() {
+            continue;
+        }
+        if jump.softened_by_transition
+            || project
+                .transitions
+                .iter()
+                .any(|t| t.after_clip_index == idx)
+        {
+            skipped_existing += 1;
+            continue;
+        }
+
+        if narrative {
+            let (kind, dur, kind_lbl) = if jump.delta_y >= 68.0 {
+                (TransitionKind::BurnBlack, 0.40, "burn_black")
+            } else {
+                (TransitionKind::Crossfade, 0.38, "crossfade")
+            };
+            let left_dur = project.video_track[idx].duration_sec();
+            let right_dur = project.video_track[idx + 1].duration_sec();
+            if left_dur < dur + 0.35 || right_dur < dur + 0.35 {
+                continue;
+            }
+            // Attempt zero-drift handle extension before adding the transition
+            let half = dur * 0.5;
+            let l_src = project.video_track[idx].source.clone();
+            let l_max = *dur_cache.entry(l_src.clone()).or_insert_with(|| {
+                probe_media(Path::new(&l_src))
+                    .map(|i| i.duration_sec)
+                    .unwrap_or(0.0)
+            });
+            if l_max > 0.25 && project.video_track[idx].out_sec + half <= l_max - 0.02 {
+                project.video_track[idx].out_sec =
+                    ((project.video_track[idx].out_sec + half) * 100.0).round() / 100.0;
+            }
+            if project.video_track[idx + 1].in_sec >= half + 0.02 {
+                project.video_track[idx + 1].in_sec =
+                    ((project.video_track[idx + 1].in_sec - half) * 100.0).round() / 100.0;
+            }
+            if project.add_transition(idx, kind, dur).is_ok() {
+                transitions_added += 1;
+                items.push(CutSeamSmoothItem {
+                    after_clip_index: idx,
+                    cut_time_sec: jump.cut_time_sec,
+                    delta_y: jump.delta_y,
+                    action: "transition".to_string(),
+                    transition_kind: Some(kind_lbl.to_string()),
+                    brightness_delta_left: 0.0,
+                    brightness_delta_right: 0.0,
+                });
+            }
+        } else {
+            let lb = project.video_track[idx].brightness;
+            let rb = project.video_track[idx + 1].brightness;
+            if lb.abs() >= 0.04 || rb.abs() >= 0.04 {
+                skipped_existing += 1;
+                continue;
+            }
+            let step = ((jump.delta_y / 255.0) * 0.14).clamp(0.025, 0.055) as f32;
+            let (mut dl, mut dr) = if jump.y_before > jump.y_after {
+                (-step, step)
+            } else {
+                (step, -step)
+            };
+            // Protect dark low-key shots from milky shadow lift
+            if jump.y_before < 60.0 && dl > 0.025 {
+                dl = 0.025;
+            }
+            if jump.y_after < 60.0 && dr > 0.025 {
+                dr = 0.025;
+            }
+            project.video_track[idx].brightness = (lb + dl).clamp(-0.12, 0.12);
+            project.video_track[idx + 1].brightness = (rb + dr).clamp(-0.12, 0.12);
+            brightness_nudged += 1;
+
+            let mut added_flash: Option<String> = None;
+            if matches!(genre, DirectorGenre::HypeMontage | DirectorGenre::Tvc)
+                && jump.delta_y >= 72.0
+                && project.video_track[idx].duration_sec() >= 0.70
+                && project.video_track[idx + 1].duration_sec() >= 0.70
+                && project
+                    .add_transition(idx, TransitionKind::FlashCut, 0.18)
+                    .is_ok()
+            {
+                transitions_added += 1;
+                added_flash = Some("flash_cut".to_string());
+            }
+
+            items.push(CutSeamSmoothItem {
+                after_clip_index: idx,
+                cut_time_sec: jump.cut_time_sec,
+                delta_y: jump.delta_y,
+                action: if added_flash.is_some() {
+                    "brightness+flash".to_string()
+                } else {
+                    "brightness_nudge".to_string()
+                },
+                transition_kind: added_flash,
+                brightness_delta_left: (dl * 1000.0).round() / 1000.0,
+                brightness_delta_right: (dr * 1000.0).round() / 1000.0,
+            });
+        }
+    }
+
+    if transitions_added > 0 {
+        crate::grade::clamp_tracks_to_timeline_duration(project);
+    }
+
+    Ok(CutSeamSmoothReport {
+        cuts_scanned,
+        harsh_seams_found,
+        transitions_added,
+        brightness_nudged,
+        skipped_existing,
         items,
     })
 }

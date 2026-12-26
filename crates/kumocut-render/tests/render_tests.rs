@@ -9528,3 +9528,198 @@ fn v2101_overlay_cut_snap_subtitle_polish_and_intra_act_sort() {
         .unwrap();
     assert!((hb.volume_db - (-18.5)).abs() < 0.01, "{hb:?}");
 }
+
+#[test]
+fn v2105_cut_seams_social_delivery_pack_and_rain_onset() {
+    use kumocut_render::{
+        DirectorGenre, build_social_delivery_pack, polish_subtitles, smooth_cut_luminance_seams,
+    };
+
+    let tmp = TempDir::new().unwrap();
+    let bright = tmp.path().join("bright.mp4");
+    let dark = tmp.path().join("dark.mp4");
+    for (p, col) in [(&bright, "0xE8EEF5"), (&dark, "0x0A1018")] {
+        run_ffmpeg_ok(&[
+            "-f",
+            "lavfi",
+            "-i",
+            &format!("color=c={col}:size=320x180:rate=24:duration=5.0"),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            p.to_str().unwrap(),
+        ]);
+    }
+
+    // 1. Documentary inserts dissolve/burn_black across harsh bright->dark seam (idempotent)
+    let mut dp = TimelineProject::new_with_preset("v2105_doc", ProjectPreset::Landscape16x9);
+    dp.add_video_clip(
+        bright.to_string_lossy().to_string(),
+        0.5,
+        3.5,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    dp.add_video_clip(
+        dark.to_string_lossy().to_string(),
+        0.5,
+        3.5,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let sm1 = smooth_cut_luminance_seams(&mut dp, DirectorGenre::Documentary, 45.0).unwrap();
+    assert_eq!(sm1.harsh_seams_found, 1, "{sm1:?}");
+    assert_eq!(sm1.transitions_added, 1, "{sm1:?}");
+    let sm2 = smooth_cut_luminance_seams(&mut dp, DirectorGenre::Documentary, 45.0).unwrap();
+    assert_eq!(sm2.transitions_added, 0, "must be idempotent: {sm2:?}");
+    assert_eq!(sm2.skipped_existing, 1, "{sm2:?}");
+
+    // HypeMontage nudges brightness gently across bright->dark seam (no slow crossfade)
+    let mut hp = TimelineProject::new_with_preset("v2105_hype", ProjectPreset::Landscape16x9);
+    hp.add_video_clip(
+        bright.to_string_lossy().to_string(),
+        0.5,
+        3.5,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    hp.add_video_clip(
+        dark.to_string_lossy().to_string(),
+        0.5,
+        3.5,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let hm = smooth_cut_luminance_seams(&mut hp, DirectorGenre::HypeMontage, 45.0).unwrap();
+    assert_eq!(hm.brightness_nudged, 1, "{hm:?}");
+    assert!(
+        hp.video_track[0].brightness < 0.0,
+        "{:?}",
+        hp.video_track[0]
+    );
+    assert!(
+        hp.video_track[1].brightness > 0.0,
+        "{:?}",
+        hp.video_track[1]
+    );
+
+    // 2. Social delivery pack emits manifest, metadata_cn_en.md, thumbnail, SRT, VTT & chapters
+    dp.add_subtitle(
+        0.4,
+        2.6,
+        "测试双语发布包",
+        kumocut_timeline::SubtitleStyle::Cinema,
+        kumocut_timeline::SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    dp.add_vector_overlay(
+        0.2,
+        2.8,
+        0.08,
+        0.72,
+        kumocut_timeline::VectorOverlayKind::LowerThird {
+            title: "夜海灯塔".to_string(),
+            subtitle: "纪实短片".to_string(),
+            accent_color: "#F59E0B".to_string(),
+            align: kumocut_timeline::NameplateAlign::Left,
+        },
+    )
+    .unwrap();
+    let pack_dir = tmp.path().join("delivery_pack");
+    let pack =
+        build_social_delivery_pack(&dp, &pack_dir, None, DirectorGenre::Documentary).unwrap();
+    assert!(
+        std::path::Path::new(&pack.manifest_json).exists(),
+        "{pack:?}"
+    );
+    assert!(std::path::Path::new(&pack.metadata_md).exists(), "{pack:?}");
+    assert!(
+        std::fs::metadata(&pack.thumbnail_png).unwrap().len() > 1000,
+        "{pack:?}"
+    );
+    assert!(
+        pack.srt_path.is_some() && pack.vtt_path.is_some(),
+        "{pack:?}"
+    );
+    assert!(
+        std::path::Path::new(&pack.chapters_path).exists(),
+        "{pack:?}"
+    );
+    assert!(pack.suggested_titles.len() >= 3, "{pack:?}");
+    assert!(pack.hashtags.len() >= 4, "{pack:?}");
+
+    // 3. Rain-floor -26 dB pink noise (max ~ -28 dB: triggers -35 -> -26 dB VAD fallback) + -8 dB tone @ 1.2s
+    let rain_clip = tmp.path().join("rain_talk.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x111827:size=320x180:rate=24:duration=5.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "anoisesrc=c=pink:r=44100:d=5.0,volume=-26dB",
+        "-f",
+        "lavfi",
+        "-i",
+        "anullsrc=r=44100:cl=mono:d=1.2",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=44100:duration=3.8,volume=-8dB",
+        "-filter_complex",
+        "[2:a][3:a]concat=n=2:v=0:a=1[sp];[1:a][sp]amix=inputs=2:duration=first:normalize=0[a]",
+        "-map",
+        "0:v",
+        "-map",
+        "[a]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        rain_clip.to_str().unwrap(),
+    ]);
+    let mut rp = TimelineProject::new_with_preset("v2105_rain", ProjectPreset::ShortDrama9x16);
+    rp.add_video_clip(
+        rain_clip.to_string_lossy().to_string(),
+        0.0,
+        5.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    rp.add_subtitle(
+        0.2,
+        3.5,
+        "雨夜开棺",
+        kumocut_timeline::SubtitleStyle::Punch,
+        kumocut_timeline::SubtitlePosition::Bottom,
+    )
+    .unwrap();
+    let pr = polish_subtitles(&mut rp, &[], true).unwrap();
+    assert_eq!(pr.timing_nudged, 1, "{pr:?}");
+    assert!(
+        rp.subtitle_track[0].start_sec >= 1.0,
+        "{:?}",
+        rp.subtitle_track[0]
+    );
+}
