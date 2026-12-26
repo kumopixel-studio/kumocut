@@ -26,13 +26,13 @@ use kumocut_render::{
     WhisperCliBackend, align_cuts_to_speech, analyze_audio_energy_with_spacing,
     analyze_media_library, analyze_video, apply_brand_kit, apply_breathing_end_card,
     apply_choreographed_speed_ramps, apply_dialogue_j_cuts, apply_edge_safe_blur_fill,
-    apply_focal_ken_burns, apply_genre_cinema_look, apply_smart_transitions_with_l_cut,
-    apply_text_edits, apply_transcript_to_project, audit_audio, audit_audio_continuity,
-    audit_audio_mix_balance, audit_clip_framing, audit_cut_continuity, audit_documentary,
-    audit_publish_readiness, audit_retention_pacing, audit_story_coherence,
+    apply_focal_ken_burns, apply_genre_cinema_look, apply_outro_breathing_hold,
+    apply_smart_transitions_with_l_cut, apply_text_edits, apply_transcript_to_project, audit_audio,
+    audit_audio_continuity, audit_audio_mix_balance, audit_clip_framing, audit_cut_continuity,
+    audit_documentary, audit_publish_readiness, audit_retention_pacing, audit_story_coherence,
     audit_subtitle_readability, audit_transition_harmony, audit_visual_overlays,
-    auto_balance_audio_mix, auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters,
-    auto_grade_project, auto_punch_in_project, auto_reframe_project,
+    audit_visual_pacing, auto_balance_audio_mix, auto_cut_into_project, auto_fix_quality_gate,
+    auto_generate_chapters, auto_grade_project, auto_punch_in_project, auto_reframe_project,
     auto_reframe_project_with_mode, auto_sfx_project, balance_live_ambience, build_chapter_cards,
     build_cold_open_hook, build_editable_transcript, build_editable_transcript_from_subtitles,
     build_short_project_from_candidate, build_social_delivery_pack, compare_media_shots,
@@ -1146,6 +1146,14 @@ enum TimelineCommands {
         project: PathBuf,
         #[arg(long, default_value = "documentary")]
         genre: String,
+    },
+    /// Idempotently append a silent visual outro breathing hold and smooth closing FadeOut.
+    OutroHold {
+        project: PathBuf,
+        #[arg(long, default_value_t = 0.6)]
+        extra_hold_sec: f64,
+        #[arg(long, default_value_t = 1.1)]
+        fade_sec: f64,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -2295,6 +2303,8 @@ enum AuditCommands {
     Framing { project: PathBuf },
     /// Audit transition harmony (color/luma crossfade clashes, long dissolves, crowded pairs, overuse).
     Transitions { project: PathBuf },
+    /// Audit visual cut pacing (same-source jump cuts, sub-0.65s flash clips, abrupt VO-to-end cuts).
+    VisualPacing { project: PathBuf },
 }
 
 fn emit<T: serde::Serialize>(json_mode: bool, value: &T, human: &str) -> Result<()> {
@@ -4132,6 +4142,23 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                 ),
             )
         }
+        TimelineCommands::OutroHold {
+            project,
+            extra_hold_sec,
+            fade_sec,
+        } => {
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(apply_outro_breathing_hold(p, extra_hold_sec, fade_sec)?)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Outro breathing hold: applied={} +{:.2}s fade={:.2}s reason={}",
+                    report.applied, report.hold_added_sec, report.fade_out_sec, report.reason
+                ),
+            )
+        }
         TimelineCommands::AddSplitScreen {
             project,
             left_source,
@@ -5583,6 +5610,21 @@ fn handle_audit(json_mode: bool, action: AuditCommands) -> Result<()> {
                     report.color_clash_count,
                     report.duration_issues,
                     report.crowded_pairs
+                ),
+            )
+        }
+        AuditCommands::VisualPacing { project } => {
+            let proj = load_project(&project)?;
+            let report = audit_visual_pacing(&proj)?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Visual pacing audit: score={}/100 jump_cuts={} flash_clips={} abrupt_outro={}",
+                    report.visual_pacing_score_0_100,
+                    report.jump_cut_count,
+                    report.flash_clip_count,
+                    report.abrupt_outro
                 ),
             )
         }

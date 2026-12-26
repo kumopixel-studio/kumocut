@@ -2533,3 +2533,123 @@ fn cli_v2134_audit_transitions_and_rebalance() {
     let t_good = run_cli_json(&["audit", "transitions", &proj]);
     assert_eq!(t_good["harmony_score_0_100"], 100, "{t_good}");
 }
+
+#[test]
+fn cli_v2138_visual_pacing_and_outro_hold() {
+    let dir = TempDir::new().expect("tempdir");
+    let blue_mp4 = dir.path().join("blue.mp4");
+    let warm_mp4 = dir.path().join("warm.mp4");
+    let vo_wav = dir.path().join("vo.wav");
+    for (p, color) in [(&blue_mp4, "0x1055D8"), (&warm_mp4, "0x7A421A")] {
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:size=640x360:rate=24:duration=6.0"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-y",
+                ])
+                .arg(p)
+                .status()
+                .expect("ffmpeg")
+                .success()
+        );
+    }
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:d=6.0",
+                "-c:a",
+                "pcm_s16le",
+                "-y",
+            ])
+            .arg(&vo_wav)
+            .status()
+            .expect("vo ffmpeg")
+            .success()
+    );
+
+    let proj_path = dir.path().join("v2138_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2138_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &blue_mp4.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "3.5",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &warm_mp4.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "3.5",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-audio-bed",
+        &proj,
+        "--source",
+        &vo_wav.to_string_lossy(),
+        "--kind",
+        "voiceover",
+        "--start",
+        "0.2",
+        "--end",
+        "6.0",
+    ]);
+
+    let vp_bad = run_cli_json(&["audit", "visual-pacing", &proj]);
+    assert_eq!(vp_bad["abrupt_outro"], true, "{vp_bad}");
+    assert!(
+        vp_bad["visual_pacing_score_0_100"].as_u64().unwrap() < 100,
+        "{vp_bad}"
+    );
+
+    let h1 = run_cli_json(&[
+        "timeline",
+        "outro-hold",
+        &proj,
+        "--extra-hold-sec",
+        "0.6",
+        "--fade-sec",
+        "1.1",
+    ]);
+    assert_eq!(h1["applied"], true, "{h1}");
+    let h2 = run_cli_json(&["timeline", "outro-hold", &proj]);
+    assert_eq!(h2["applied"], false, "{h2}");
+
+    let vp_good = run_cli_json(&["audit", "visual-pacing", &proj]);
+    assert_eq!(vp_good["abrupt_outro"], false, "{vp_good}");
+    assert_eq!(vp_good["visual_pacing_score_0_100"], 100, "{vp_good}");
+}

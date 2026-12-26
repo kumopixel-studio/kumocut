@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 146);
+    assert_eq!(tools.len(), 148);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"audit_visual_pacing"));
+    assert!(tool_names.contains(&"timeline_apply_outro_hold"));
     assert!(tool_names.contains(&"audit_transition_harmony"));
     assert!(tool_names.contains(&"timeline_rebalance_transitions"));
     assert!(tool_names.contains(&"audit_clip_framing"));
@@ -1756,4 +1758,80 @@ fn mcp_v2134_transition_harmony_and_rebalance() {
     assert_eq!(rb2["upgraded_to_burn_black"], 0, "{rb2}");
     let t_good = parse_tool_payload(&resps[7]);
     assert_eq!(t_good["harmony_score_0_100"], 100, "{t_good}");
+}
+
+#[test]
+fn mcp_v2138_visual_pacing_and_outro_hold() {
+    let dir = TempDir::new().expect("tempdir");
+    let blue_mp4 = dir.path().join("blue.mp4");
+    let warm_mp4 = dir.path().join("warm.mp4");
+    let vo_wav = dir.path().join("vo.wav");
+    for (p, color) in [(&blue_mp4, "0x1055D8"), (&warm_mp4, "0x7A421A")] {
+        assert!(
+            Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    &format!("color=c={color}:size=640x360:rate=24:duration=6.0"),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-y",
+                ])
+                .arg(p)
+                .status()
+                .expect("ffmpeg")
+                .success()
+        );
+    }
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:d=6.0",
+                "-c:a",
+                "pcm_s16le",
+                "-y",
+            ])
+            .arg(&vo_wav)
+            .status()
+            .expect("vo ffmpeg")
+            .success()
+    );
+
+    let project_path = dir.path().join("v2138.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2138","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":blue_mp4.to_string_lossy(),"in_sec":0.0,"out_sec":3.5}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":warm_mp4.to_string_lossy(),"in_sec":0.0,"out_sec":3.5}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_add_audio_bed","arguments":{"project":proj,"source":vo_wav.to_string_lossy(),"kind":"voiceover","start_sec":0.2,"end_sec":6.0}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"audit_visual_pacing","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_apply_outro_hold","arguments":{"project":proj,"extra_hold_sec":0.6,"fade_sec":1.1}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"timeline_apply_outro_hold","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"audit_visual_pacing","arguments":{"project":proj}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(4) {
+        parse_tool_payload(r);
+    }
+    let vp_bad = parse_tool_payload(&resps[4]);
+    assert_eq!(vp_bad["abrupt_outro"], true, "{vp_bad}");
+    let h1 = parse_tool_payload(&resps[5]);
+    assert_eq!(h1["applied"], true, "{h1}");
+    let h2 = parse_tool_payload(&resps[6]);
+    assert_eq!(h2["applied"], false, "{h2}");
+    let vp_good = parse_tool_payload(&resps[7]);
+    assert_eq!(vp_good["abrupt_outro"], false, "{vp_good}");
+    assert_eq!(vp_good["visual_pacing_score_0_100"], 100, "{vp_good}");
 }

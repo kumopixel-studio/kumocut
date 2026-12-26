@@ -23,14 +23,15 @@ use kumocut_render::{
     align_cuts_to_speech, analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
     apply_brand_kit, apply_breathing_end_card, apply_choreographed_speed_ramps,
     apply_dialogue_j_cuts, apply_edge_safe_blur_fill, apply_focal_ken_burns,
-    apply_genre_cinema_look, apply_smart_transitions_with_l_cut, apply_text_edits,
-    apply_transcript_to_project, audit_audio, audit_audio_continuity, audit_audio_mix_balance,
-    audit_clip_framing, audit_cut_continuity, audit_documentary, audit_publish_readiness,
-    audit_retention_pacing, audit_story_coherence, audit_subtitle_readability,
-    audit_transition_harmony, audit_visual_overlays, auto_balance_audio_mix, auto_cut_into_project,
-    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_sfx_project, balance_live_ambience, build_chapter_cards,
-    build_cold_open_hook, build_editable_transcript, build_editable_transcript_from_subtitles,
+    apply_genre_cinema_look, apply_outro_breathing_hold, apply_smart_transitions_with_l_cut,
+    apply_text_edits, apply_transcript_to_project, audit_audio, audit_audio_continuity,
+    audit_audio_mix_balance, audit_clip_framing, audit_cut_continuity, audit_documentary,
+    audit_publish_readiness, audit_retention_pacing, audit_story_coherence,
+    audit_subtitle_readability, audit_transition_harmony, audit_visual_overlays,
+    audit_visual_pacing, auto_balance_audio_mix, auto_cut_into_project, auto_fix_quality_gate,
+    auto_generate_chapters, auto_grade_project, auto_punch_in_project, auto_reframe_project,
+    auto_sfx_project, balance_live_ambience, build_chapter_cards, build_cold_open_hook,
+    build_editable_transcript, build_editable_transcript_from_subtitles,
     build_short_project_from_candidate, build_social_delivery_pack, compare_media_shots,
     detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
     detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
@@ -2304,6 +2305,20 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 .map_err(|e: String| anyhow!(e))?;
             let (report, _) =
                 mutate_project(proj_path, |p| Ok(rebalance_genre_transitions(p, genre)?))?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "audit_visual_pacing" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let proj = load_project(proj_path)?;
+            Ok(serde_json::to_value(audit_visual_pacing(&proj)?)?)
+        }
+        "timeline_apply_outro_hold" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let extra_hold_sec = opt_f64(args, "extra_hold_sec").unwrap_or(0.6);
+            let fade_sec = opt_f64(args, "fade_sec").unwrap_or(1.1);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(apply_outro_breathing_hold(p, extra_hold_sec, fade_sec)?)
+            })?;
             Ok(serde_json::to_value(report)?)
         }
         "timeline_apply_look" => {
@@ -4679,6 +4694,30 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "project": { "type": "string" },
                     "genre": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "audit_visual_pacing",
+            "description": "Read-only audit of visual cut pacing: sub-0.65s flash clips, same-source near-identical jump cuts without transitions, and abrupt VO-to-end cuts lacking breathing hold or closing FadeOut.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_apply_outro_hold",
+            "description": "Idempotently append a silent visual outro breathing hold within source headroom, extending trailing BGM/ChapterBar/ProgressTracker beds and aligning a smooth closing FadeOut.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "extra_hold_sec": { "type": "number" },
+                    "fade_sec": { "type": "number" }
                 },
                 "required": ["project"]
             }
