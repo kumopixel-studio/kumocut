@@ -5312,3 +5312,498 @@ pub fn balance_live_ambience(
         items,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OverlaySubjectMoveItem {
+    pub overlay_id: String,
+    pub kind: String,
+    pub old_x: f64,
+    pub old_y: f64,
+    pub new_x: f64,
+    pub new_y: f64,
+    pub old_busyness: f64,
+    pub new_busyness: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubjectOverlayDodgeReport {
+    pub overlays_scanned: usize,
+    pub overlays_moved: usize,
+    pub frames_analyzed: usize,
+    pub items: Vec<OverlaySubjectMoveItem>,
+}
+
+fn region_visual_busyness(
+    rgba: &[u8],
+    w: u32,
+    h: u32,
+    norm_x: f64,
+    norm_y: f64,
+    box_w: f64,
+    box_h: f64,
+) -> f64 {
+    if w < 4 || h < 4 || rgba.len() < (w as usize * h as usize * 4) {
+        return 0.0;
+    }
+    let x0 = (((norm_x - box_w * 0.5).clamp(0.0, 0.96)) * w as f64).floor() as u32;
+    let x1 = (((norm_x + box_w * 0.5).clamp(0.04, 1.0)) * w as f64)
+        .ceil()
+        .min((w - 1) as f64) as u32;
+    let y0 = (((norm_y - box_h * 0.5).clamp(0.0, 0.96)) * h as f64).floor() as u32;
+    let y1 = (((norm_y + box_h * 0.5).clamp(0.04, 1.0)) * h as f64)
+        .ceil()
+        .min((h - 1) as f64) as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return 0.0;
+    }
+    let luma_at = |px: u32, py: u32| -> f64 {
+        let off = ((py * w + px) * 4) as usize;
+        0.2126 * rgba[off] as f64 + 0.7152 * rgba[off + 1] as f64 + 0.0722 * rgba[off + 2] as f64
+    };
+    let mut sum = 0.0_f64;
+    let mut count = 0_usize;
+    for py in y0..y1 {
+        for px in x0..x1 {
+            let l = luma_at(px, py);
+            let gx = (luma_at(px + 1, py) - l).abs();
+            let gy = (luma_at(px, py + 1) - l).abs();
+            let off = ((py * w + px) * 4) as usize;
+            let r = rgba[off] as f64;
+            let g = rgba[off + 1] as f64;
+            let b = rgba[off + 2] as f64;
+            let sat = r.max(g).max(b) - r.min(g).min(b);
+            sum += gx + gy + 0.35 * sat;
+            count += 1;
+        }
+    }
+    if count == 0 { 0.0 } else { sum / count as f64 }
+}
+
+/// Samples the active video frame under each editorial overlay card and idempotently moves cards
+/// away from visually busy focal subjects (logos, faces, high-contrast heroes) into calm areas
+/// while avoiding collisions with `ChapterBar`, bottom subtitles, `AudioVisualizer`, and other cards.
+pub fn reposition_overlays_for_subject(
+    project: &mut TimelineProject,
+) -> Result<SubjectOverlayDodgeReport, RenderError> {
+    if project.video_track.is_empty() || project.vector_overlays.is_empty() {
+        return Ok(SubjectOverlayDodgeReport {
+            overlays_scanned: project.vector_overlays.len(),
+            overlays_moved: 0,
+            frames_analyzed: 0,
+            items: Vec::new(),
+        });
+    }
+
+    let is_portrait = project.canvas.height > project.canvas.width;
+    let clips = project.inspect().video_clips;
+    let mut frame_cache: HashMap<(String, i64), Option<Vec<u8>>> = HashMap::new();
+    let mut frames_analyzed = 0_usize;
+    let mut overlays_scanned = 0_usize;
+    let mut items = Vec::new();
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+
+    let orig_overlays = project.vector_overlays.clone();
+    for i in 0..project.vector_overlays.len() {
+        let ov_kind = project.vector_overlays[i].kind.clone();
+        let (kind_name, is_loc, box_w, box_h) = match &ov_kind {
+            VectorOverlayKind::QuoteCard { .. } => ("quote_card", false, 0.42, 0.16),
+            VectorOverlayKind::InfoCard { .. } => ("info_card", false, 0.34, 0.16),
+            VectorOverlayKind::StatCallout { .. } => ("stat_callout", false, 0.28, 0.14),
+            VectorOverlayKind::LocationStamp { .. } => ("location_stamp", true, 0.24, 0.10),
+            VectorOverlayKind::LowerThird { .. } => ("lower_third", false, 0.36, 0.12),
+            VectorOverlayKind::CompareLabel { .. } => ("compare_label", false, 0.38, 0.10),
+            _ => continue,
+        };
+        overlays_scanned += 1;
+
+        let ov_start = project.vector_overlays[i].start_sec;
+        let ov_end = project.vector_overlays[i].end_sec;
+        let old_x = project.vector_overlays[i].x;
+        let old_y = project.vector_overlays[i].y;
+        let mid_t = (ov_start + ov_end) * 0.5;
+        let Some(clip) = clips
+            .iter()
+            .find(|c| mid_t >= c.timeline_start_sec - 0.05 && mid_t <= c.timeline_end_sec + 0.05)
+        else {
+            continue;
+        };
+        let speed = project
+            .video_track
+            .iter()
+            .find(|c| c.id == clip.id)
+            .map(|c| c.effective_speed())
+            .unwrap_or(1.0);
+        let src_t = (clip.in_sec + (mid_t - clip.timeline_start_sec).max(0.0) * speed)
+            .clamp(clip.in_sec, (clip.out_sec - 0.05).max(clip.in_sec));
+        let cache_key = (clip.source.clone(), (src_t * 4.0).round() as i64);
+        let rgba_opt = frame_cache.entry(cache_key).or_insert_with(|| {
+            let p = Path::new(&clip.source);
+            if !p.exists() {
+                return None;
+            }
+            frames_analyzed += 1;
+            crate::storyboard::extract_scaled_rgba_frame(p, src_t, 320, 180).ok()
+        });
+        let Some(rgba) = rgba_opt.as_ref() else {
+            continue;
+        };
+
+        let cur_busy = region_visual_busyness(rgba, 320, 180, old_x, old_y, box_w, box_h);
+        if cur_busy < 6.0 {
+            continue;
+        }
+
+        let has_overlap_chapter = orig_overlays.iter().enumerate().any(|(j, other)| {
+            j != i
+                && matches!(other.kind, VectorOverlayKind::ChapterBar { .. })
+                && other.end_sec > ov_start + 0.1
+                && other.start_sec < ov_end - 0.1
+        });
+        let has_overlap_bottom_sub = project.subtitle_track.iter().any(|s| {
+            s.end_sec > ov_start + 0.1
+                && s.start_sec < ov_end - 0.1
+                && matches!(
+                    s.position,
+                    SubtitlePosition::Bottom
+                        | SubtitlePosition::BottomLeft
+                        | SubtitlePosition::BottomRight
+                )
+        });
+
+        let candidates: Vec<(f64, f64)> = if is_portrait {
+            if is_loc {
+                vec![(0.28, 0.18), (0.72, 0.18), (0.28, 0.24), (0.72, 0.24)]
+            } else {
+                vec![(0.50, 0.22), (0.50, 0.30), (0.50, 0.40)]
+            }
+        } else if is_loc {
+            let mut c = vec![(0.18, 0.22), (0.82, 0.22)];
+            if !has_overlap_chapter {
+                c.push((0.18, 0.16));
+                c.push((0.82, 0.16));
+            }
+            c
+        } else {
+            vec![
+                (0.50, 0.22),
+                (0.28, 0.24),
+                (0.72, 0.24),
+                (0.28, 0.48),
+                (0.72, 0.48),
+                (0.50, 0.48),
+            ]
+        };
+
+        let mut best: Option<(f64, f64, f64)> = None;
+        for (cx, cy) in candidates {
+            if has_overlap_chapter && cy - box_h * 0.5 < 0.12 {
+                continue;
+            }
+            if has_overlap_bottom_sub && cy + box_h * 0.5 > 0.72 {
+                continue;
+            }
+            if let Some(viz) = &project.audio_visualizer {
+                let vy0 = viz.y_ratio as f64 - 0.02;
+                let vy1 = (viz.y_ratio + viz.height_ratio) as f64 + 0.02;
+                let cy0 = cy - box_h * 0.5;
+                let cy1 = cy + box_h * 0.5;
+                if cy1 > vy0 && cy0 < vy1 {
+                    continue;
+                }
+            }
+            let mut probe_ov = project.vector_overlays[i].clone();
+            probe_ov.x = cx;
+            probe_ov.y = cy;
+            let collides = project
+                .vector_overlays
+                .iter()
+                .enumerate()
+                .any(|(j, other)| {
+                    j != i && crate::audit::vector_overlays_collide(&probe_ov, other)
+                });
+            if collides {
+                continue;
+            }
+            let busy = region_visual_busyness(rgba, 320, 180, cx, cy, box_w, box_h);
+            if best.is_none_or(|(_, _, bb)| busy < bb) {
+                best = Some((cx, cy, busy));
+            }
+        }
+
+        if let Some((bx, by, best_busy)) = best
+            && best_busy * 1.25 < cur_busy
+            && ((bx - old_x).abs() + (by - old_y).abs()) >= 0.08
+        {
+            project.vector_overlays[i].x = bx;
+            project.vector_overlays[i].y = by;
+            items.push(OverlaySubjectMoveItem {
+                overlay_id: project.vector_overlays[i].id.clone(),
+                kind: kind_name.to_string(),
+                old_x: r2(old_x),
+                old_y: r2(old_y),
+                new_x: r2(bx),
+                new_y: r2(by),
+                old_busyness: r2(cur_busy),
+                new_busyness: r2(best_busy),
+            });
+        }
+    }
+
+    let overlays_moved = items.len();
+    Ok(SubjectOverlayDodgeReport {
+        overlays_scanned,
+        overlays_moved,
+        frames_analyzed,
+        items,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitlePhrasingItem {
+    pub subtitle_id: String,
+    pub action: String,
+    pub before_text: String,
+    pub after_text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SubtitlePhrasingReport {
+    pub subtitles_scanned: usize,
+    pub before_issues: usize,
+    pub after_issues: usize,
+    pub cues_rebalanced: usize,
+    pub dangling_splits_fixed: usize,
+    pub orphan_cues_merged: usize,
+    pub phrasing_score_0_100: u32,
+    pub items: Vec<SubtitlePhrasingItem>,
+}
+
+fn sub_display_units(s: &str) -> f64 {
+    s.replace("**", "")
+        .chars()
+        .map(|c| if c.is_ascii() { 0.55 } else { 1.0 })
+        .sum()
+}
+
+fn count_phrasing_issues(subs: &[kumocut_timeline::SubtitleItem], max_units: f64) -> usize {
+    let mut issues = 0_usize;
+    for i in 0..subs.len() {
+        if i + 1 < subs.len() {
+            let gap = subs[i + 1].start_sec - subs[i].end_sec;
+            if gap <= 0.65
+                && crate::voice::is_dangling_cjk_tail(&subs[i].text)
+                && sub_display_units(&subs[i].text) <= max_units + 1.0
+            {
+                let next_ok = (!subs[i].words.is_empty() && subs[i + 1].words.len() >= 2)
+                    || (subs[i].words.is_empty() && sub_display_units(&subs[i + 1].text) >= 4.0);
+                if next_ok {
+                    issues += 1;
+                }
+            }
+        }
+        if i > 0 {
+            let gap = subs[i].start_sec - subs[i - 1].end_sec;
+            let u_cur = sub_display_units(&subs[i].text);
+            let u_prev = sub_display_units(&subs[i - 1].text);
+            if u_cur <= 3.0 && gap <= 0.55 && u_prev + u_cur <= max_units + 1.5 {
+                issues += 1;
+            }
+        }
+    }
+    issues
+}
+
+/// Idempotently repairs dangling CJK verb/particle subtitle splits (e.g. `"把巨大的火箭推向"` +
+/// `"发射台 用克制与耐心"`) and merges tiny orphan trailing cues (`<= 3.0` units) into adjacent
+/// cues when room permits, preserving exact `TimedWord` boundaries when present.
+pub fn rebalance_subtitle_phrasing(project: &mut TimelineProject) -> SubtitlePhrasingReport {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let is_vert = project.canvas.height > project.canvas.width;
+    let max_units = if is_vert { 13.5 } else { 21.0 };
+    let subtitles_scanned = project.subtitle_track.len();
+    if subtitles_scanned < 2 {
+        return SubtitlePhrasingReport {
+            subtitles_scanned,
+            before_issues: 0,
+            after_issues: 0,
+            cues_rebalanced: 0,
+            dangling_splits_fixed: 0,
+            orphan_cues_merged: 0,
+            phrasing_score_0_100: 100,
+            items: Vec::new(),
+        };
+    }
+
+    let before_issues = count_phrasing_issues(&project.subtitle_track, max_units);
+    let mut dangling_splits_fixed = 0_usize;
+    let mut orphan_cues_merged = 0_usize;
+    let mut items = Vec::new();
+
+    // Pass 1: Dangling CJK split repair across adjacent pairs
+    for i in 0..(project.subtitle_track.len() - 1) {
+        let gap = project.subtitle_track[i + 1].start_sec - project.subtitle_track[i].end_sec;
+        if gap > 0.65 || !crate::voice::is_dangling_cjk_tail(&project.subtitle_track[i].text) {
+            continue;
+        }
+        let u_cur = sub_display_units(&project.subtitle_track[i].text);
+        if !project.subtitle_track[i].words.is_empty()
+            && project.subtitle_track[i + 1].words.len() >= 2
+        {
+            let w0_units = sub_display_units(&project.subtitle_track[i + 1].words[0].text);
+            if u_cur + w0_units <= max_units + 2.0 {
+                let before_text = format!(
+                    "{} | {}",
+                    project.subtitle_track[i].text,
+                    project.subtitle_track[i + 1].text
+                );
+                let w0 = project.subtitle_track[i + 1].words.remove(0);
+                let new_end = r2(w0.end_sec.max(project.subtitle_track[i].end_sec));
+                let next_start = r2(project.subtitle_track[i + 1].words[0]
+                    .start_sec
+                    .max(new_end));
+                let moved_tok = w0.text.clone();
+                project.subtitle_track[i].words.push(w0);
+                project.subtitle_track[i].text =
+                    format!("{}{}", project.subtitle_track[i].text.trim_end(), moved_tok);
+                let stripped = project.subtitle_track[i + 1]
+                    .text
+                    .trim_start()
+                    .strip_prefix(&moved_tok)
+                    .map(|s| s.trim_start().to_string())
+                    .unwrap_or_else(|| {
+                        project.subtitle_track[i + 1]
+                            .words
+                            .iter()
+                            .map(|w| w.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("")
+                    });
+                project.subtitle_track[i + 1].text = stripped;
+                project.subtitle_track[i].end_sec = new_end;
+                project.subtitle_track[i + 1].start_sec = next_start;
+                let after_text = format!(
+                    "{} | {}",
+                    project.subtitle_track[i].text,
+                    project.subtitle_track[i + 1].text
+                );
+                dangling_splits_fixed += 1;
+                items.push(SubtitlePhrasingItem {
+                    subtitle_id: project.subtitle_track[i].id.clone(),
+                    action: "fix_dangling_split".to_string(),
+                    before_text,
+                    after_text,
+                });
+            }
+        } else if project.subtitle_track[i].words.is_empty()
+            && sub_display_units(&project.subtitle_track[i + 1].text) >= 4.0
+        {
+            let next_t = project.subtitle_track[i + 1].text.trim_start();
+            let head_tok: String = if let Some(pos) = next_t
+                .find(|c: char| c.is_whitespace() || matches!(c, '，' | ',' | '。' | '、' | '；'))
+                && pos > 0
+            {
+                next_t[..pos].to_string()
+            } else {
+                next_t.chars().take(3).collect()
+            };
+            let rest = next_t
+                .strip_prefix(&head_tok)
+                .unwrap_or("")
+                .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '，' | ',' | '、'))
+                .to_string();
+            let head_u = sub_display_units(&head_tok);
+            let rest_u = sub_display_units(&rest);
+            if !head_tok.is_empty() && rest_u >= 2.0 && u_cur + head_u <= max_units + 2.0 {
+                let before_text = format!(
+                    "{} | {}",
+                    project.subtitle_track[i].text,
+                    project.subtitle_track[i + 1].text
+                );
+                let next_s = project.subtitle_track[i + 1].start_sec;
+                let next_e = project.subtitle_track[i + 1].end_sec;
+                let frac = (head_u / (head_u + rest_u)).clamp(0.10, 0.55);
+                let split_t = r2(next_s + (next_e - next_s) * frac);
+                project.subtitle_track[i].text =
+                    format!("{}{}", project.subtitle_track[i].text.trim_end(), head_tok);
+                project.subtitle_track[i + 1].text = rest;
+                project.subtitle_track[i].end_sec = split_t;
+                project.subtitle_track[i + 1].start_sec = split_t;
+                let after_text = format!(
+                    "{} | {}",
+                    project.subtitle_track[i].text,
+                    project.subtitle_track[i + 1].text
+                );
+                dangling_splits_fixed += 1;
+                items.push(SubtitlePhrasingItem {
+                    subtitle_id: project.subtitle_track[i].id.clone(),
+                    action: "fix_dangling_split".to_string(),
+                    before_text,
+                    after_text,
+                });
+            }
+        }
+    }
+
+    // Pass 2: Merge tiny orphan cues (<= 3.0 units) into adjacent previous cue when space allows
+    let mut i = 1_usize;
+    while i < project.subtitle_track.len() {
+        let gap = project.subtitle_track[i].start_sec - project.subtitle_track[i - 1].end_sec;
+        let u_cur = sub_display_units(&project.subtitle_track[i].text);
+        let u_prev = sub_display_units(&project.subtitle_track[i - 1].text);
+        if u_cur <= 3.0 && gap <= 0.55 && u_prev + u_cur <= max_units + 1.5 {
+            let tail = project.subtitle_track.remove(i);
+            let before_text = format!("{} | {}", project.subtitle_track[i - 1].text, tail.text);
+            let needs_space = project.subtitle_track[i - 1]
+                .text
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+                && tail
+                    .text
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphanumeric());
+            project.subtitle_track[i - 1].text = if needs_space {
+                format!(
+                    "{} {}",
+                    project.subtitle_track[i - 1].text.trim_end(),
+                    tail.text.trim_start()
+                )
+            } else {
+                format!(
+                    "{}{}",
+                    project.subtitle_track[i - 1].text.trim_end(),
+                    tail.text.trim_start()
+                )
+            };
+            project.subtitle_track[i - 1].end_sec =
+                project.subtitle_track[i - 1].end_sec.max(tail.end_sec);
+            if !project.subtitle_track[i - 1].words.is_empty() && !tail.words.is_empty() {
+                project.subtitle_track[i - 1].words.extend(tail.words);
+            }
+            let after_text = project.subtitle_track[i - 1].text.clone();
+            orphan_cues_merged += 1;
+            items.push(SubtitlePhrasingItem {
+                subtitle_id: project.subtitle_track[i - 1].id.clone(),
+                action: "merge_orphan_cue".to_string(),
+                before_text,
+                after_text,
+            });
+            continue;
+        }
+        i += 1;
+    }
+
+    let after_issues = count_phrasing_issues(&project.subtitle_track, max_units);
+    let phrasing_score_0_100 = (100 - after_issues as i32 * 15).clamp(0, 100) as u32;
+    SubtitlePhrasingReport {
+        subtitles_scanned,
+        before_issues,
+        after_issues,
+        cues_rebalanced: dangling_splits_fixed + orphan_cues_merged,
+        dangling_splits_fixed,
+        orphan_cues_merged,
+        phrasing_score_0_100,
+        items,
+    }
+}

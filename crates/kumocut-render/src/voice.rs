@@ -243,6 +243,47 @@ asyncio.run(main())
     Ok((vtt_raw, Vec::new()))
 }
 
+/// Returns `true` when `s` ends with a dangling CJK particle, directional verb, or transitive verb
+/// that should stay glued to the following noun phrase instead of breaking across subtitle cues.
+pub(crate) fn is_dangling_cjk_tail(s: &str) -> bool {
+    let clean = s
+        .replace("**", "")
+        .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '，' | ',' | '、'))
+        .to_string();
+    const TAILS: &[&str] = &[
+        "推向",
+        "走向",
+        "飞向",
+        "奔向",
+        "通向",
+        "面向",
+        "前往",
+        "赶往",
+        "回到",
+        "走进",
+        "穿过",
+        "拍打着",
+        "拍打",
+        "选择",
+        "成为",
+        "的",
+        "和",
+        "与",
+        "或",
+        "把",
+        "被",
+        "将",
+        "在",
+        "是",
+        "让",
+        "给",
+        "向",
+        "从",
+        "对",
+    ];
+    TAILS.iter().any(|t| clean.ends_with(t))
+}
+
 /// Groups word-boundary tokens into crisp readable subtitle segments (~16 CJK units / ~24 Latin units)
 /// while preserving exact per-word `TimedWord` timestamps, respecting natural speech pauses, and
 /// merging tiny trailing orphans (e.g. `"转场"`).
@@ -262,7 +303,7 @@ pub fn group_words_into_segments(words: &[TimedWord], prefer_cjk: bool) -> Vec<V
             .sum()
     };
 
-    for w in words {
+    for (wi, w) in words.iter().enumerate() {
         let wt = unit_len(&w.text);
         if let Some(prev) = cur.last() {
             let gap = w.start_sec - prev.end_sec;
@@ -272,7 +313,22 @@ pub fn group_words_into_segments(words: &[TimedWord], prefer_cjk: bool) -> Vec<V
             let pause_break = gap > 0.30
                 || (gap > 0.14 && cur_units >= soft_units)
                 || (gap >= 0.18 && cur_units >= 5.0);
-            if pause_break || (ends_punct && cur_units >= 4.0) || cur_units + wt > max_units {
+            let next_gap = words
+                .get(wi + 1)
+                .map(|nw| nw.start_sec - w.end_sec)
+                .unwrap_or(0.0);
+            let w_ends_punct = w
+                .text
+                .ends_with(['。', '！', '？', '；', '，', '.', '!', '?', ';', ',']);
+            let keep_phrase_glued = prefer_cjk
+                && !pause_break
+                && !(ends_punct && cur_units >= 4.0)
+                && cur_units + wt <= max_units + 3.0
+                && (is_dangling_cjk_tail(&prev.text) || next_gap >= 0.14 || w_ends_punct);
+            if pause_break
+                || (ends_punct && cur_units >= 4.0)
+                || (cur_units + wt > max_units && !keep_phrase_glued)
+            {
                 groups.push(std::mem::take(&mut cur));
                 cur_units = 0.0;
             }

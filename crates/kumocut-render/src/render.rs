@@ -484,7 +484,7 @@ fn render_project_ffmpeg(
             let raw_a = if is_vert {
                 115.0 * t.powf(1.20)
             } else {
-                100.0 * t.powf(1.25)
+                112.0 * t.powf(1.25)
             };
             let alpha = raw_a.round().clamp(0.0, 255.0) as u8;
             scrim_img.put_pixel(0, y, image::Rgba([0, 0, 0, alpha]));
@@ -1092,10 +1092,47 @@ fn render_project_ffmpeg(
         } else {
             let fade_d = 0.22_f64.min(vec_dur * 0.30);
             let fo_st = (vec_dur - fade_d).max(0.0);
+            let is_ch_bar = matches!(
+                item.kind,
+                kumocut_timeline::VectorOverlayKind::ChapterBar { .. }
+            );
+            let contiguous_prev = is_ch_bar
+                && project
+                    .vector_overlays
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| {
+                        j != i
+                            && matches!(
+                                other.kind,
+                                kumocut_timeline::VectorOverlayKind::ChapterBar { .. }
+                            )
+                            && (other.end_sec - start).abs() <= 0.06
+                    });
+            let contiguous_next = is_ch_bar
+                && project
+                    .vector_overlays
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| {
+                        j != i
+                            && matches!(
+                                other.kind,
+                                kumocut_timeline::VectorOverlayKind::ChapterBar { .. }
+                            )
+                            && (other.start_sec - end).abs() <= 0.06
+                    });
+            let mut vfade_chain =
+                format!("[{idx}:v]trim=duration={vec_dur:.4},setpts=PTS-STARTPTS,format=rgba");
+            if !contiguous_prev {
+                vfade_chain.push_str(&format!(",fade=t=in:st=0:d={fade_d:.4}:alpha=1"));
+            }
+            if !contiguous_next {
+                vfade_chain.push_str(&format!(",fade=t=out:st={fo_st:.4}:d={fade_d:.4}:alpha=1"));
+            }
             let lbl = format!("vec_fade{i}");
-            filter_parts.push(format!(
-                "[{idx}:v]trim=duration={vec_dur:.4},setpts=PTS-STARTPTS,format=rgba,fade=t=in:st=0:d={fade_d:.4}:alpha=1,fade=t=out:st={fo_st:.4}:d={fade_d:.4}:alpha=1,setpts=PTS-STARTPTS+{start:.4}/TB[{lbl}]"
-            ));
+            vfade_chain.push_str(&format!(",setpts=PTS-STARTPTS+{start:.4}/TB[{lbl}]"));
+            filter_parts.push(vfade_chain);
             lbl
         };
 
@@ -1141,19 +1178,6 @@ fn render_project_ffmpeg(
         &mut track_id_audio_sources,
         &mut filter_parts,
     );
-
-    // 12c. Master closing FadeOut applied to full composite (including ChapterBar & subtitles)
-    for (fo_idx, (start, dur)) in deferred_closing_fadeouts.into_iter().enumerate() {
-        let next_lbl = if fo_idx == 0 {
-            "vfadeout_master".to_string()
-        } else {
-            format!("vfadeout_master_{fo_idx}")
-        };
-        filter_parts.push(format!(
-            "[{v_cur}]fade=t=out:st={start:.4}:d={dur:.4}[{next_lbl}]"
-        ));
-        v_cur = next_lbl;
-    }
 
     // 13. Build SFX, BGM, and True Sidechain Ducking audio chains
     let mut sfx_audio_labels = Vec::with_capacity(project.sfx_track.len());
@@ -1229,6 +1253,19 @@ fn render_project_ffmpeg(
     } else {
         "[aout]"
     };
+
+    // 14b. Master closing FadeOut applied to full composite (including ChapterBar, subtitles & AudioVisualizer)
+    for (fo_idx, (start, dur)) in deferred_closing_fadeouts.into_iter().enumerate() {
+        let next_lbl = if fo_idx == 0 {
+            "vfadeout_master".to_string()
+        } else {
+            format!("vfadeout_master_{fo_idx}")
+        };
+        filter_parts.push(format!(
+            "[{v_cur}]fade=t=out:st={start:.4}:d={dur:.4}[{next_lbl}]"
+        ));
+        v_cur = next_lbl;
+    }
 
     let filter_complex = filter_parts.join(";");
     if let Some(parent) = opts.output_path.parent()
@@ -2392,7 +2429,7 @@ fn build_main_audio_graph(
         let mut fade_out_d = if i + 1 == n {
             0.015
         } else if lag > 0.001 {
-            (lag * 0.35).clamp(0.02, 0.12)
+            (lag * 0.65).clamp(0.06, 0.55)
         } else if next_tr_ov > 0.001 {
             next_tr_ov
         } else {

@@ -3250,7 +3250,7 @@ fn render_location_stamp(
         10.0 * s,
         8.0 * s,
         4.0 * s,
-        110,
+        140,
     );
     fill_rounded_rect(
         &mut pixmap,
@@ -3259,7 +3259,7 @@ fn render_location_stamp(
         card_w,
         card_h,
         10.0 * s,
-        [15, 19, 22, 232],
+        [15, 19, 22, 240],
     );
     stroke_rounded_rect(
         &mut pixmap,
@@ -3269,7 +3269,7 @@ fn render_location_stamp(
         card_h,
         10.0 * s,
         1.2 * s,
-        [255, 255, 255, 48],
+        [255, 255, 255, 88],
     );
     fill_rounded_rect(
         &mut pixmap,

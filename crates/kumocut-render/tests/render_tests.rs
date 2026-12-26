@@ -10280,3 +10280,288 @@ fn v2117_live_ambience_semantic_chapters_metaphor_story_and_overlay_audit() {
     assert_eq!(ov_ok.chapter_cut_drifts, 0, "{ov_ok:?}");
     assert_eq!(ov_ok.overlay_score_0_100, 100, "{ov_ok:?}");
 }
+
+#[test]
+fn v2121_subject_dodge_subtitle_phrasing_fadeout_viz_and_stationary_chapterbar() {
+    use kumocut_render::{
+        RenderBackend, RenderOptions, group_words_into_segments, rebalance_subtitle_phrasing,
+        render_project, reposition_overlays_for_subject,
+    };
+    use kumocut_timeline::{
+        AudioVisualizerConfig, AudioVisualizerStyle, EffectKind, SubtitlePosition, SubtitleStyle,
+        TimedWord, VectorOverlayKind, WeChatTheme,
+    };
+
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Center-busy video (high-contrast testsrc2 box in middle of calm dark 0x0d1520 frame)
+    let busy_mp4 = tmp.path().join("center_busy.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "color=c=0x0d1520:size=640x360:rate=24:duration=3.0",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=220x160:rate=24:duration=3.0",
+        "-filter_complex",
+        "[0:v][1:v]overlay=(W-w)/2:(H-h)/2[v]",
+        "-map",
+        "[v]",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-y",
+        busy_mp4.to_str().unwrap(),
+    ]);
+    let mut proj = TimelineProject::new_with_preset("v2121_test", ProjectPreset::Landscape16x9);
+    proj.add_video_clip(
+        busy_mp4.to_string_lossy().to_string(),
+        0.0,
+        2.6,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_vector_overlay(
+        0.3,
+        2.2,
+        0.5,
+        0.5,
+        VectorOverlayKind::QuoteCard {
+            quote: "克制与留白".to_string(),
+            author: "KumoCut".to_string(),
+            badge: None,
+            accent_color: "#D6A35D".to_string(),
+            theme: WeChatTheme::Dark,
+        },
+    )
+    .unwrap();
+    let d1 = reposition_overlays_for_subject(&mut proj).unwrap();
+    assert_eq!(d1.overlays_moved, 1, "{d1:?}");
+    assert!(
+        d1.items[0].new_busyness < d1.items[0].old_busyness,
+        "{d1:?}"
+    );
+    let d2 = reposition_overlays_for_subject(&mut proj).unwrap();
+    assert_eq!(d2.overlays_moved, 0, "expected idempotent dodge: {d2:?}");
+
+    // 2. rebalance_subtitle_phrasing fixes dangling verb split + merges orphan cue (idempotent)
+    let mut sp = TimelineProject::new_with_preset("v2121_phrase", ProjectPreset::Landscape16x9);
+    sp.add_subtitle_with_words(
+        0.0,
+        1.8,
+        "把巨大的火箭推向",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+        kumocut_timeline::SubtitleAnimation::None,
+        vec![
+            TimedWord {
+                text: "把巨大的".into(),
+                start_sec: 0.0,
+                end_sec: 0.8,
+                confidence: Some(1.0),
+                is_filler: false,
+            },
+            TimedWord {
+                text: "火箭".into(),
+                start_sec: 0.8,
+                end_sec: 1.3,
+                confidence: Some(1.0),
+                is_filler: false,
+            },
+            TimedWord {
+                text: "推向".into(),
+                start_sec: 1.3,
+                end_sec: 1.8,
+                confidence: Some(1.0),
+                is_filler: false,
+            },
+        ],
+    )
+    .unwrap();
+    sp.add_subtitle_with_words(
+        1.82,
+        4.2,
+        "发射台 用克制与耐心",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+        kumocut_timeline::SubtitleAnimation::None,
+        vec![
+            TimedWord {
+                text: "发射台".into(),
+                start_sec: 1.82,
+                end_sec: 2.5,
+                confidence: Some(1.0),
+                is_filler: false,
+            },
+            TimedWord {
+                text: "用克制与耐心".into(),
+                start_sec: 2.6,
+                end_sec: 4.2,
+                confidence: Some(1.0),
+                is_filler: false,
+            },
+        ],
+    )
+    .unwrap();
+    sp.add_subtitle(
+        4.3,
+        4.9,
+        "出发",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+    )
+    .unwrap();
+
+    let ph1 = rebalance_subtitle_phrasing(&mut sp);
+    assert!(ph1.dangling_splits_fixed >= 1, "{ph1:?}");
+    assert!(ph1.orphan_cues_merged >= 1, "{ph1:?}");
+    assert!(
+        sp.subtitle_track[0].text.contains("推向发射台"),
+        "expected repaired phrase: {:?}",
+        sp.subtitle_track
+    );
+    assert_eq!(ph1.phrasing_score_0_100, 100, "{ph1:?}");
+    let ph2 = rebalance_subtitle_phrasing(&mut sp);
+    assert_eq!(ph2.cues_rebalanced, 0, "expected idempotent pass: {ph2:?}");
+
+    // 3. group_words_into_segments keeps 17-char rocket clause intact with dangling-verb lookahead
+    let long_words = vec![
+        TimedWord {
+            text: "人类依然选择".into(),
+            start_sec: 0.0,
+            end_sec: 1.1,
+            confidence: Some(1.0),
+            is_filler: false,
+        },
+        TimedWord {
+            text: "把巨大的火箭".into(),
+            start_sec: 1.12,
+            end_sec: 2.2,
+            confidence: Some(1.0),
+            is_filler: false,
+        },
+        TimedWord {
+            text: "推向".into(),
+            start_sec: 2.22,
+            end_sec: 2.7,
+            confidence: Some(1.0),
+            is_filler: false,
+        },
+        TimedWord {
+            text: "发射台".into(),
+            start_sec: 2.72,
+            end_sec: 3.3,
+            confidence: Some(1.0),
+            is_filler: false,
+        },
+        TimedWord {
+            text: "记录每一次出发。".into(),
+            start_sec: 3.65,
+            end_sec: 5.0,
+            confidence: Some(1.0),
+            is_filler: false,
+        },
+    ];
+    let segs = group_words_into_segments(&long_words, true);
+    assert_eq!(segs.len(), 2, "{segs:?}");
+    assert_eq!(segs[0].text, "人类依然选择把巨大的火箭推向发射台");
+
+    // 4. Filtergraph check: closing FadeOut comes AFTER AudioVisualizer, contiguous ChapterBars stay solid
+    let mut rp = TimelineProject::new_with_preset("v2121_viz", ProjectPreset::Landscape16x9);
+    rp.add_video_clip(
+        busy_mp4.to_string_lossy().to_string(),
+        0.0,
+        2.4,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    rp.audio_visualizer = Some(AudioVisualizerConfig {
+        style: AudioVisualizerStyle::SpectrumBars,
+        x_ratio: 0.2,
+        y_ratio: 0.56,
+        width_ratio: 0.6,
+        height_ratio: 0.08,
+        color: "#F59E0B".to_string(),
+        opacity: 0.8,
+    });
+    rp.add_effect(EffectKind::FadeOut { duration_sec: 0.6 }, 1.8)
+        .unwrap();
+    rp.add_vector_overlay(
+        0.1,
+        1.2,
+        0.5,
+        0.06,
+        VectorOverlayKind::ChapterBar {
+            chapters: vec!["A".to_string(), "B".to_string()],
+            active_index: 0,
+            accent_color: "#D6A35D".to_string(),
+            theme: WeChatTheme::Dark,
+        },
+    )
+    .unwrap();
+    rp.add_vector_overlay(
+        1.2,
+        2.2,
+        0.5,
+        0.06,
+        VectorOverlayKind::ChapterBar {
+            chapters: vec!["A".to_string(), "B".to_string()],
+            active_index: 1,
+            accent_color: "#D6A35D".to_string(),
+            theme: WeChatTheme::Dark,
+        },
+    )
+    .unwrap();
+    let out_mp4 = tmp.path().join("v2121_out.mp4");
+    let rr = render_project(
+        &rp,
+        &RenderOptions {
+            output_path: out_mp4,
+            backend: RenderBackend::Ffmpeg,
+            crf: 28,
+            preset: "ultrafast".to_string(),
+            ..RenderOptions::default()
+        },
+    )
+    .unwrap();
+    let fc = if let Some(idx) = rr.ffmpeg_args.iter().position(|a| a == "-filter_complex") {
+        rr.ffmpeg_args[idx + 1].clone()
+    } else if let Some(idx) = rr.ffmpeg_args.iter().position(|a| a == "-/filter_complex") {
+        std::fs::read_to_string(&rr.ffmpeg_args[idx + 1]).unwrap()
+    } else {
+        rr.ffmpeg_args.join(" ")
+    };
+    let viz_pos = fc.find("[vviz]").expect("expected [vviz]");
+    let fo_pos = fc
+        .rfind("[vfadeout_master]")
+        .expect("expected [vfadeout_master]");
+    assert!(
+        fo_pos > viz_pos,
+        "expected closing FadeOut after AudioVisualizer: viz={viz_pos} fo={fo_pos}"
+    );
+    let vf0 = fc
+        .split(';')
+        .find(|s| s.ends_with("[vec_fade0]"))
+        .expect("vec_fade0");
+    let vf1 = fc
+        .split(';')
+        .find(|s| s.ends_with("[vec_fade1]"))
+        .expect("vec_fade1");
+    assert!(
+        vf0.contains("fade=t=in") && !vf0.contains("fade=t=out"),
+        "{vf0}"
+    );
+    assert!(
+        !vf1.contains("fade=t=in") && vf1.contains("fade=t=out"),
+        "{vf1}"
+    );
+}

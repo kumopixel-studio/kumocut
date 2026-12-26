@@ -2546,6 +2546,17 @@ pub fn director_master_finish(
         ));
     }
 
+    // 0.75. Rebalance dangling CJK phrase splits & tiny orphan subtitle cues
+    if !project.subtitle_track.is_empty() {
+        let ph = crate::social::rebalance_subtitle_phrasing(project);
+        if ph.cues_rebalanced > 0 {
+            steps_applied.push(format!(
+                "rebalanced {} subtitle phrasing cue(s)",
+                ph.cues_rebalanced
+            ));
+        }
+    }
+
     // 1. Subtitle keyword emphasis
     if !project.subtitle_track.is_empty() {
         let er = crate::social::emphasize_subtitle_keywords(project, genre, &[]);
@@ -2812,6 +2823,14 @@ pub fn director_master_finish(
             steps_applied.push(format!(
                 "re-snapped {} overlay(s) after transitions/pacing curves",
                 post_snap.overlays_snapped
+            ));
+        }
+        if let Ok(dg) = crate::social::reposition_overlays_for_subject(project)
+            && dg.overlays_moved > 0
+        {
+            steps_applied.push(format!(
+                "repositioned {} overlay(s) off busy subjects",
+                dg.overlays_moved
             ));
         }
     }
