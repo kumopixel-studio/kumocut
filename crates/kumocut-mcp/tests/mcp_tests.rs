@@ -154,12 +154,14 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 110);
+    assert_eq!(tools.len(), 112);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(tool_names.contains(&"media_probe_hw"));
     assert!(tool_names.contains(&"media_make_proxies"));
     assert!(tool_names.contains(&"media_export_gif"));
+    assert!(tool_names.contains(&"audit_subtitle_readability"));
+    assert!(tool_names.contains(&"timeline_fix_safe_zones"));
     assert!(tool_names.contains(&"media_detect_framing_bars"));
     assert!(tool_names.contains(&"media_compare_shots"));
     assert!(tool_names.contains(&"media_probe_visual_profile"));
@@ -614,4 +616,86 @@ redistribute_allowed = false
     // preview_state_get reflects mutations from asr apply_to_project + timeline_auto_cut (revision == 2)
     let pv = parse_tool_payload(&resps[8]);
     assert_eq!(pv["revision"], 2);
+}
+
+#[test]
+fn v2066_lcut_readability_and_safe_zone_roundtrip() {
+    let dir = TempDir::new().unwrap();
+    let c1 = dir.path().join("c1.mp4");
+    let c2 = dir.path().join("c2.mp4");
+    for (p, col) in [(&c1, "0xf0f0f0"), (&c2, "0x18202c")] {
+        let status = Command::new("ffmpeg")
+            .args([
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                &format!("color=c={col}:size=360x640:r=24:d=5.0"),
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:sample_rate=48000:d=5.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                &p.to_string_lossy(),
+            ])
+            .output()
+            .expect("ffmpeg synth");
+        assert!(status.status.success());
+    }
+    let project_path = dir.path().join("v2066_pod.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2066_pod","preset":"short-drama-9x16"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":c1.to_string_lossy(),"in_sec":0.5,"out_sec":4.0}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":c2.to_string_lossy(),"in_sec":0.5,"out_sec":4.0}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_add_subtitle","arguments":{"project":proj,"start_sec":0.2,"end_sec":3.0,"text":"高光背景测试"}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_add_vector","arguments":{"project":proj,"start_sec":0.2,"end_sec":4.0,"x":0.92,"y":0.90,"kind":"stat_callout","value":"SAFE","label":"ZONE"}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_smart_transitions","arguments":{"project":proj,"genre":"podcast-clip","max_transitions":4,"l_cuts":true,"l_cut_sec":0.45}}}),
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"audit_subtitle_readability","arguments":{"project":proj,"max_samples":4}}}),
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"timeline_fix_safe_zones","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"audit_subtitle_readability","arguments":{"project":proj,"max_samples":4}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    for r in resps.iter().take(5) {
+        parse_tool_payload(r);
+    }
+    let tr = parse_tool_payload(&resps[5]);
+    assert_eq!(tr["transitions_added"], 1, "{tr}");
+    assert_eq!(tr["l_cuts_applied"], 1, "{tr}");
+    assert!(
+        (tr["l_cut_sec"].as_f64().unwrap() - 0.45).abs() < 1e-3,
+        "{tr}"
+    );
+
+    let rd_before = parse_tool_payload(&resps[6]);
+    assert!(
+        rd_before["bright_count"].as_u64().unwrap() >= 1,
+        "{rd_before}"
+    );
+    assert!(
+        !rd_before["vertical_safe_zone_warnings"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{rd_before}"
+    );
+
+    let fix = parse_tool_payload(&resps[7]);
+    assert!(fix["safe_zone_moved"].as_u64().unwrap() >= 1, "{fix}");
+
+    let rd_after = parse_tool_payload(&resps[8]);
+    assert!(
+        rd_after["vertical_safe_zone_warnings"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "{rd_after}"
+    );
 }
