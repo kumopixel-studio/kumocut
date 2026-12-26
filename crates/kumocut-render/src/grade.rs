@@ -2,9 +2,14 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use kumocut_timeline::{TimelineProject, TransitionKind};
+use kumocut_timeline::{
+    CinemaLook, CinemaStyleConfig, DocuEditMode, IssueSeverity, LutConfig, TimelineProject,
+    TransitionKind, validate_project,
+};
 
-use crate::audit::probe_clip_color_stats;
+use crate::audit::{audit_cut_continuity, probe_clip_color_stats};
+use crate::director::DirectorGenre;
+use crate::docu::audit_documentary;
 use crate::ffmpeg::RenderError;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -120,5 +125,203 @@ pub fn auto_grade_project(
         clips_graded: results.len(),
         seams_softened,
         clips: results,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CinemaLookReport {
+    pub genre: String,
+    pub look: String,
+    pub lut_applied: Option<String>,
+    pub vignette_strength: f32,
+    pub film_grain: f32,
+}
+
+/// Applies a restrained genre-tuned `CinemaStyleConfig` (and optional matching CC0 `.cube` LUT
+/// if `lut_dir` contains the genre's LUT file).
+pub fn apply_genre_cinema_look(
+    project: &mut TimelineProject,
+    genre: DirectorGenre,
+    lut_dir: Option<&Path>,
+) -> CinemaLookReport {
+    let (look, look_name, vignette_strength, film_grain, lut_filename) = match genre {
+        DirectorGenre::ExploreVlog | DirectorGenre::Documentary => (
+            CinemaLook::Filmic,
+            "filmic",
+            0.22,
+            0.08,
+            "fuji_eterna_soft.cube",
+        ),
+        DirectorGenre::Tvc | DirectorGenre::HypeMontage => (
+            CinemaLook::TealOrange,
+            "teal_orange",
+            0.20,
+            0.06,
+            "teal_orange_blockbuster.cube",
+        ),
+        DirectorGenre::Vlog => (
+            CinemaLook::CinematicWarm,
+            "cinematic_warm",
+            0.16,
+            0.08,
+            "kodak_2383_warm.cube",
+        ),
+        DirectorGenre::ShortDrama => (
+            CinemaLook::CoolNight,
+            "cool_night",
+            0.26,
+            0.12,
+            "tokyo_cyber_night.cube",
+        ),
+        DirectorGenre::Explainer
+        | DirectorGenre::Compare
+        | DirectorGenre::KnowledgeTalk
+        | DirectorGenre::PodcastClip => (
+            CinemaLook::CinematicWarm,
+            "cinematic_warm",
+            0.14,
+            0.06,
+            "apple_clean_tech.cube",
+        ),
+    };
+
+    project.cinema = Some(CinemaStyleConfig {
+        look,
+        letterbox_ratio: None,
+        vignette_strength,
+        film_grain,
+    });
+
+    let mut lut_applied = None;
+    if let Some(dir) = lut_dir {
+        let candidate = dir.join(lut_filename);
+        if candidate.is_file() {
+            let p_str = candidate.to_string_lossy().to_string();
+            project.lut = Some(LutConfig {
+                path: p_str.clone(),
+                intensity: 0.72,
+            });
+            lut_applied = Some(p_str);
+        }
+    }
+
+    CinemaLookReport {
+        genre: genre.as_str().to_string(),
+        look: look_name.to_string(),
+        lut_applied,
+        vignette_strength,
+        film_grain,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct QualityGateReport {
+    pub passed: bool,
+    pub score_0_100: u32,
+    pub error_count: usize,
+    pub warning_count: usize,
+    pub max_warnings: usize,
+    pub blocking_errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub suggestions: Vec<String>,
+}
+
+/// Unified pre-delivery quality gate combining structural validation, `audit_cut_continuity`,
+/// and (when documentary fields are active) `audit_documentary` into a 0–100 score.
+pub fn evaluate_quality_gate(
+    project: &TimelineProject,
+    rendered_video: Option<&Path>,
+    max_warnings: usize,
+) -> Result<QualityGateReport, RenderError> {
+    let mut blocking_errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut suggestions = Vec::new();
+
+    for issue in validate_project(project) {
+        match issue.severity {
+            IssueSeverity::Error => blocking_errors.push(issue.message),
+            IssueSeverity::Warning => warnings.push(issue.message),
+        }
+    }
+
+    let cut_rep = audit_cut_continuity(project, rendered_video)?;
+    for j in &cut_rep.cut_jumps {
+        if j.warning {
+            warnings.push(format!(
+                "cut jump {}->{} at {:.2}s (ΔY={:.1})",
+                j.left_clip_id, j.right_clip_id, j.cut_time_sec, j.delta_y
+            ));
+        }
+    }
+    for w in &cut_rep.pacing_warnings {
+        warnings.push(format!("pacing: {w}"));
+    }
+    for w in &cut_rep.subtitle_warnings {
+        warnings.push(format!("subtitle: {w}"));
+    }
+    for w in &cut_rep.probe_warnings {
+        warnings.push(format!("probe: {w}"));
+    }
+    if let Some(ref aud) = cut_rep.audio {
+        if aud.clipping_warning {
+            let peak_desc = aud
+                .max_volume_db
+                .map(|v| format!("{v:.1} dB"))
+                .unwrap_or_else(|| "unknown".to_string());
+            warnings.push(format!("audio clipping detected (max={peak_desc})"));
+            suggestions.push(
+                "Render with --target-lufs -16.0 (or -14.5) to apply safe true-peak limiting."
+                    .to_string(),
+            );
+        }
+        if aud.too_quiet_warning {
+            let mean_desc = aud
+                .mean_volume_db
+                .map(|v| format!("{v:.1} dB"))
+                .unwrap_or_else(|| "unknown".to_string());
+            warnings.push(format!("audio too quiet (mean={mean_desc})"));
+            suggestions
+                .push("Enable --target-lufs -16.0 or raise voiceover/clip volume.".to_string());
+        }
+    }
+
+    if project.docu_mode != DocuEditMode::Standard || !project.narration_segments.is_empty() {
+        let docu = audit_documentary(project);
+        for issue in docu.issues {
+            match issue.severity.as_str() {
+                "error" => blocking_errors.push(format!("docu: {}", issue.message)),
+                _ => warnings.push(format!("docu: {}", issue.message)),
+            }
+        }
+    }
+
+    if cut_rep.cut_jumps.iter().any(|j| j.warning) {
+        suggestions.push(
+            "Run `timeline auto-grade --soften-seams true` to smooth harsh ΔY cuts.".to_string(),
+        );
+    }
+    if cut_rep.pacing_warnings.iter().any(|w| w.contains("static")) {
+        suggestions.push(
+            "Add subtle SlowZoomIn motion or split multi-shot clips into shorter cuts.".to_string(),
+        );
+    }
+
+    let error_count = blocking_errors.len();
+    let warning_count = warnings.len();
+    let penalty = (error_count as u32)
+        .saturating_mul(25)
+        .saturating_add((warning_count as u32).saturating_mul(7));
+    let score_0_100 = 100_u32.saturating_sub(penalty);
+    let passed = error_count == 0 && warning_count <= max_warnings;
+
+    Ok(QualityGateReport {
+        passed,
+        score_0_100,
+        error_count,
+        warning_count,
+        max_warnings,
+        blocking_errors,
+        warnings,
+        suggestions,
     })
 }

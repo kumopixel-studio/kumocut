@@ -63,7 +63,10 @@ pub use face::{
 pub use ffmpeg::{
     RenderError, ensure_ffmpeg, ensure_ffprobe, escape_ffmpeg_filter_path, find_default_font,
 };
-pub use grade::{AutoGradeClipResult, AutoGradeReport, auto_grade_project};
+pub use grade::{
+    AutoGradeClipResult, AutoGradeReport, CinemaLookReport, QualityGateReport,
+    apply_genre_cinema_look, auto_grade_project, evaluate_quality_gate,
+};
 pub use highlight::{HighlightSelectionReport, HighlightWindow, select_best_clip_segment};
 pub use hw::{
     HwEncoderInfo, HwEncoderKind, ProxyClipItem, ProxyGenerationReport,

@@ -23,21 +23,21 @@ use kumocut_render::{
     DirectorGenre, FfmpegWhisperBackend, IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend,
     ProviderRegistry, ReframeMode, RenderBackend, RenderOptions, TextEditOptions, ThumbnailLayout,
     TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
-    analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
-    apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
-    auto_cut_into_project, auto_grade_project, auto_punch_in_project, auto_reframe_project,
-    auto_reframe_project_with_mode, build_editable_transcript,
-    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
-    detect_available_hw_encoders, detect_faces_in_clip, detect_scene_cuts, detect_silence_gaps,
-    director_auto_edit, director_polish, director_review_pack, download_face_model,
-    download_whisper_model, enhance_speech_file, ensure_ffmpeg, export_documentary_bundle,
-    export_multi_aspect, extract_viral_shorts, generate_contact_sheet, generate_project_proxies,
-    ingest_media, match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats,
-    probe_media, probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration,
-    render_project, render_project_thumbnail_poster_with_layout,
-    render_thumbnail_poster_with_layout, select_best_clip_segment, snap_range_to_cuts,
-    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
-    try_auto_transcribe_for_shorts, whisper_model_path,
+    analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
+    apply_genre_cinema_look, apply_text_edits, apply_transcript_to_project, audit_audio,
+    audit_cut_continuity, audit_documentary, auto_cut_into_project, auto_grade_project,
+    auto_punch_in_project, auto_reframe_project, auto_reframe_project_with_mode,
+    build_editable_transcript, build_editable_transcript_from_subtitles,
+    build_short_project_from_candidate, detect_available_hw_encoders, detect_faces_in_clip,
+    detect_scene_cuts, detect_silence_gaps, director_auto_edit, director_polish,
+    director_review_pack, download_face_model, download_whisper_model, enhance_speech_file,
+    ensure_ffmpeg, evaluate_quality_gate, export_documentary_bundle, export_multi_aspect,
+    extract_viral_shorts, generate_contact_sheet, generate_project_proxies, ingest_media,
+    match_broll_to_script, plan_documentary_gaps, probe_clip_color_stats, probe_media,
+    probe_provider_account, probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
+    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -833,6 +833,14 @@ enum TimelineCommands {
         target_y: Option<f64>,
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
         soften_seams: bool,
+    },
+    /// Apply a restrained genre-appropriate CinemaStyleConfig (and optional matching CC0 `.cube` LUT).
+    ApplyLook {
+        project: PathBuf,
+        #[arg(long, default_value = "explore-vlog")]
+        genre: String,
+        #[arg(long)]
+        lut_dir: Option<PathBuf>,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -1889,6 +1897,14 @@ enum AuditCommands {
         #[arg(long)]
         video: Option<PathBuf>,
     },
+    /// Run unified pre-delivery Quality Gate (validate + cut continuity + documentary audit) scored 0-100.
+    Gate {
+        project: PathBuf,
+        #[arg(long)]
+        video: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        max_warnings: usize,
+    },
 }
 
 fn emit<T: serde::Serialize>(json_mode: bool, value: &T, human: &str) -> Result<()> {
@@ -2944,6 +2960,24 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                 report.clips_graded, report.target_y, report.seams_softened
             );
             emit(json_mode, &report, &msg)
+        }
+        TimelineCommands::ApplyLook {
+            project,
+            genre,
+            lut_dir,
+        } => {
+            let parsed_genre: DirectorGenre = genre.parse().map_err(|e: String| anyhow!(e))?;
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(apply_genre_cinema_look(p, parsed_genre, lut_dir.as_deref()))
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Applied {} look for genre={} (lut={:?})",
+                    report.look, report.genre, report.lut_applied
+                ),
+            )
         }
         TimelineCommands::AddSplitScreen {
             project,
@@ -4201,6 +4235,24 @@ fn handle_audit(json_mode: bool, action: AuditCommands) -> Result<()> {
                     .audio
                     .as_ref()
                     .map(|a| (a.clipping_warning, a.too_quiet_warning))
+            );
+            emit(json_mode, &report, &msg)
+        }
+        AuditCommands::Gate {
+            project,
+            video,
+            max_warnings,
+        } => {
+            let proj = load_project(&project)?;
+            let report = evaluate_quality_gate(&proj, video.as_deref(), max_warnings)?;
+            let msg = format!(
+                "{} | gate={} score={}/100 errors={} warnings={}/{}",
+                project.display(),
+                if report.passed { "PASS" } else { "FAIL" },
+                report.score_0_100,
+                report.error_count,
+                report.warning_count,
+                report.max_warnings
             );
             emit(json_mode, &report, &msg)
         }

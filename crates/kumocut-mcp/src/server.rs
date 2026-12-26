@@ -20,20 +20,21 @@ use kumocut_render::{
     FfmpegWhisperBackend, IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend,
     ProviderRegistry, RenderBackend, RenderOptions, TextEditOptions, ThumbnailLayout,
     TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
-    analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
-    apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
-    auto_cut_into_project, auto_grade_project, auto_punch_in_project, auto_reframe_project,
-    build_editable_transcript, build_editable_transcript_from_subtitles,
-    build_short_project_from_candidate, detect_available_hw_encoders, detect_faces_in_clip,
-    detect_scene_cuts, detect_silence_gaps, director_auto_edit, director_polish,
-    director_review_pack, download_face_model, download_whisper_model, enhance_speech_file,
-    ensure_ffmpeg, export_documentary_bundle, export_multi_aspect, extract_viral_shorts,
-    generate_contact_sheet, generate_project_proxies, ingest_media, match_broll_to_script,
-    plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_provider_account,
-    probe_subject_trajectory, remix_bgm_to_duration, render_project,
-    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
-    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
-    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
+    analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
+    apply_genre_cinema_look, apply_text_edits, apply_transcript_to_project, audit_audio,
+    audit_cut_continuity, audit_documentary, auto_cut_into_project, auto_grade_project,
+    auto_punch_in_project, auto_reframe_project, build_editable_transcript,
+    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
+    detect_available_hw_encoders, detect_faces_in_clip, detect_scene_cuts, detect_silence_gaps,
+    director_auto_edit, director_polish, director_review_pack, download_face_model,
+    download_whisper_model, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
+    export_documentary_bundle, export_multi_aspect, extract_viral_shorts, generate_contact_sheet,
+    generate_project_proxies, ingest_media, match_broll_to_script, plan_documentary_gaps,
+    probe_clip_color_stats, probe_media, probe_provider_account, probe_subject_trajectory,
+    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
+    render_thumbnail_poster_with_layout, select_best_clip_segment, snap_range_to_cuts,
+    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
+    try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1730,6 +1731,29 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let proj = load_project(proj_path)?;
             let video = opt_str(args, "video").map(Path::new);
             Ok(serde_json::to_value(audit_cut_continuity(&proj, video)?)?)
+        }
+        "audit_quality_gate" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let proj = load_project(proj_path)?;
+            let video = opt_str(args, "video").map(Path::new);
+            let max_warnings = opt_u64(args, "max_warnings").unwrap_or(0) as usize;
+            Ok(serde_json::to_value(evaluate_quality_gate(
+                &proj,
+                video,
+                max_warnings,
+            )?)?)
+        }
+        "timeline_apply_look" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let genre: DirectorGenre = opt_str(args, "genre")
+                .unwrap_or("explore-vlog")
+                .parse()
+                .map_err(|e: String| anyhow!(e))?;
+            let lut_dir = opt_str(args, "lut_dir").map(Path::new);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(apply_genre_cinema_look(p, genre, lut_dir))
+            })?;
+            Ok(serde_json::to_value(report)?)
         }
         "timeline_snap_beats" => {
             let proj_path = Path::new(req_str(args, "project")?);
@@ -3438,6 +3462,32 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "project": { "type": "string" },
                     "video": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "audit_quality_gate",
+            "description": "Run unified pre-delivery Quality Gate (structural validate + cut continuity + documentary audit) returning a 0-100 score, pass/fail, warnings, and suggestions.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "video": { "type": "string" },
+                    "max_warnings": { "type": "integer" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_apply_look",
+            "description": "Apply a restrained genre-appropriate CinemaStyleConfig (and optional matching CC0 .cube LUT from lut_dir).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "genre": { "type": "string" },
+                    "lut_dir": { "type": "string" }
                 },
                 "required": ["project"]
             }

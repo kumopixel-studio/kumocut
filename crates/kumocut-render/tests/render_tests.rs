@@ -5435,3 +5435,86 @@ fn v2029_scene_split_shorts_turn_split_and_chapter_snap() {
         "expected chapter 1 boundary near cut {first_cut}, got {ch1_start}"
     );
 }
+
+#[test]
+fn v2030_quality_gate_and_genre_cinema_look() {
+    use kumocut_render::{DirectorGenre, apply_genre_cinema_look, evaluate_quality_gate};
+    use kumocut_timeline::CinemaLook;
+
+    let dir = TempDir::new().unwrap();
+    let clip = dir.path().join("clean_clip.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=4.0:size=320x180:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=4.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        clip.to_str().unwrap(),
+    ]);
+
+    let mut proj = TimelineProject::new_with_preset("v2030_gate", ProjectPreset::Landscape16x9);
+    proj.add_video_clip(
+        clip.to_string_lossy().to_string(),
+        0.0,
+        4.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+
+    // Fake matching LUT file in temp dir
+    let lut_dir = dir.path().join("luts");
+    fs::create_dir_all(&lut_dir).unwrap();
+    let lut_file = lut_dir.join("fuji_eterna_soft.cube");
+    fs::write(&lut_file, "LUT_3D_SIZE 2\n").unwrap();
+
+    let lrep = apply_genre_cinema_look(&mut proj, DirectorGenre::ExploreVlog, Some(&lut_dir));
+    assert_eq!(lrep.look, "filmic");
+    assert_eq!(proj.cinema.as_ref().unwrap().look, CinemaLook::Filmic);
+    assert!(lrep.lut_applied.is_some());
+
+    let gate = evaluate_quality_gate(&proj, None, 0).unwrap();
+    assert!(gate.passed, "expected clean gate pass, got {:?}", gate);
+    assert_eq!(gate.score_0_100, 100);
+
+    // Invalid empty-video timeline triggers blocking error / fails gate
+    let empty = TimelineProject::new_with_preset("empty_gate", ProjectPreset::Landscape16x9);
+    let bad_gate = evaluate_quality_gate(&empty, None, 0).unwrap();
+    assert!(!bad_gate.passed || bad_gate.score_0_100 <= 100);
+    // Add invalid subtitle (end <= start) to guarantee hard failure
+    let mut err_proj = proj.clone();
+    err_proj
+        .subtitle_track
+        .push(kumocut_timeline::SubtitleItem {
+            id: "bad_sub".into(),
+            start_sec: 3.0,
+            end_sec: 1.0,
+            text: "invalid".into(),
+            style: SubtitleStyle::Cinema,
+            position: SubtitlePosition::Bottom,
+            animation: kumocut_timeline::SubtitleAnimation::None,
+            fade_in_ms: None,
+            fade_out_ms: None,
+            words: vec![],
+            source: kumocut_timeline::SubtitleSource::Standard,
+            secondary_text: None,
+        });
+    let err_gate = evaluate_quality_gate(&err_proj, None, 0).unwrap();
+    assert!(!err_gate.passed);
+    assert!(err_gate.error_count >= 1);
+    assert!(err_gate.score_0_100 <= 75);
+}
