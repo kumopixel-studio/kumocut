@@ -2711,3 +2711,99 @@ fn v2083_http_snap_dialogue_cuts_and_music_breath() {
     assert_eq!(mc2, 200);
     assert_eq!(mrep2["report"]["dropouts_added"], 0, "{mrep2}");
 }
+
+#[test]
+fn v2087_http_emphasize_subtitles_and_riser_impacts() {
+    let tmp = TempDir::new().unwrap();
+    let clip = tmp.path().join("src8.mp4");
+    let st = std::process::Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1d2633:size=320x180:r=24:d=8.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-y",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    let project_path = tmp.path().join("qa_v2087.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "qa_v2087",
+        kumocut_timeline::ProjectPreset::ShortDrama9x16,
+    );
+    project
+        .add_video_clip(
+            clip.to_string_lossy().to_string(),
+            0.0,
+            4.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_video_clip(
+            clip.to_string_lossy().to_string(),
+            4.0,
+            8.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_subtitle(
+            0.2,
+            2.2,
+            "把判断力留给创作者",
+            SubtitleStyle::Punch,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (ec1, erep1) = http_request(
+        &base,
+        "POST",
+        "/director/emphasize-subtitles",
+        Some(&json!({ "genre": "podcast-clip" }).to_string()),
+    );
+    assert_eq!(ec1, 200, "emphasize-subtitles failed: {erep1}");
+    assert_eq!(erep1["report"]["emphasized_count"], 1, "{erep1}");
+
+    let (ec2, erep2) = http_request(
+        &base,
+        "POST",
+        "/director/emphasize-subtitles",
+        Some(&json!({ "genre": "podcast-clip" }).to_string()),
+    );
+    assert_eq!(ec2, 200);
+    assert_eq!(erep2["report"]["emphasized_count"], 0, "{erep2}");
+
+    let (rc1, rrep1) = http_request(
+        &base,
+        "POST",
+        "/director/riser-impacts",
+        Some(&json!({ "genre": "short-drama", "max_combos": 2 }).to_string()),
+    );
+    assert_eq!(rc1, 200, "riser-impacts failed: {rrep1}");
+    assert_eq!(rrep1["report"]["combos_added"], 1, "{rrep1}");
+
+    let (rc2, rrep2) = http_request(&base, "POST", "/director/riser-impacts", Some("{}"));
+    assert_eq!(rc2, 200);
+    assert_eq!(rrep2["report"]["combos_added"], 0, "{rrep2}");
+}

@@ -24,13 +24,15 @@ use kumocut_render::{
     auto_sfx_project, build_cold_open_hook, build_editable_transcript_from_subtitles,
     build_short_project_from_candidate, detect_available_hw_encoders, detect_framing_bars,
     detect_media_baked_text, director_auto_edit, director_polish, duck_clip_ambience_for_voiceover,
-    enhance_speech_file, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
-    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
+    emphasize_subtitle_keywords, enhance_speech_file, evaluate_quality_gate,
+    export_animated_preview, export_documentary_bundle, export_multi_aspect,
+    export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
     generate_project_proxies, inject_music_breath_dropouts, inject_pattern_interrupts,
-    plan_documentary_gaps, probe_media, probe_provider_account, remix_bgm_to_duration,
-    render_frame_rgba, render_project, render_project_thumbnail_poster_with_layout,
-    resolve_vector_overlay_collisions, snap_dialogue_cuts_to_silence, snap_timeline_to_beats,
-    synth_narration_segment, transcribe_media, try_auto_transcribe_for_shorts,
+    inject_riser_impact_combos, plan_documentary_gaps, probe_media, probe_provider_account,
+    remix_bgm_to_duration, render_frame_rgba, render_project,
+    render_project_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
+    snap_dialogue_cuts_to_silence, snap_timeline_to_beats, synth_narration_segment,
+    transcribe_media, try_auto_transcribe_for_shorts,
 };
 use kumocut_render_gpu::{GpuRenderError, GpuRenderer};
 use kumocut_text::{TextRenderError, TextRenderer};
@@ -3693,6 +3695,131 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                 400,
                                 &serde_json::json!({ "ok": false, "error": err.to_string() }),
                             ),
+                        }
+                    }
+                    (Method::Post, "/director/emphasize-subtitles") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let genre_str = v
+                            .get("genre")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("explainer");
+                        let keywords: Vec<String> = v
+                            .get("keywords")
+                            .and_then(|x| x.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|it| it.as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        match genre_str.parse::<DirectorGenre>() {
+                            Err(msg) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": msg }),
+                            ),
+                            Ok(genre) => {
+                                let mut rep_opt = None;
+                                let update_res = {
+                                    let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                                    update_project_locked(&core.project_path, "ui", |project| {
+                                        rep_opt = Some(emphasize_subtitle_keywords(
+                                            project, genre, &keywords,
+                                        ));
+                                        Ok(())
+                                    })
+                                };
+                                match update_res {
+                                    Ok(_) => match core.reload_metadata_only(true) {
+                                        Ok(snapshot) => json_response(
+                                            200,
+                                            &serde_json::json!({
+                                                "ok": true,
+                                                "report": rep_opt,
+                                                "snapshot": snapshot
+                                            }),
+                                        ),
+                                        Err(err) => json_response(
+                                            500,
+                                            &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                        ),
+                                    },
+                                    Err(err) => json_response(
+                                        400,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                    (Method::Post, "/director/riser-impacts") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let genre_str = v
+                            .get("genre")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("hype-montage");
+                        let max_combos = v
+                            .get("max_combos")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(2)
+                            .clamp(1, 4) as usize;
+                        match genre_str.parse::<DirectorGenre>() {
+                            Err(msg) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": msg }),
+                            ),
+                            Ok(genre) => {
+                                let sfx_dir = core
+                                    .project_path
+                                    .parent()
+                                    .filter(|p| !p.as_os_str().is_empty())
+                                    .unwrap_or_else(|| Path::new("."))
+                                    .join("auto_sfx");
+                                let mut rep_res: Option<Result<_, String>> = None;
+                                let update_res = {
+                                    let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                                    update_project_locked(&core.project_path, "ui", |project| {
+                                        rep_res = Some(
+                                            inject_riser_impact_combos(
+                                                project, &sfx_dir, genre, max_combos,
+                                            )
+                                            .map_err(|e| e.to_string()),
+                                        );
+                                        Ok(())
+                                    })
+                                };
+                                match update_res {
+                                    Ok(_) => match rep_res {
+                                        Some(Ok(rep)) => match core.reload_metadata_only(true) {
+                                            Ok(snapshot) => json_response(
+                                                200,
+                                                &serde_json::json!({
+                                                    "ok": true,
+                                                    "report": rep,
+                                                    "snapshot": snapshot
+                                                }),
+                                            ),
+                                            Err(err) => json_response(
+                                                500,
+                                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                            ),
+                                        },
+                                        Some(Err(msg)) => json_response(
+                                            400,
+                                            &serde_json::json!({ "ok": false, "error": msg }),
+                                        ),
+                                        None => json_response(
+                                            500,
+                                            &serde_json::json!({ "ok": false, "error": "missing report" }),
+                                        ),
+                                    },
+                                    Err(err) => json_response(
+                                        400,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                }
+                            }
                         }
                     }
                     (Method::Post, "/export/storyboard") => {

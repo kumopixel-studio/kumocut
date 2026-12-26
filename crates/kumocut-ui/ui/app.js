@@ -53,6 +53,8 @@
     btnApplyJCuts: document.getElementById("btn-apply-j-cuts"),
     btnSnapDialogueCuts: document.getElementById("btn-snap-dialogue-cuts"),
     btnMusicBreath: document.getElementById("btn-music-breath"),
+    btnEmphasizeSubtitles: document.getElementById("btn-emphasize-subtitles"),
+    btnRiserImpacts: document.getElementById("btn-riser-impacts"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2083,6 +2085,47 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`音乐抽离失败：${err}`, "error"); }
       finally { els.btnMusicBreath.disabled = false; }
+    });
+
+    els.btnEmphasizeSubtitles?.addEventListener("click", async () => {
+      els.btnEmphasizeSubtitles.disabled = true;
+      showToast(`正在按 [${selectedGenre}] 自动提取字幕焦点词高亮…`);
+      try {
+        const res = await rpc("emphasize_subtitles", "POST", "/director/emphasize-subtitles", {
+          genre: selectedGenre,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `关键词高亮：强调 ${r.emphasized_count ?? 0}/${r.subtitles_scanned ?? 0} 条字幕`;
+        if (els.readabilityStatus) {
+          els.readabilityStatus.textContent = msg;
+          els.readabilityStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.emphasized_count ?? 0) > 0 ? "ok" : "info");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`关键词高亮失败：${err}`, "error"); }
+      finally { els.btnEmphasizeSubtitles.disabled = false; }
+    });
+
+    els.btnRiserImpacts?.addEventListener("click", async () => {
+      els.btnRiserImpacts.disabled = true;
+      showToast(`正在按 [${selectedGenre}] 注入渐强 Riser + 重低音落点…`);
+      try {
+        const res = await rpc("riser_impacts", "POST", "/director/riser-impacts", {
+          genre: selectedGenre,
+          max_combos: 2,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `高潮渐强组合：新增 ${r.combos_added ?? 0} 组（Riser + Sub-Drop）`;
+        if (els.mixStatus) {
+          els.mixStatus.textContent = msg;
+          els.mixStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.combos_added ?? 0) > 0 ? "ok" : "info");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`渐强组合注入失败：${err}`, "error"); }
+      finally { els.btnRiserImpacts.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {
