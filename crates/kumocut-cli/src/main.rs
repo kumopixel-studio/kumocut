@@ -1056,7 +1056,7 @@ enum TimelineCommands {
     /// Snap editorial vector overlays to nearby shot cuts and re-align coupled tactile SFX (idempotent).
     SnapOverlays {
         project: PathBuf,
-        #[arg(long, default_value_t = 2.6)]
+        #[arg(long, default_value_t = 3.2)]
         max_snap: f64,
     },
     /// Clean Chinese ASR artifacts, apply optional glossary replacements, and align subtitle starts to speech onsets.

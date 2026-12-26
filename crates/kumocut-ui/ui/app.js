@@ -2280,7 +2280,7 @@
       showToast("正在将包装卡片贴合最近镜头切点并联动拟音…");
       try {
         const res = await rpc("snap_overlays", "POST", "/director/snap-overlays", {
-          max_snap_sec: 2.6,
+          max_snap_sec: 3.2,
         });
         if (res?.snapshot) applySnapshot(res.snapshot, false);
         const r = res?.report || {};

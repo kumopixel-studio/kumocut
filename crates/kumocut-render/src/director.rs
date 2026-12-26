@@ -2470,7 +2470,7 @@ pub fn director_master_finish(
             ));
         }
         // 2.5. Snap editorial cards to nearby shot cuts before tactile SFX spotting
-        let os = crate::social::snap_overlays_to_cuts(project, 2.6);
+        let os = crate::social::snap_overlays_to_cuts(project, 3.2);
         if os.overlays_snapped > 0 {
             steps_applied.push(format!(
                 "snapped {} overlay(s) to cut boundaries",

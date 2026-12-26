@@ -4169,7 +4169,7 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                         let max_snap_sec = v
                             .get("max_snap_sec")
                             .and_then(|x| x.as_f64())
-                            .unwrap_or(2.6);
+                            .unwrap_or(3.2);
                         let mut rep_res = None;
                         let update_res = {
                             let _op = core.op_mutex.lock().expect("op_mutex poisoned");

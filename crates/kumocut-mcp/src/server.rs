@@ -2118,7 +2118,7 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
         }
         "timeline_snap_overlays_to_cuts" => {
             let proj_path = Path::new(req_str(args, "project")?);
-            let max_snap_sec = opt_f64(args, "max_snap_sec").unwrap_or(2.6);
+            let max_snap_sec = opt_f64(args, "max_snap_sec").unwrap_or(3.2);
             let (report, _) =
                 mutate_project(proj_path, |p| Ok(snap_overlays_to_cuts(p, max_snap_sec)))?;
             Ok(serde_json::to_value(report)?)
