@@ -46,6 +46,9 @@
     btnAuditPacing: document.getElementById("btn-audit-pacing"),
     btnPatternInterrupts: document.getElementById("btn-pattern-interrupts"),
     pacingStatus: document.getElementById("pacing-status"),
+    btnColdOpenHook: document.getElementById("btn-cold-open-hook"),
+    btnAuditMix: document.getElementById("btn-audit-mix"),
+    mixStatus: document.getElementById("mix-status"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -1954,6 +1957,46 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`节奏防闷失败：${err}`, "error"); }
       finally { els.btnPatternInterrupts.disabled = false; }
+    });
+
+    els.btnColdOpenHook?.addEventListener("click", async () => {
+      els.btnColdOpenHook.disabled = true;
+      showToast("正在抽取高能片段前置为 3 秒 Hook（ZoomPunchIn + FlashCut）…");
+      try {
+        const res = await rpc("cold_open_hook", "POST", "/director/cold-open-hook", {
+          hook_sec: 2.0,
+        });
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        if (r.already_has_hook) {
+          showToast("已存在前置高能钩子，已跳过", "info");
+        } else {
+          showToast(
+            `前置高能钩子已插入 (+${Number(r.timeline_shift_sec ?? 0).toFixed(2)}s, FlashCut)`,
+            "ok"
+          );
+        }
+        await refreshHealthAudit();
+      } catch (err) { showToast(`前置钩子失败：${err}`, "error"); }
+      finally { els.btnColdOpenHook.disabled = false; }
+    });
+
+    els.btnAuditMix?.addEventListener("click", async () => {
+      els.btnAuditMix.disabled = true;
+      showToast("正在体检人声 / BGM / SFX 混音平衡与闪避余量…");
+      try {
+        const res = await rpc("audit_mix", "POST", "/audit/mix", { genre: selectedGenre });
+        const r = res?.report || {};
+        const warns = (r.warnings || []).length;
+        const duckTxt = r.bgm_ducked ? "✓" : "⚠";
+        const msg = `混音分 ${r.mix_score_0_100 ?? 0}/100 · 告警 ${warns} · 闪避 ${duckTxt} · 目标 ${r.target_lufs ?? -16} LUFS`;
+        if (els.mixStatus) {
+          els.mixStatus.textContent = msg;
+          els.mixStatus.classList.remove("hidden");
+        }
+        showToast(msg, warns > 0 ? "warn" : "ok");
+      } catch (err) { showToast(`混音体检失败：${err}`, "error"); }
+      finally { els.btnAuditMix.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

@@ -2334,3 +2334,131 @@ fn v2071_ui_retention_pacing_and_pattern_interrupts() {
         "before={prep1} after={prep2}"
     );
 }
+
+#[test]
+fn v2075_ui_cold_open_hook_and_audio_mix_balance() {
+    let tmp = TempDir::new().unwrap();
+    let clip = tmp.path().join("hook_ui.mp4");
+    let bgm = tmp.path().join("bgm_ui.wav");
+    let st = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e293b:size=480x270:rate=24:duration=12.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=12.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-y",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+    let bgm_st = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=220:sample_rate=48000:duration=6.0",
+            "-y",
+            bgm.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(bgm_st.success());
+
+    let project_path = tmp.path().join("qa_v2075.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "qa_v2075",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            clip.to_string_lossy().to_string(),
+            0.0,
+            6.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project
+        .add_bgm(
+            bgm.to_string_lossy().as_ref(),
+            1.0,
+            Some(6.0),
+            -10.0,
+            true,
+            0.2,
+            0.3,
+            None,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let (mc, mrep) = http_request(
+        &base,
+        "POST",
+        "/audit/mix",
+        Some(&json!({ "genre": "explainer" }).to_string()),
+    );
+    assert_eq!(mc, 200, "audit/mix failed: {mrep}");
+    assert!(
+        mrep["report"]["mix_score_0_100"].as_u64().unwrap() < 90,
+        "{mrep}"
+    );
+    assert_eq!(mrep["report"]["bgm_ducked"], false, "{mrep}");
+
+    let (pc1, prep1) = http_request(
+        &base,
+        "POST",
+        "/audit/pacing",
+        Some(&json!({ "max_hold_sec": 4.5 }).to_string()),
+    );
+    assert_eq!(pc1, 200, "pacing before failed: {prep1}");
+    assert_eq!(prep1["report"]["hook_ready"], false, "{prep1}");
+
+    let (hc1, hrep1) = http_request(
+        &base,
+        "POST",
+        "/director/cold-open-hook",
+        Some(&json!({ "hook_sec": 2.0 }).to_string()),
+    );
+    assert_eq!(hc1, 200, "cold-open-hook failed: {hrep1}");
+    assert_eq!(hrep1["report"]["applied"], true, "{hrep1}");
+
+    let (hc2, hrep2) = http_request(
+        &base,
+        "POST",
+        "/director/cold-open-hook",
+        Some(&json!({ "hook_sec": 2.0 }).to_string()),
+    );
+    assert_eq!(hc2, 200, "cold-open-hook 2nd failed: {hrep2}");
+    assert_eq!(hrep2["report"]["already_has_hook"], true, "{hrep2}");
+
+    let (pc2, prep2) = http_request(
+        &base,
+        "POST",
+        "/audit/pacing",
+        Some(&json!({ "max_hold_sec": 4.5 }).to_string()),
+    );
+    assert_eq!(pc2, 200, "pacing after failed: {prep2}");
+    assert_eq!(prep2["report"]["hook_ready"], true, "{prep2}");
+}

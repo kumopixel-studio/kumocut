@@ -18,13 +18,14 @@ use kumocut_render::{
     TextEditOptions, ThumbnailLayout, TranscriptImportBackend, align_cuts_to_speech,
     apply_brand_kit, apply_edge_safe_blur_fill, apply_genre_cinema_look,
     apply_smart_transitions_with_l_cut, apply_text_edits, apply_transcript_to_project,
-    audit_cut_continuity, audit_documentary, audit_retention_pacing, audit_subtitle_readability,
-    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_sfx_project, build_editable_transcript_from_subtitles,
-    build_short_project_from_candidate, detect_available_hw_encoders, detect_framing_bars,
-    detect_media_baked_text, director_auto_edit, director_polish, duck_clip_ambience_for_voiceover,
-    enhance_speech_file, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
-    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
+    audit_audio_mix_balance, audit_cut_continuity, audit_documentary, audit_retention_pacing,
+    audit_subtitle_readability, auto_fix_quality_gate, auto_generate_chapters, auto_grade_project,
+    auto_punch_in_project, auto_reframe_project, auto_sfx_project, build_cold_open_hook,
+    build_editable_transcript_from_subtitles, build_short_project_from_candidate,
+    detect_available_hw_encoders, detect_framing_bars, detect_media_baked_text, director_auto_edit,
+    director_polish, duck_clip_ambience_for_voiceover, enhance_speech_file, evaluate_quality_gate,
+    export_animated_preview, export_documentary_bundle, export_multi_aspect,
+    export_project_storyboard, extract_viral_shorts, fix_vertical_safe_zones,
     generate_project_proxies, inject_pattern_interrupts, plan_documentary_gaps, probe_media,
     probe_provider_account, remix_bgm_to_duration, render_frame_rgba, render_project,
     render_project_thumbnail_poster_with_layout, resolve_vector_overlay_collisions,
@@ -3418,6 +3419,94 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                     Err(err) => json_response(
                                         400,
                                         &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                }
+                            }
+                        }
+                    }
+                    (Method::Post, "/director/cold-open-hook") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let hook_sec = v.get("hook_sec").and_then(|x| x.as_f64()).unwrap_or(2.0);
+                        let teaser_text = v
+                            .get("teaser_text")
+                            .and_then(|x| x.as_str())
+                            .map(str::to_string);
+                        let sfx_dir = core
+                            .project_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new("."))
+                            .join("auto_sfx");
+                        let mut rep_opt = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                let rep = build_cold_open_hook(
+                                    project,
+                                    hook_sec,
+                                    Some(&sfx_dir),
+                                    teaser_text.as_deref(),
+                                )
+                                .map_err(|e| TimelineError::InvalidParam(e.to_string()))?;
+                                rep_opt = Some(rep);
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match core.reload_metadata_only(true) {
+                                Ok(snapshot) => json_response(
+                                    200,
+                                    &serde_json::json!({
+                                        "ok": true,
+                                        "report": rep_opt,
+                                        "snapshot": snapshot
+                                    }),
+                                ),
+                                Err(err) => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/audit/mix") => {
+                        let v: serde_json::Value =
+                            serde_json::from_str(&body).unwrap_or(serde_json::json!({}));
+                        let genre_parse: Result<Option<DirectorGenre>, String> =
+                            match v.get("genre").and_then(|x| x.as_str()) {
+                                Some(gs) if !gs.trim().is_empty() => {
+                                    gs.parse::<DirectorGenre>().map(Some)
+                                }
+                                _ => Ok(None),
+                            };
+                        match genre_parse {
+                            Err(msg) => json_response(
+                                400,
+                                &serde_json::json!({ "ok": false, "error": msg }),
+                            ),
+                            Ok(parsed_genre) => {
+                                let p_res = {
+                                    let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                                    load_project(&core.project_path)
+                                        .map_err(|e| e.to_string())
+                                        .and_then(|p| {
+                                            audit_audio_mix_balance(&p, None, parsed_genre)
+                                                .map_err(|e| e.to_string())
+                                        })
+                                };
+                                match p_res {
+                                    Ok(rep) => json_response(
+                                        200,
+                                        &serde_json::json!({ "ok": true, "report": rep }),
+                                    ),
+                                    Err(msg) => json_response(
+                                        400,
+                                        &serde_json::json!({ "ok": false, "error": msg }),
                                     ),
                                 }
                             }
