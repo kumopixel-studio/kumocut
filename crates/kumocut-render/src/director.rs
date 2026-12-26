@@ -34,10 +34,11 @@ pub enum DirectorGenre {
     PodcastClip,
     Documentary,
     KnowledgeTalk,
+    ExploreVlog,
 }
 
 impl DirectorGenre {
-    pub const ALL: [DirectorGenre; 9] = [
+    pub const ALL: [DirectorGenre; 10] = [
         Self::Explainer,
         Self::Tvc,
         Self::ShortDrama,
@@ -47,6 +48,7 @@ impl DirectorGenre {
         Self::PodcastClip,
         Self::Documentary,
         Self::KnowledgeTalk,
+        Self::ExploreVlog,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -60,6 +62,7 @@ impl DirectorGenre {
             Self::PodcastClip => "podcast_clip",
             Self::Documentary => "documentary",
             Self::KnowledgeTalk => "knowledge_talk",
+            Self::ExploreVlog => "explore_vlog",
         }
     }
 
@@ -74,6 +77,7 @@ impl DirectorGenre {
             Self::PodcastClip => "播客切片",
             Self::Documentary => "人文纪录",
             Self::KnowledgeTalk => "知识口播",
+            Self::ExploreVlog => "探索纪实",
         }
     }
 
@@ -110,8 +114,9 @@ impl FromStr for DirectorGenre {
             "podcast_clip" | "podcast" | "clip" => Ok(Self::PodcastClip),
             "documentary" | "doc" => Ok(Self::Documentary),
             "knowledge_talk" | "knowledge" | "talk" | "edu" => Ok(Self::KnowledgeTalk),
+            "explore_vlog" | "explore" | "quest" => Ok(Self::ExploreVlog),
             other => Err(format!(
-                "unknown director genre '{other}' (expected one of: explainer, tvc, short_drama, vlog, compare, hype_montage, podcast_clip, documentary, knowledge_talk)"
+                "unknown director genre '{other}' (expected one of: explainer, tvc, short_drama, vlog, compare, hype_montage, podcast_clip, documentary, knowledge_talk, explore_vlog)"
             )),
         }
     }
@@ -445,7 +450,7 @@ pub fn director_auto_edit(
         DirectorGenre::Tvc => 2.4,
         DirectorGenre::ShortDrama => 3.5,
         DirectorGenre::PodcastClip => 4.0,
-        DirectorGenre::Documentary | DirectorGenre::Vlog => 4.6,
+        DirectorGenre::Documentary | DirectorGenre::Vlog | DirectorGenre::ExploreVlog => 4.6,
         _ => 3.9,
     };
 
@@ -480,7 +485,8 @@ pub fn director_auto_edit(
             _ if idx.is_multiple_of(2) => ClipMotion::SlowZoomIn,
             _ => ClipMotion::SlowZoomOut,
         };
-        let keep_orig_audio = opts.genre == DirectorGenre::ShortDrama && vo_dur_opt.is_none();
+        let keep_orig_audio = (opts.genre == DirectorGenre::ShortDrama && vo_dur_opt.is_none())
+            || opts.genre == DirectorGenre::ExploreVlog;
         let fit = if preset == ProjectPreset::Landscape16x9
             && info.height.unwrap_or(0) > info.width.unwrap_or(0)
         {
@@ -520,6 +526,7 @@ pub fn director_auto_edit(
         DirectorGenre::PodcastClip => "#F59E0B",
         DirectorGenre::Compare | DirectorGenre::KnowledgeTalk => "#38BDF8",
         DirectorGenre::Documentary => "#E2E8F0",
+        DirectorGenre::ExploreVlog => "#D6A35D",
         _ => "#F59E0B",
     };
 
@@ -627,6 +634,46 @@ pub fn director_auto_edit(
                 0.2,
             );
         }
+    } else if opts.genre == DirectorGenre::ExploreVlog {
+        project.docu_mode = kumocut_timeline::DocuEditMode::PreserveOriginal;
+        project.docu_style = kumocut_timeline::DocuNarrativeStyle::ExploreQuest;
+        project.original_duck_db = Some(-11.0);
+        let loc_title = opts
+            .title
+            .clone()
+            .unwrap_or_else(|| opts.project_name.clone());
+        let _ = project.add_vector_overlay(
+            0.35,
+            (4.4_f64).min(total_dur - 0.6).max(1.5),
+            0.18,
+            0.18,
+            VectorOverlayKind::LocationStamp {
+                location: loc_title,
+                detail: opts
+                    .subtitle_author
+                    .clone()
+                    .unwrap_or_else(|| "现场纪实".to_string()),
+                coords_or_time: None,
+                accent_color: accent.to_string(),
+            },
+        );
+        let quest_acts = ["抵达", "初印象", "探寻", "困境", "落点"];
+        if opts.chapters.is_empty() && total_dur >= 12.0 {
+            let act_dur = ((total_dur - 1.2).max(4.0)) / quest_acts.len() as f64;
+            for (ci, act) in quest_acts.iter().enumerate() {
+                let s = (0.2 + ci as f64 * act_dur).min(total_dur - 0.5);
+                let e = (0.2 + (ci + 1) as f64 * act_dur).min(total_dur - 0.4);
+                if e > s + 0.4 {
+                    let _ = project.add_marker(
+                        s,
+                        format!("第{}幕 · {act}", ci + 1),
+                        Some("#D6A35D".to_string()),
+                        "ai",
+                        Some("探索纪实 5 幕推进结构".to_string()),
+                    );
+                }
+            }
+        }
     } else if let Some(title) = opts.title.as_deref().filter(|s| !s.trim().is_empty()) {
         let _ = project.add_vector_overlay(
             0.40,
@@ -650,7 +697,9 @@ pub fn director_auto_edit(
             21
         };
         let sub_anim = match opts.genre {
-            DirectorGenre::Documentary | DirectorGenre::Vlog => SubtitleAnimation::None,
+            DirectorGenre::Documentary | DirectorGenre::Vlog | DirectorGenre::ExploreVlog => {
+                SubtitleAnimation::None
+            }
             _ => SubtitleAnimation::KaraokePop,
         };
         for seg in &vo_segments {

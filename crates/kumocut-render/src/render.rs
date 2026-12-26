@@ -2343,26 +2343,72 @@ fn append_audio_mix_and_ducking(
         }
     }
 
-    // Split [amain_raw] (plus any Voiceover beds!) -> [amain] + 1 sidechain copy per MainDialogue job
+    // Acyclic reverse ducking: attenuate original camera audio (`[amain_raw]`) when Voiceover beds speak,
+    // BEFORE feeding `[amain_base]` into BGM MainDialogue sidechain rules.
     let mut replaced_track_labels: HashMap<String, String> = HashMap::new();
-    let amain_label = if main_sc_jobs.is_empty() {
+    let amain_base = if let Some(duck_db) = project.original_duck_db
+        && duck_db.is_finite()
+        && duck_db < -0.5
+        && !voiceover_labels.is_empty()
+    {
+        let mut trig_inputs = Vec::with_capacity(voiceover_labels.len());
+        for vo_lbl in &voiceover_labels {
+            let mix_copy = format!("{vo_lbl}_odmix");
+            let sc_copy = format!("{vo_lbl}_odsc");
+            filter_parts.push(format!("[{vo_lbl}]asplit=2[{mix_copy}][{sc_copy}]"));
+            replaced_track_labels.insert(vo_lbl.clone(), mix_copy);
+            trig_inputs.push(format!("[{sc_copy}]"));
+        }
+        let trig_lbl = if trig_inputs.len() == 1 {
+            trig_inputs[0]
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .to_string()
+        } else {
+            filter_parts.push(format!(
+                "{}amix=inputs={}:duration=first:dropout_transition=0:normalize=0,atrim=0:{total_dur:.4},asetpts=PTS-STARTPTS[vo_orig_trig]",
+                trig_inputs.join(""),
+                trig_inputs.len()
+            ));
+            "vo_orig_trig".to_string()
+        };
+        let mix =
+            (1.0 - 10_f64.powf(f64::from(duck_db.clamp(-24.0, -1.0)) / 20.0)).clamp(0.15, 0.98);
+        filter_parts.push(format!(
+            "[amain_raw][{trig_lbl}]sidechaincompress=threshold=0.031623:ratio=6.000:attack=15.00:release=260.00:makeup=1:level_sc=1:mix={mix:.4}[amain_ducked]"
+        ));
+        "amain_ducked".to_string()
+    } else {
         "amain_raw".to_string()
+    };
+
+    // Split [amain_base] (plus any Voiceover beds!) -> [amain] + 1 sidechain copy per MainDialogue job
+    let amain_label = if main_sc_jobs.is_empty() {
+        amain_base
     } else if voiceover_labels.is_empty() {
         let splits = 1 + main_sc_jobs.len();
         let mut out_names = vec!["[amain]".to_string()];
         for k in 0..main_sc_jobs.len() {
             out_names.push(format!("[sc_main_{k}]"));
         }
-        filter_parts.push(format!("[amain_raw]asplit={splits}{}", out_names.join("")));
+        filter_parts.push(format!(
+            "[{amain_base}]asplit={splits}{}",
+            out_names.join("")
+        ));
         "amain".to_string()
     } else {
-        // Split each voiceover bed so it stays in the final mix AND triggers MainDialogue ducking
+        // Split each voiceover bed (consuming `_odmix` if reverse ducking already split it)
+        // so it stays in the final mix AND triggers MainDialogue ducking
         let mut trig_inputs = vec!["[amain_sc_in]".to_string()];
-        filter_parts.push("[amain_raw]asplit=2[amain][amain_sc_in]".to_string());
+        filter_parts.push(format!("[{amain_base}]asplit=2[amain][amain_sc_in]"));
         for vo_lbl in &voiceover_labels {
+            let cur_vo = replaced_track_labels
+                .get(vo_lbl)
+                .cloned()
+                .unwrap_or_else(|| vo_lbl.clone());
             let mix_copy = format!("{vo_lbl}_vomix");
             let sc_copy = format!("{vo_lbl}_vosc");
-            filter_parts.push(format!("[{vo_lbl}]asplit=2[{mix_copy}][{sc_copy}]"));
+            filter_parts.push(format!("[{cur_vo}]asplit=2[{mix_copy}][{sc_copy}]"));
             replaced_track_labels.insert(vo_lbl.clone(), mix_copy);
             trig_inputs.push(format!("[{sc_copy}]"));
         }

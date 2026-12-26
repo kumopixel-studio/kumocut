@@ -600,6 +600,11 @@ impl TimelineProject {
             audio_visualizer: None,
             room_tone_db: None,
             markers: Vec::new(),
+            docu_mode: crate::model::DocuEditMode::default(),
+            docu_style: crate::model::DocuNarrativeStyle::default(),
+            protected_zones: Vec::new(),
+            narration_segments: Vec::new(),
+            original_duck_db: None,
         }
     }
 
@@ -1414,8 +1419,192 @@ impl TimelineProject {
             fade_in_ms: None,
             fade_out_ms: None,
             words: Vec::new(),
+            source: crate::model::SubtitleSource::Standard,
         });
         Ok(id)
+    }
+
+    pub fn add_subtitle_with_source(
+        &mut self,
+        start_sec: f64,
+        end_sec: f64,
+        text: impl Into<String>,
+        style: SubtitleStyle,
+        position: SubtitlePosition,
+        source: crate::model::SubtitleSource,
+    ) -> Result<String, TimelineError> {
+        let id = self.add_subtitle(start_sec, end_sec, text, style, position)?;
+        if let Some(item) = self.subtitle_track.iter_mut().find(|s| s.id == id) {
+            item.source = source;
+        }
+        Ok(id)
+    }
+
+    pub fn add_protected_zone(
+        &mut self,
+        start_sec: f64,
+        end_sec: f64,
+        kind: crate::model::ProtectedZoneKind,
+        label: Option<String>,
+        locked: bool,
+    ) -> Result<String, TimelineError> {
+        if start_sec < 0.0 || end_sec <= start_sec {
+            return Err(TimelineError::InvalidTimeRange { start_sec, end_sec });
+        }
+        let id = self.alloc_id("pz");
+        self.protected_zones.push(crate::model::ProtectedZone {
+            id: id.clone(),
+            start_sec,
+            end_sec,
+            kind,
+            label,
+            locked,
+        });
+        self.protected_zones
+            .sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+        Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_narration_segment(
+        &mut self,
+        start_sec: f64,
+        end_sec: f64,
+        text: impl Into<String>,
+        voice_name: Option<String>,
+        voice_rate: Option<String>,
+        evidence_note: Option<String>,
+        fact_checked: bool,
+    ) -> Result<String, TimelineError> {
+        if start_sec < 0.0 || end_sec <= start_sec {
+            return Err(TimelineError::InvalidTimeRange { start_sec, end_sec });
+        }
+        let text = text.into();
+        if text.trim().is_empty() {
+            return Err(TimelineError::InvalidParam(
+                "narration text cannot be empty".to_string(),
+            ));
+        }
+        let id = self.alloc_id("ns");
+        self.narration_segments
+            .push(crate::model::NarrationSegment {
+                id: id.clone(),
+                start_sec,
+                end_sec,
+                text,
+                voice_name: voice_name.unwrap_or_else(|| "zh-CN-YunjianNeural".to_string()),
+                voice_rate: voice_rate.unwrap_or_else(|| "+0%".to_string()),
+                evidence_note,
+                fact_checked,
+                text_hash: None,
+                audio_path: None,
+                audio_duration_sec: None,
+                locked: false,
+                version: 1,
+            });
+        self.narration_segments
+            .sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+        Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_narration_segment(
+        &mut self,
+        id: &str,
+        start_sec: Option<f64>,
+        end_sec: Option<f64>,
+        text: Option<String>,
+        voice_name: Option<String>,
+        voice_rate: Option<String>,
+        evidence_note: Option<String>,
+        fact_checked: Option<bool>,
+    ) -> Result<(), TimelineError> {
+        let Some(seg) = self.narration_segments.iter_mut().find(|s| s.id == id) else {
+            return Err(TimelineError::ItemNotFound(id.to_string()));
+        };
+        let mut content_or_timing_changed = false;
+        let new_start = start_sec.unwrap_or(seg.start_sec);
+        let new_end = end_sec.unwrap_or(seg.end_sec);
+        if new_start < 0.0 || new_end <= new_start {
+            return Err(TimelineError::InvalidTimeRange {
+                start_sec: new_start,
+                end_sec: new_end,
+            });
+        }
+        if start_sec.is_some_and(|v| (v - seg.start_sec).abs() > 1e-6)
+            || end_sec.is_some_and(|v| (v - seg.end_sec).abs() > 1e-6)
+        {
+            content_or_timing_changed = true;
+        }
+        if let Some(ref t) = text {
+            if t.trim().is_empty() {
+                return Err(TimelineError::InvalidParam(
+                    "narration text cannot be empty".to_string(),
+                ));
+            }
+            if t != &seg.text {
+                content_or_timing_changed = true;
+            }
+        }
+        if seg.locked && content_or_timing_changed {
+            return Err(TimelineError::InvalidParam(format!(
+                "narration segment '{id}' is locked; unlock before editing text or timing"
+            )));
+        }
+        if let Some(t) = text
+            && t != seg.text
+        {
+            seg.text = t;
+            seg.text_hash = None;
+        }
+        if let Some(vn) = voice_name
+            && vn != seg.voice_name
+        {
+            if seg.locked {
+                return Err(TimelineError::InvalidParam(format!(
+                    "narration segment '{id}' is locked; unlock before changing voice"
+                )));
+            }
+            seg.voice_name = vn;
+            seg.text_hash = None;
+        }
+        if let Some(vr) = voice_rate
+            && vr != seg.voice_rate
+        {
+            if seg.locked {
+                return Err(TimelineError::InvalidParam(format!(
+                    "narration segment '{id}' is locked; unlock before changing rate"
+                )));
+            }
+            seg.voice_rate = vr;
+            seg.text_hash = None;
+        }
+        seg.start_sec = new_start;
+        seg.end_sec = new_end;
+        if let Some(note) = evidence_note {
+            seg.evidence_note = if note.trim().is_empty() {
+                None
+            } else {
+                Some(note)
+            };
+        }
+        if let Some(fc) = fact_checked {
+            seg.fact_checked = fc;
+        }
+        if content_or_timing_changed {
+            seg.version = seg.version.saturating_add(1);
+        }
+        self.narration_segments
+            .sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
+        Ok(())
+    }
+
+    pub fn set_narration_locked(&mut self, id: &str, locked: bool) -> Result<(), TimelineError> {
+        let Some(seg) = self.narration_segments.iter_mut().find(|s| s.id == id) else {
+            return Err(TimelineError::ItemNotFound(id.to_string()));
+        };
+        seg.locked = locked;
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2430,6 +2619,14 @@ impl TimelineProject {
         let before = self.markers.len();
         self.markers.retain(|c| c.id != id);
         removed |= self.markers.len() != before;
+
+        let before = self.protected_zones.len();
+        self.protected_zones.retain(|c| c.id != id);
+        removed |= self.protected_zones.len() != before;
+
+        let before = self.narration_segments.len();
+        self.narration_segments.retain(|c| c.id != id);
+        removed |= self.narration_segments.len() != before;
 
         Ok(removed)
     }

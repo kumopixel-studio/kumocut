@@ -22,14 +22,16 @@ use kumocut_render::{
     OpenAiWhisperHttpBackend, ReframeMode, RenderBackend, RenderOptions, TextEditOptions,
     TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
-    apply_transcript_to_project, audit_audio, audit_cut_continuity, auto_cut_into_project,
-    auto_grade_project, auto_reframe_project, auto_reframe_project_with_mode,
-    build_editable_transcript, build_editable_transcript_from_subtitles, detect_faces_in_clip,
-    detect_scene_cuts, detect_silence_gaps, director_auto_edit, director_polish,
-    director_review_pack, download_face_model, download_whisper_model, enhance_speech_file,
-    ensure_ffmpeg, generate_contact_sheet, ingest_media, probe_clip_color_stats, probe_media,
-    probe_subject_trajectory, remix_bgm_to_duration, render_project, snap_range_to_cuts,
-    snap_timeline_to_beats, synthesize_voiceover, transcribe_media, whisper_model_path,
+    apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
+    auto_cut_into_project, auto_grade_project, auto_reframe_project,
+    auto_reframe_project_with_mode, build_editable_transcript,
+    build_editable_transcript_from_subtitles, detect_faces_in_clip, detect_scene_cuts,
+    detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
+    download_face_model, download_whisper_model, enhance_speech_file, ensure_ffmpeg,
+    export_documentary_bundle, generate_contact_sheet, ingest_media, plan_documentary_gaps,
+    probe_clip_color_stats, probe_media, probe_subject_trajectory, remix_bgm_to_duration,
+    render_project, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -663,6 +665,11 @@ enum Commands {
     Audio {
         #[command(subcommand)]
         action: Box<AudioCommands>,
+    },
+    /// DocuStudio documentary tools (gap planning, hash-cached narration, locking, audit & delivery bundle).
+    Docu {
+        #[command(subcommand)]
+        action: Box<DocuCommands>,
     },
     /// Render a timeline project into an MP4 video via FFmpeg or GPU shader pipeline.
     Render(Box<RenderArgs>),
@@ -1935,6 +1942,7 @@ fn real_main() -> Result<()> {
         Commands::Director { action } => handle_director(json_mode, *action),
         Commands::Transcript { action } => handle_transcript(json_mode, *action),
         Commands::Audio { action } => handle_audio(json_mode, *action),
+        Commands::Docu { action } => handle_docu(json_mode, *action),
         Commands::Render(args) => handle_render(json_mode, *args),
         Commands::Mcp => run_stdio_server(),
     }
@@ -4568,6 +4576,207 @@ fn handle_audio(json_mode: bool, action: AudioCommands) -> Result<()> {
                     "Enhanced speech ({}) {:.2}s -> {}",
                     report.preset, report.duration_sec, report.output_path
                 ),
+            )
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum DocuCommands {
+    /// Identify safe narration windows respecting protected zones and >=28% breathing room.
+    PlanGaps {
+        project: PathBuf,
+        #[arg(long, default_value_t = 1.5)]
+        min_gap: f64,
+        #[arg(long, default_value_t = 0.25)]
+        speech_pad: f64,
+        #[arg(long, default_value_t = 0.28)]
+        reserve_ambient_ratio: f64,
+    },
+    /// Add a tracked narration segment with optional evidence note and fact-check status.
+    AddNarration {
+        project: PathBuf,
+        #[arg(long)]
+        start: f64,
+        #[arg(long)]
+        end: f64,
+        #[arg(long)]
+        text: String,
+        #[arg(long)]
+        voice: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        rate: Option<String>,
+        #[arg(long)]
+        evidence_note: Option<String>,
+        #[arg(long)]
+        fact_checked: bool,
+    },
+    /// Hash-cached synthesis of a single narration segment (skips unchanged text/voice/rate).
+    SynthSegment {
+        project: PathBuf,
+        #[arg(long)]
+        seg_id: String,
+        #[arg(long)]
+        cache_dir: PathBuf,
+        #[arg(long)]
+        no_fallback: bool,
+    },
+    /// Lock or unlock a narration segment against accidental text/timing edits.
+    Lock {
+        project: PathBuf,
+        #[arg(long)]
+        seg_id: String,
+        #[arg(long)]
+        unlock: bool,
+    },
+    /// Audit protected-zone collisions, audio overflow, breathing-room density & unverified facts.
+    Audit { project: PathBuf },
+    /// Export full DocuStudio delivery bundle (MP4, dual/combined SRT, script.txt, narration_stem.wav).
+    ExportBundle {
+        project: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 20)]
+        crf: u8,
+        #[arg(long, default_value = "veryfast")]
+        preset: String,
+        #[arg(long, allow_hyphen_values = true)]
+        target_lufs: Option<f64>,
+    },
+}
+
+#[inline(never)]
+fn handle_docu(json_mode: bool, action: DocuCommands) -> Result<()> {
+    match action {
+        DocuCommands::PlanGaps {
+            project,
+            min_gap,
+            speech_pad,
+            reserve_ambient_ratio,
+        } => {
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(plan_documentary_gaps(
+                    p,
+                    min_gap,
+                    speech_pad,
+                    reserve_ambient_ratio,
+                ))
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Planned {} narration gap(s) (budget={:.2}s, seeded={})",
+                    report.gaps.len(),
+                    report.max_narration_budget_sec,
+                    report.seeded_zones_added
+                ),
+            )
+        }
+        DocuCommands::AddNarration {
+            project,
+            start,
+            end,
+            text,
+            voice,
+            rate,
+            evidence_note,
+            fact_checked,
+        } => {
+            let (id, p) = mutate_and_save(&project, |p| {
+                Ok(p.add_narration_segment(
+                    start,
+                    end,
+                    text,
+                    voice,
+                    rate,
+                    evidence_note,
+                    fact_checked,
+                )?)
+            })?;
+            let payload = json!({ "added_id": id, "narration_count": p.narration_segments.len() });
+            emit(
+                json_mode,
+                &payload,
+                &format!("Added narration segment {id}"),
+            )
+        }
+        DocuCommands::SynthSegment {
+            project,
+            seg_id,
+            cache_dir,
+            no_fallback,
+        } => {
+            let (report, _) = mutate_and_save(&project, |p| {
+                Ok(synth_narration_segment(
+                    p,
+                    &seg_id,
+                    &cache_dir,
+                    !no_fallback,
+                )?)
+            })?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Synthesized {} (cache_hit={}, dur={:.2}s, overflow={:.2}s)",
+                    report.seg_id, report.cache_hit, report.audio_duration_sec, report.overflow_sec
+                ),
+            )
+        }
+        DocuCommands::Lock {
+            project,
+            seg_id,
+            unlock,
+        } => {
+            let locked = !unlock;
+            mutate_and_save(&project, |p| Ok(p.set_narration_locked(&seg_id, locked)?))?;
+            let payload = json!({ "seg_id": seg_id, "locked": locked });
+            emit(
+                json_mode,
+                &payload,
+                &format!("Set narration {seg_id} locked={locked}"),
+            )
+        }
+        DocuCommands::Audit { project } => {
+            let p = load_project(&project)?;
+            let report = audit_documentary(&p);
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Docu audit: errors={} warnings={} coverage={:.1}% breathing={:.1}%",
+                    report.error_count,
+                    report.warning_count,
+                    report.narration_coverage_ratio * 100.0,
+                    report.breathing_room_ratio * 100.0
+                ),
+            )
+        }
+        DocuCommands::ExportBundle {
+            project,
+            out_dir,
+            crf,
+            preset,
+            target_lufs,
+        } => {
+            let p = load_project(&project)?;
+            let report = export_documentary_bundle(
+                &p,
+                &out_dir,
+                RenderOptions {
+                    output_path: out_dir.join("final.mp4"),
+                    crf,
+                    preset,
+                    font_name: None,
+                    backend: RenderBackend::Auto,
+                    target_lufs,
+                },
+            )?;
+            emit(
+                json_mode,
+                &report,
+                &format!("Exported documentary bundle to {}", report.out_dir),
             )
         }
     }

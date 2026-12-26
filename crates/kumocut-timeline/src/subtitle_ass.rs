@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use crate::model::{
-    SubtitleAnimation, SubtitlePosition, SubtitleStyle, TimedWord, TimelineProject,
+    SubtitleAnimation, SubtitlePosition, SubtitleSource, SubtitleStyle, TimedWord, TimelineProject,
 };
 
 pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> String {
@@ -155,12 +155,20 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
             wrap_subtitle_text(&item.text, max_line_units)
         };
         let formatted_text = convert_highlights(&wrapped_text, style);
+        // Dual-track documentary color differentiation:
+        // LiveDialogue -> clean restrained ivory (&H00F4F2EC&)
+        // AiNarration  -> warm champagne-amber (&H0080D8F5& = #F5D880 in ASS BGR)
+        let source_override = match item.source {
+            SubtitleSource::Standard => "",
+            SubtitleSource::LiveDialogue => "\\1c&H00F4F2EC&",
+            SubtitleSource::AiNarration => "\\1c&H0080D8F5&",
+        };
 
         match item.animation {
             SubtitleAnimation::None => {
                 let _ = writeln!(
                     out,
-                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}}}{formatted_text}"
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}}}{formatted_text}"
                 );
             }
             SubtitleAnimation::CinemaTracking => {
@@ -168,7 +176,7 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
                 let end_fsp = base_fsp + 2;
                 let _ = writeln!(
                     out,
-                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}\\blur6\\fsp{start_fsp}\\t(0,{t_in},0.4,\\blur0.4\\fsp{base_fsp})\\t({out_start},{dur_ms},1.5,\\blur4\\fsp{end_fsp})}}{formatted_text}"
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}\\blur6\\fsp{start_fsp}\\t(0,{t_in},0.4,\\blur0.4\\fsp{base_fsp})\\t({out_start},{dur_ms},1.5,\\blur4\\fsp{end_fsp})}}{formatted_text}"
                 );
             }
             SubtitleAnimation::GlowReveal => {
@@ -181,7 +189,7 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
                 // Layer 1: crisp foreground reveal
                 let _ = writeln!(
                     out,
-                    "Dialogue: 1,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}\\blur5\\fsp{halo_fsp_start}\\t(0,{t_in},0.4,\\blur0.3\\fsp{base_fsp})\\t({out_start},{dur_ms},1.4,\\blur3)}}{formatted_text}"
+                    "Dialogue: 1,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}\\blur5\\fsp{halo_fsp_start}\\t(0,{t_in},0.4,\\blur0.3\\fsp{base_fsp})\\t({out_start},{dur_ms},1.4,\\blur3)}}{formatted_text}"
                 );
             }
             SubtitleAnimation::SlideUp => {
@@ -191,7 +199,7 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
                 let slide_ms = 420_u32.min((dur_ms / 2).max(40));
                 let _ = writeln!(
                     out,
-                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}\\move({cx},{},{cx},{cy},0,{slide_ms})\\blur3\\t(0,{slide_ms},0.4,\\blur0.3)}}{formatted_text}",
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}\\move({cx},{},{cx},{cy},0,{slide_ms})\\blur3\\t(0,{slide_ms},0.4,\\blur0.3)}}{formatted_text}",
                     cy + shift
                 );
             }
@@ -199,14 +207,14 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
                 let pop_ms = 190_u32.min((dur_ms / 2).max(40));
                 let _ = writeln!(
                     out,
-                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}\\fscx128\\fscy128\\blur3\\t(0,{pop_ms},0.35,\\fscx100\\fscy100\\blur0)}}{formatted_text}"
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}\\fscx128\\fscy128\\blur3\\t(0,{pop_ms},0.35,\\fscx100\\fscy100\\blur0)}}{formatted_text}"
                 );
             }
             SubtitleAnimation::Typewriter => {
                 let tw_text = build_typewriter_text(&wrapped_text, style, dur_ms);
                 let _ = writeln!(
                     out,
-                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}}}{tw_text}"
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}}}{tw_text}"
                 );
             }
             SubtitleAnimation::KaraokePop => {
@@ -220,7 +228,7 @@ pub fn generate_ass(project: &TimelineProject, font_name: Option<&str>) -> Strin
                 );
                 let _ = writeln!(
                     out,
-                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}}}{kp_text}"
+                    "Dialogue: 0,{start},{end},{style},,0,0,0,,{{\\an{align}{fad_tag}{source_override}}}{kp_text}"
                 );
             }
         }

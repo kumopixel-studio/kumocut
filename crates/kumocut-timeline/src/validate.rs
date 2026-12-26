@@ -602,5 +602,41 @@ pub fn validate_project(project: &TimelineProject) -> Vec<ValidationIssue> {
         }
     }
 
+    if let Some(duck_db) = project.original_duck_db
+        && (!duck_db.is_finite() || duck_db > 0.0)
+    {
+        issues.push(ValidationIssue {
+            severity: IssueSeverity::Error,
+            item_id: None,
+            message: format!("invalid original_duck_db ({duck_db}); must be finite and <= 0.0"),
+        });
+    }
+
+    for pz in &project.protected_zones {
+        if !pz.start_sec.is_finite() || !pz.end_sec.is_finite() || pz.end_sec <= pz.start_sec {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(pz.id.clone()),
+                message: format!(
+                    "protected_zone invalid range [{:.2}, {:.2}]",
+                    pz.start_sec, pz.end_sec
+                ),
+            });
+        }
+    }
+
+    for ns in &project.narration_segments {
+        if !ns.start_sec.is_finite() || !ns.end_sec.is_finite() || ns.end_sec <= ns.start_sec {
+            issues.push(ValidationIssue {
+                severity: IssueSeverity::Error,
+                item_id: Some(ns.id.clone()),
+                message: format!(
+                    "narration_segment invalid range [{:.2}, {:.2}]",
+                    ns.start_sec, ns.end_sec
+                ),
+            });
+        }
+    }
+
     issues
 }

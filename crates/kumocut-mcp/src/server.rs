@@ -19,14 +19,15 @@ use kumocut_render::{
     OpenAiWhisperHttpBackend, RenderBackend, RenderOptions, TextEditOptions,
     TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
     analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_text_edits,
-    apply_transcript_to_project, audit_audio, audit_cut_continuity, auto_cut_into_project,
-    auto_grade_project, auto_reframe_project, build_editable_transcript,
+    apply_transcript_to_project, audit_audio, audit_cut_continuity, audit_documentary,
+    auto_cut_into_project, auto_grade_project, auto_reframe_project, build_editable_transcript,
     build_editable_transcript_from_subtitles, detect_faces_in_clip, detect_scene_cuts,
     detect_silence_gaps, director_auto_edit, director_polish, director_review_pack,
     download_face_model, download_whisper_model, enhance_speech_file, ensure_ffmpeg,
-    generate_contact_sheet, ingest_media, probe_clip_color_stats, probe_media,
-    probe_subject_trajectory, remix_bgm_to_duration, render_project, snap_range_to_cuts,
-    snap_timeline_to_beats, synthesize_voiceover, transcribe_media, whisper_model_path,
+    export_documentary_bundle, generate_contact_sheet, ingest_media, plan_documentary_gaps,
+    probe_clip_color_stats, probe_media, probe_subject_trajectory, remix_bgm_to_duration,
+    render_project, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -2163,6 +2164,79 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
             let report = enhance_speech_file(input, out, preset)?;
             Ok(serde_json::to_value(report)?)
         }
+        "docu_plan_gaps" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let min_gap = opt_f64(args, "min_gap_sec").unwrap_or(1.5);
+            let speech_pad = opt_f64(args, "speech_pad_sec").unwrap_or(0.25);
+            let reserve = opt_f64(args, "reserve_ambient_ratio").unwrap_or(0.28);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(plan_documentary_gaps(p, min_gap, speech_pad, reserve))
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "docu_add_narration" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let start_sec = req_f64(args, "start_sec")?;
+            let end_sec = req_f64(args, "end_sec")?;
+            let text = req_str(args, "text")?.to_string();
+            let voice = opt_str(args, "voice").map(ToString::to_string);
+            let rate = opt_str(args, "rate").map(ToString::to_string);
+            let evidence_note = opt_str(args, "evidence_note").map(ToString::to_string);
+            let fact_checked = opt_bool(args, "fact_checked", false);
+            let (id, inspection) = mutate_project(proj_path, |p| {
+                Ok(p.add_narration_segment(
+                    start_sec,
+                    end_sec,
+                    text,
+                    voice,
+                    rate,
+                    evidence_note,
+                    fact_checked,
+                )?)
+            })?;
+            Ok(json!({ "added_id": id, "timeline": inspection }))
+        }
+        "docu_synth_segment" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let seg_id = req_str(args, "seg_id")?.to_string();
+            let cache_dir = PathBuf::from(req_str(args, "cache_dir")?);
+            let allow_offline = opt_bool(args, "allow_offline_tts", true);
+            let (report, _) = mutate_project(proj_path, |p| {
+                Ok(synth_narration_segment(
+                    p,
+                    &seg_id,
+                    &cache_dir,
+                    allow_offline,
+                )?)
+            })?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "docu_audit" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let p = load_project(proj_path)?;
+            Ok(serde_json::to_value(audit_documentary(&p))?)
+        }
+        "docu_export_bundle" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let out_dir = Path::new(req_str(args, "out_dir")?);
+            let crf = opt_u32(args, "crf", 20) as u8;
+            let preset = opt_str(args, "preset").unwrap_or("veryfast").to_string();
+            let target_lufs = opt_f64(args, "target_lufs");
+            let p = load_project(proj_path)?;
+            let report = export_documentary_bundle(
+                &p,
+                out_dir,
+                RenderOptions {
+                    output_path: out_dir.join("final.mp4"),
+                    crf,
+                    preset,
+                    font_name: None,
+                    backend: RenderBackend::Auto,
+                    target_lufs,
+                },
+            )?;
+            Ok(serde_json::to_value(report)?)
+        }
         "asset_fetch_cc0_starter" => {
             let out_dir = Path::new(req_str(args, "dir")?);
             let catalog = opt_str(args, "catalog").map(PathBuf::from);
@@ -3238,7 +3312,7 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "project": { "type": "string" },
                     "name": { "type": "string" },
-                    "genre": { "type": "string", "enum": ["explainer", "tvc", "short_drama", "vlog", "compare", "hype_montage", "podcast_clip", "documentary", "knowledge_talk"] },
+                    "genre": { "type": "string", "enum": ["explainer", "tvc", "short_drama", "vlog", "compare", "hype_montage", "podcast_clip", "documentary", "knowledge_talk", "explore_vlog"] },
                     "media": { "type": "array", "items": { "type": "string" } },
                     "voice_text": { "type": "string" },
                     "voice_name": { "type": "string" },
@@ -3355,6 +3429,78 @@ fn tool_definitions() -> Value {
                     "preset": { "type": "string" }
                 },
                 "required": ["input", "out"]
+            }
+        }),
+        json!({
+            "name": "docu_plan_gaps",
+            "description": "Plan safe documentary narration windows respecting protected zones and reserving ambient breathing room.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "min_gap_sec": { "type": "number" },
+                    "speech_pad_sec": { "type": "number" },
+                    "reserve_ambient_ratio": { "type": "number" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "docu_add_narration",
+            "description": "Add a tracked documentary narration segment with optional evidence note and fact_checked flag.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "start_sec": { "type": "number" },
+                    "end_sec": { "type": "number" },
+                    "text": { "type": "string" },
+                    "voice": { "type": "string" },
+                    "rate": { "type": "string" },
+                    "evidence_note": { "type": "string" },
+                    "fact_checked": { "type": "boolean" }
+                },
+                "required": ["project", "start_sec", "end_sec", "text"]
+            }
+        }),
+        json!({
+            "name": "docu_synth_segment",
+            "description": "Hash-cached synthesis of a single narration segment (never chops overflow audio; returns cache_hit and overflow_sec).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "seg_id": { "type": "string" },
+                    "cache_dir": { "type": "string" },
+                    "allow_offline_tts": { "type": "boolean" }
+                },
+                "required": ["project", "seg_id", "cache_dir"]
+            }
+        }),
+        json!({
+            "name": "docu_audit",
+            "description": "Audit documentary invariants: protected-zone collisions, narration overflow, breathing-room ratio, unverified facts, subtitle bounds.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "docu_export_bundle",
+            "description": "Export full DocuStudio delivery bundle: final.mp4, dialogue.srt, narration.srt, combined.srt, script.txt, narration_stem.wav.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "out_dir": { "type": "string" },
+                    "crf": { "type": "integer" },
+                    "preset": { "type": "string" },
+                    "target_lufs": { "type": "number" }
+                },
+                "required": ["project", "out_dir"]
             }
         }),
         json!({

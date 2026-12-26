@@ -335,6 +335,11 @@ fn test_render_project_frame_rgba_with_transitions_overlays_fx_and_vectors() {
         audio_visualizer: None,
         room_tone_db: None,
         markers: Vec::new(),
+        docu_mode: Default::default(),
+        docu_style: Default::default(),
+        protected_zones: Vec::new(),
+        narration_segments: Vec::new(),
+        original_duck_db: None,
     };
 
     project

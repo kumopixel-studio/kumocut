@@ -11,12 +11,13 @@ pub use macros::{MacroParams, MacroResult, apply_macro};
 pub use model::{
     AudioBedClip, AudioBedKind, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem, BgmClip,
     BlendMode, CanvasConfig, ChromaKeyConfig, CinemaLook, CinemaStyleConfig, ClipMotion,
-    DuckingRule, EasingKind, EffectKind, FancyCaptionPreset, FitMode, Keyframe, KeyframeProperty,
-    LutConfig, NameplateAlign, OverlayClip, OverlayKind, OverlayLayer, ProjectPreset, SfxClip,
+    DocuEditMode, DocuNarrativeStyle, DuckingRule, EasingKind, EffectKind, FancyCaptionPreset,
+    FitMode, Keyframe, KeyframeProperty, LutConfig, NameplateAlign, NarrationSegment, OverlayClip,
+    OverlayKind, OverlayLayer, ProjectPreset, ProtectedZone, ProtectedZoneKind, SfxClip,
     SidechainSource, SplitScreenLayout, SubtitleAnimation, SubtitleItem, SubtitlePosition,
-    SubtitleStyle, TIMELINE_SCHEMA_VERSION, TimedWord, TimelineMarker, TimelineProject,
-    TimelineTransition, TransitionKind, VectorOverlayItem, VectorOverlayKind, VideoClip,
-    VideoEffect, VoicePolishPreset, WeChatTheme, effective_transition_overlap_sec,
+    SubtitleSource, SubtitleStyle, TIMELINE_SCHEMA_VERSION, TimedWord, TimelineMarker,
+    TimelineProject, TimelineTransition, TransitionKind, VectorOverlayItem, VectorOverlayKind,
+    VideoClip, VideoEffect, VoicePolishPreset, WeChatTheme, effective_transition_overlap_sec,
     evaluate_keyframes,
 };
 pub use ops::{

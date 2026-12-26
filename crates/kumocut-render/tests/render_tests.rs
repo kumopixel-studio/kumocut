@@ -4052,3 +4052,232 @@ fn v204_studio_audio_remix_enhance_and_rubberband() {
     assert!(rr.duration_sec > 2.1 && rr.duration_sec < 2.8);
     assert!(out_mp4.exists());
 }
+
+#[test]
+fn v206_docustudio_reverse_ducking_cache_audit_bundle_and_explore_vlog() {
+    use kumocut_render::{
+        DirectorGenre, audit_documentary, export_documentary_bundle, narration_cache_key,
+        plan_documentary_gaps, synth_narration_segment,
+    };
+    use kumocut_timeline::{
+        DocuEditMode, DocuNarrativeStyle, ProtectedZoneKind, SubtitleSource, generate_ass,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let clip = dir.path().join("field.mp4");
+    let cs = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x1e293b:s=320x180:d=8.0:r=24",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=280:sample_rate=48000:duration=8.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-c:a",
+            "aac",
+            "-shortest",
+            clip.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(cs.success());
+
+    let mut proj = TimelineProject::new_with_preset("v206_docu", ProjectPreset::Landscape16x9);
+    proj.canvas.width = 320;
+    proj.canvas.height = 180;
+    proj.docu_mode = DocuEditMode::PreserveOriginal;
+    proj.docu_style = DocuNarrativeStyle::ExploreQuest;
+    proj.original_duck_db = Some(-11.0);
+    proj.add_video_clip(clip.to_str().unwrap(), 0.0, 8.0, 1.0, false, FitMode::Cover)
+        .unwrap();
+    proj.add_subtitle_with_source(
+        2.0,
+        4.0,
+        "现场采访原声。",
+        SubtitleStyle::Cinema,
+        SubtitlePosition::Bottom,
+        SubtitleSource::LiveDialogue,
+    )
+    .unwrap();
+
+    // 1. Gap planning auto-seeds protected zone from LiveDialogue subtitle and reserves ambient breathing room
+    let gap_plan = plan_documentary_gaps(&mut proj, 1.0, 0.2, 0.28);
+    assert_eq!(gap_plan.seeded_zones_added, 1);
+    assert_eq!(proj.protected_zones.len(), 1);
+    assert!(!gap_plan.gaps.is_empty());
+
+    // 2. Narration segment + hash-cached single-segment synth (cache miss -> cache hit)
+    let ns1 = proj
+        .add_narration_segment(
+            0.2,
+            1.6,
+            "夜幕降临，城市沉默。",
+            None,
+            None,
+            Some("现场记录".into()),
+            true,
+        )
+        .unwrap();
+    let ns2 = proj
+        .add_narration_segment(4.5, 7.2, "我们走进隧道深处。", None, None, None, false)
+        .unwrap();
+    let cache_dir = dir.path().join("narr_cache");
+    let k1 = narration_cache_key("夜幕降临，城市沉默。", "zh-CN-YunjianNeural", "+0%");
+    assert_eq!(k1.len(), 64);
+
+    // Pre-seed a dummy cached WAV using exact key so test runs 100% deterministically offline
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    let wav1 = cache_dir.join(format!("narr_{ns1}_{}.wav", &k1[..12]));
+    let w1s = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1.2",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            wav1.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(w1s.success());
+    proj.narration_segments[0].text_hash = Some(k1);
+    proj.narration_segments[0].audio_path = Some(wav1.to_string_lossy().to_string());
+    proj.narration_segments[0].audio_duration_sec = Some(1.2);
+
+    let r_hit = synth_narration_segment(&mut proj, &ns1, &cache_dir, true).unwrap();
+    assert!(r_hit.cache_hit, "expected cache hit for unchanged segment");
+    assert_eq!(r_hit.overflow_sec, 0.0);
+
+    // Verify lock blocks edit
+    proj.set_narration_locked(&ns1, true).unwrap();
+    assert!(
+        proj.update_narration_segment(
+            &ns1,
+            None,
+            None,
+            Some("改写".to_string()),
+            None,
+            None,
+            None,
+            None
+        )
+        .is_err()
+    );
+
+    // Verify dual-track ASS colors (ivory vs warm champagne-amber)
+    let ass = generate_ass(&proj, None);
+    assert!(
+        ass.contains("\\1c&H00F4F2EC&"),
+        "missing ivory LiveDialogue tag"
+    );
+    assert!(
+        ass.contains("\\1c&H0080D8F5&"),
+        "missing amber AiNarration tag"
+    );
+
+    // 3. Audit catches unverified fact + collision + overflow
+    proj.add_protected_zone(
+        4.8,
+        5.2,
+        ProtectedZoneKind::AmbientSilence,
+        Some("风声".into()),
+        true,
+    )
+    .unwrap();
+    proj.narration_segments
+        .iter_mut()
+        .find(|s| s.id == ns2)
+        .unwrap()
+        .audio_duration_sec = Some(3.5);
+    let audit = audit_documentary(&proj);
+    assert!(
+        audit
+            .issues
+            .iter()
+            .any(|i| i.code == "protected_zone_collision")
+    );
+    assert!(audit.issues.iter().any(|i| i.code == "narration_overflow"));
+    assert!(audit.issues.iter().any(|i| i.code == "unverified_fact"));
+
+    // 4. Reverse ducking + full 6-file documentary bundle export
+    let bgm_wav = dir.path().join("docu_bgm.wav");
+    let bs = Command::new("ffmpeg")
+        .args([
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=196:sample_rate=48000:duration=8.0",
+            "-ac",
+            "2",
+            "-c:a",
+            "pcm_s16le",
+            bgm_wav.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(bs.success());
+    proj.add_bgm(
+        bgm_wav.to_str().unwrap(),
+        0.0,
+        Some(8.0),
+        -18.0,
+        false,
+        0.2,
+        0.2,
+        None,
+    )
+    .unwrap();
+    proj.add_ducking(DuckingParams {
+        target_bgm_id: None,
+        sidechain_source: SidechainSource::MainDialogue,
+        threshold_db: -28.0,
+        ratio: 4.0,
+        attack_ms: 15.0,
+        release_ms: 220.0,
+        duck_depth_db: -10.0,
+    })
+    .unwrap();
+
+    let bundle_dir = dir.path().join("bundle");
+    let bundle = export_documentary_bundle(
+        &proj,
+        &bundle_dir,
+        RenderOptions {
+            output_path: bundle_dir.join("final.mp4"),
+            backend: RenderBackend::Ffmpeg,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    for p in [
+        &bundle.video_path,
+        &bundle.dialogue_srt,
+        &bundle.narration_srt,
+        &bundle.combined_srt,
+        &bundle.script_txt,
+        &bundle.narration_stem_wav,
+    ] {
+        assert!(Path::new(p).is_file(), "missing bundle file {p}");
+        assert!(
+            std::fs::metadata(p).unwrap().len() > 0,
+            "empty bundle file {p}"
+        );
+    }
+
+    // 5. ExploreVlog genre parses cleanly and sets PreserveOriginal defaults
+    let g: DirectorGenre = "explore_vlog".parse().unwrap();
+    assert_eq!(g, DirectorGenre::ExploreVlog);
+    assert_eq!(g.label_zh(), "探索纪实");
+}

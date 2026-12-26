@@ -2,6 +2,7 @@ pub mod asr;
 pub mod audit;
 pub mod autocut;
 pub mod director;
+pub mod docu;
 pub mod face;
 pub mod ffmpeg;
 pub mod grade;
@@ -37,6 +38,11 @@ pub use director::{
     DirectorAutoEditOptions, DirectorAutoEditReport, DirectorGenre, DirectorPolishReport,
     DirectorReviewPackReport, MediaLibraryEntry, MediaLibraryReport, analyze_media_library,
     director_auto_edit, director_polish, director_review_pack,
+};
+pub use docu::{
+    DocuAuditIssue, DocuAuditReport, DocuBundleReport, GapPlanReport, NarrationGap,
+    NarrationSynthReport, audit_documentary, export_documentary_bundle, narration_cache_key,
+    plan_documentary_gaps, synth_narration_segment,
 };
 pub use face::{
     DetectedFace, FaceLandmarks, FrameFaces, YUNET_MODEL_FILENAME, YUNET_MODEL_URL, YuNetDetector,

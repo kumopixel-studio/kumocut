@@ -687,6 +687,15 @@ pub struct TimedWord {
     pub is_filler: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SubtitleSource {
+    #[default]
+    Standard,
+    LiveDialogue,
+    AiNarration,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SubtitleItem {
     pub id: String,
@@ -705,6 +714,8 @@ pub struct SubtitleItem {
     pub fade_out_ms: Option<u32>,
     #[serde(default)]
     pub words: Vec<TimedWord>,
+    #[serde(default)]
+    pub source: SubtitleSource,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1174,6 +1185,85 @@ fn default_lut_intensity() -> f32 {
     1.0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DocuEditMode {
+    #[default]
+    Standard,
+    PreserveOriginal,
+    HighlightRecut,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DocuNarrativeStyle {
+    #[default]
+    WarmObservational,
+    Investigative,
+    ExploreQuest,
+    Minimalist,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtectedZoneKind {
+    #[default]
+    LiveDialogue,
+    AmbientSilence,
+    NaturalSound,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProtectedZone {
+    pub id: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    #[serde(default)]
+    pub kind: ProtectedZoneKind,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NarrationSegment {
+    pub id: String,
+    pub start_sec: f64,
+    pub end_sec: f64,
+    pub text: String,
+    #[serde(default = "default_narration_voice")]
+    pub voice_name: String,
+    #[serde(default = "default_narration_rate")]
+    pub voice_rate: String,
+    #[serde(default)]
+    pub evidence_note: Option<String>,
+    #[serde(default)]
+    pub fact_checked: bool,
+    #[serde(default)]
+    pub text_hash: Option<String>,
+    #[serde(default)]
+    pub audio_path: Option<String>,
+    #[serde(default)]
+    pub audio_duration_sec: Option<f64>,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default = "default_version_one")]
+    pub version: u32,
+}
+
+fn default_narration_voice() -> String {
+    "zh-CN-YunjianNeural".to_string()
+}
+
+fn default_narration_rate() -> String {
+    "+0%".to_string()
+}
+
+fn default_version_one() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TimelineProject {
     pub schema_version: u32,
@@ -1212,4 +1302,15 @@ pub struct TimelineProject {
     pub room_tone_db: Option<f32>,
     #[serde(default)]
     pub markers: Vec<TimelineMarker>,
+    #[serde(default)]
+    pub docu_mode: DocuEditMode,
+    #[serde(default)]
+    pub docu_style: DocuNarrativeStyle,
+    #[serde(default)]
+    pub protected_zones: Vec<ProtectedZone>,
+    #[serde(default)]
+    pub narration_segments: Vec<NarrationSegment>,
+    /// Reverse-ducking attenuation in dB applied to original camera audio when AI narration speaks (e.g. `-11.0`).
+    #[serde(default)]
+    pub original_duck_db: Option<f32>,
 }
