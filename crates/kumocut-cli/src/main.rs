@@ -19,26 +19,26 @@ use kumocut_assets::{
 use kumocut_mcp::run_stdio_server;
 use kumocut_render::{
     AccountAuthMode, AccountProfile, AnalyzeOptions, AsrBackend, AsrOptions, AsrTranscript,
-    AutoCutMode, BrollBeatQuery, BrollCandidate, ContactSheetOptions, DirectorAutoEditOptions,
-    DirectorGenre, FfmpegWhisperBackend, IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend,
-    ProviderRegistry, ReframeMode, RenderBackend, RenderOptions, TextEditOptions, ThumbnailLayout,
-    TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
-    analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
-    apply_genre_cinema_look, apply_text_edits, apply_transcript_to_project, audit_audio,
-    audit_cut_continuity, audit_documentary, auto_cut_into_project, auto_fix_quality_gate,
-    auto_grade_project, auto_punch_in_project, auto_reframe_project,
+    AutoCutMode, BrandKitOptions, BrollBeatQuery, BrollCandidate, ContactSheetOptions,
+    DirectorAutoEditOptions, DirectorGenre, FfmpegWhisperBackend, GifExportOptions, IngestOptions,
+    MockAsrBackend, OpenAiWhisperHttpBackend, ProviderRegistry, ReframeMode, RenderBackend,
+    RenderOptions, TextEditOptions, ThumbnailLayout, TranscriptImportBackend, VoiceSynthOptions,
+    WhisperCliBackend, analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
+    apply_brand_kit, apply_genre_cinema_look, apply_text_edits, apply_transcript_to_project,
+    audit_audio, audit_cut_continuity, audit_documentary, auto_cut_into_project,
+    auto_fix_quality_gate, auto_grade_project, auto_punch_in_project, auto_reframe_project,
     auto_reframe_project_with_mode, build_editable_transcript,
     build_editable_transcript_from_subtitles, build_short_project_from_candidate,
     detect_available_hw_encoders, detect_faces_in_clip, detect_scene_cuts, detect_silence_gaps,
     director_auto_edit, director_polish, director_review_pack, download_face_model,
     download_whisper_model, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
-    export_documentary_bundle, export_multi_aspect, extract_viral_shorts, generate_contact_sheet,
-    generate_project_proxies, ingest_media, match_broll_to_script, plan_documentary_gaps,
-    probe_clip_color_stats, probe_media, probe_provider_account, probe_subject_trajectory,
-    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
-    render_thumbnail_poster_with_layout, select_best_clip_segment, snap_range_to_cuts,
-    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
-    try_auto_transcribe_for_shorts, whisper_model_path,
+    export_animated_preview, export_documentary_bundle, export_multi_aspect, extract_viral_shorts,
+    generate_contact_sheet, generate_project_proxies, ingest_media, match_broll_to_script,
+    plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_provider_account,
+    probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
+    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -850,6 +850,24 @@ enum TimelineCommands {
         min_gap_sec: f64,
         #[arg(long, default_value_t = 0.0)]
         max_duration_sec: f64,
+    },
+    /// Apply a cohesive 1-click creator Brand Kit (cinema look, LUT, subtitle styling, corner badge & room tone).
+    ApplyBrandKit {
+        project: PathBuf,
+        #[arg(long, default_value = "explore-vlog")]
+        genre: String,
+        #[arg(long)]
+        brand_name: Option<String>,
+        #[arg(long, default_value = "top-right")]
+        badge_corner: String,
+        #[arg(long, value_enum)]
+        subtitle_style: Option<CliSubtitleStyle>,
+        #[arg(long, value_enum)]
+        subtitle_animation: Option<CliSubtitleAnimation>,
+        #[arg(long)]
+        lut_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        room_tone: bool,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
     AddSplitScreen {
@@ -1877,6 +1895,20 @@ enum MediaCommands {
         out_project: PathBuf,
         #[arg(long, default_value_t = 960)]
         max_width: u32,
+    },
+    /// Export a palettegen social GIF or animated WebP teaser from a video.
+    ExportGif {
+        media: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 0.0)]
+        start_sec: f64,
+        #[arg(long, default_value_t = 3.5)]
+        duration_sec: f64,
+        #[arg(long, default_value_t = 480)]
+        width: u32,
+        #[arg(long, default_value_t = 12)]
+        fps: u32,
     },
 }
 
@@ -3012,6 +3044,42 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                     report.empty_removed,
                     report.out_of_bounds_clamped,
                     report.long_holds_trimmed
+                ),
+            )
+        }
+        TimelineCommands::ApplyBrandKit {
+            project,
+            genre,
+            brand_name,
+            badge_corner,
+            subtitle_style,
+            subtitle_animation,
+            lut_dir,
+            room_tone,
+        } => {
+            let parsed_genre: DirectorGenre = genre.parse().map_err(|e: String| anyhow!(e))?;
+            let parsed_style = subtitle_style.map(Into::into);
+            let parsed_anim = subtitle_animation.map(Into::into);
+            let opts = BrandKitOptions {
+                genre: parsed_genre,
+                brand_name,
+                badge_corner,
+                subtitle_style: parsed_style,
+                subtitle_animation: parsed_anim,
+                lut_dir,
+                enable_room_tone: room_tone,
+            };
+            let (report, _) = mutate_and_save(&project, |p| Ok(apply_brand_kit(p, &opts)))?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Applied Brand Kit genre={} look={} badge={} subtitles_styled={} overlaps_fixed={}",
+                    report.genre,
+                    report.look,
+                    report.badge_added,
+                    report.subtitles_styled,
+                    report.overlaps_fixed
                 ),
             )
         }
@@ -4518,6 +4586,30 @@ fn handle_media(json_mode: bool, action: MediaCommands) -> Result<()> {
                     rep.clips_rewritten,
                     rep.max_width,
                     out_project.display()
+                ),
+            )
+        }
+        MediaCommands::ExportGif {
+            media,
+            out,
+            start_sec,
+            duration_sec,
+            width,
+            fps,
+        } => {
+            let opts = GifExportOptions {
+                start_sec,
+                duration_sec,
+                width,
+                fps,
+            };
+            let rep = export_animated_preview(&media, &out, &opts)?;
+            emit(
+                json_mode,
+                &rep,
+                &format!(
+                    "Exported {} teaser ({}px, {}fps, {} bytes) -> {}",
+                    rep.format, rep.width, rep.fps, rep.size_bytes, rep.output_path
                 ),
             )
         }

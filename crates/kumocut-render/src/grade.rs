@@ -1,10 +1,11 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use kumocut_timeline::{
     CinemaLook, CinemaStyleConfig, ClipMotion, DocuEditMode, IssueSeverity, LutConfig,
-    TimelineProject, TransitionKind, normalize_subtitles, validate_project,
+    SubtitleAnimation, SubtitleStyle, TimelineProject, TransitionKind, VectorOverlayKind,
+    normalize_subtitles, validate_project,
 };
 
 use crate::audit::{audit_cut_continuity, probe_clip_color_stats};
@@ -408,4 +409,112 @@ pub fn auto_fix_quality_gate(
         passed_after: after.passed,
         fixes_applied,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrandKitOptions {
+    pub genre: DirectorGenre,
+    pub brand_name: Option<String>,
+    pub badge_corner: String,
+    pub subtitle_style: Option<SubtitleStyle>,
+    pub subtitle_animation: Option<SubtitleAnimation>,
+    pub lut_dir: Option<PathBuf>,
+    pub enable_room_tone: bool,
+}
+
+impl Default for BrandKitOptions {
+    fn default() -> Self {
+        Self {
+            genre: DirectorGenre::ExploreVlog,
+            brand_name: None,
+            badge_corner: "top-right".to_string(),
+            subtitle_style: None,
+            subtitle_animation: None,
+            lut_dir: None,
+            enable_room_tone: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BrandKitReport {
+    pub genre: String,
+    pub look: String,
+    pub lut_applied: Option<String>,
+    pub subtitles_styled: usize,
+    pub badge_added: bool,
+    pub room_tone_db: Option<f32>,
+    pub overlaps_fixed: usize,
+}
+
+/// Applies a cohesive 1-click creator Brand Kit (genre cinema look + optional CC0 LUT,
+/// unified subtitle style/animation, idempotent corner brand badge, room tone & subtitle normalization).
+pub fn apply_brand_kit(project: &mut TimelineProject, opts: &BrandKitOptions) -> BrandKitReport {
+    let look_rep = apply_genre_cinema_look(project, opts.genre, opts.lut_dir.as_deref());
+
+    let mut subtitles_styled = 0_usize;
+    if opts.subtitle_style.is_some() || opts.subtitle_animation.is_some() {
+        for sub in &mut project.subtitle_track {
+            if let Some(st) = opts.subtitle_style {
+                sub.style = st;
+            }
+            if let Some(an) = opts.subtitle_animation {
+                sub.animation = an;
+            }
+            subtitles_styled += 1;
+        }
+    }
+
+    let mut badge_added = false;
+    let total_dur = project.total_duration_sec();
+    if let Some(name) = opts
+        .brand_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && total_dur >= 1.2
+    {
+        project.vector_overlays.retain(|v| match &v.kind {
+            VectorOverlayKind::LocationStamp { location, .. } => location != name,
+            _ => true,
+        });
+        let x = if opts.badge_corner.eq_ignore_ascii_case("top-left") {
+            0.16
+        } else {
+            0.84
+        };
+        let end_t = (total_dur - 0.5).max(1.0);
+        if project
+            .add_vector_overlay(
+                0.5,
+                end_t,
+                x,
+                0.08,
+                VectorOverlayKind::LocationStamp {
+                    location: name.to_string(),
+                    detail: String::new(),
+                    coords_or_time: None,
+                    accent_color: "#F59E0B".to_string(),
+                },
+            )
+            .is_ok()
+        {
+            badge_added = true;
+        }
+    }
+
+    if opts.enable_room_tone && project.room_tone_db.is_none() {
+        project.room_tone_db = Some(-46.0);
+    }
+
+    let norm = normalize_subtitles(project, 0.02, 0.0);
+    BrandKitReport {
+        genre: look_rep.genre,
+        look: look_rep.look,
+        lut_applied: look_rep.lut_applied,
+        subtitles_styled,
+        badge_added,
+        room_tone_db: project.room_tone_db,
+        overlaps_fixed: norm.overlaps_fixed,
+    }
 }

@@ -15,12 +15,12 @@ use kumocut_assets::{
     synthesize_cinema_sfx,
 };
 use kumocut_render::{
-    AnalyzeOptions, AsrBackend, AsrOptions, AsrTranscript, AutoCutMode, BrollBeatQuery,
-    BrollCandidate, ContactSheetOptions, DirectorAutoEditOptions, DirectorGenre,
-    FfmpegWhisperBackend, IngestOptions, MockAsrBackend, OpenAiWhisperHttpBackend,
-    ProviderRegistry, RenderBackend, RenderOptions, TextEditOptions, ThumbnailLayout,
-    TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
-    analyze_audio_energy_with_spacing, analyze_media_library, analyze_video,
+    AnalyzeOptions, AsrBackend, AsrOptions, AsrTranscript, AutoCutMode, BrandKitOptions,
+    BrollBeatQuery, BrollCandidate, ContactSheetOptions, DirectorAutoEditOptions, DirectorGenre,
+    FfmpegWhisperBackend, GifExportOptions, IngestOptions, MockAsrBackend,
+    OpenAiWhisperHttpBackend, ProviderRegistry, RenderBackend, RenderOptions, TextEditOptions,
+    ThumbnailLayout, TranscriptImportBackend, VoiceSynthOptions, WhisperCliBackend,
+    analyze_audio_energy_with_spacing, analyze_media_library, analyze_video, apply_brand_kit,
     apply_genre_cinema_look, apply_text_edits, apply_transcript_to_project, audit_audio,
     audit_cut_continuity, audit_documentary, auto_cut_into_project, auto_fix_quality_gate,
     auto_grade_project, auto_punch_in_project, auto_reframe_project, build_editable_transcript,
@@ -28,13 +28,13 @@ use kumocut_render::{
     detect_available_hw_encoders, detect_faces_in_clip, detect_scene_cuts, detect_silence_gaps,
     director_auto_edit, director_polish, director_review_pack, download_face_model,
     download_whisper_model, enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate,
-    export_documentary_bundle, export_multi_aspect, extract_viral_shorts, generate_contact_sheet,
-    generate_project_proxies, ingest_media, match_broll_to_script, plan_documentary_gaps,
-    probe_clip_color_stats, probe_media, probe_provider_account, probe_subject_trajectory,
-    remix_bgm_to_duration, render_project, render_project_thumbnail_poster_with_layout,
-    render_thumbnail_poster_with_layout, select_best_clip_segment, snap_range_to_cuts,
-    snap_timeline_to_beats, synth_narration_segment, synthesize_voiceover, transcribe_media,
-    try_auto_transcribe_for_shorts, whisper_model_path,
+    export_animated_preview, export_documentary_bundle, export_multi_aspect, extract_viral_shorts,
+    generate_contact_sheet, generate_project_proxies, ingest_media, match_broll_to_script,
+    plan_documentary_gaps, probe_clip_color_stats, probe_media, probe_provider_account,
+    probe_subject_trajectory, remix_bgm_to_duration, render_project,
+    render_project_thumbnail_poster_with_layout, render_thumbnail_poster_with_layout,
+    select_best_clip_segment, snap_range_to_cuts, snap_timeline_to_beats, synth_narration_segment,
+    synthesize_voiceover, transcribe_media, try_auto_transcribe_for_shorts, whisper_model_path,
 };
 use kumocut_timeline::{
     AudioBedKind, AudioBedParams, AudioVisualizerConfig, AudioVisualizerStyle, BarChartItem,
@@ -1759,6 +1759,32 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 mutate_project(proj_path, |p| Ok(normalize_subtitles(p, min_gap, max_dur)))?;
             Ok(serde_json::to_value(report)?)
         }
+        "timeline_apply_brand_kit" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let genre: DirectorGenre = opt_str(args, "genre")
+                .unwrap_or("explore-vlog")
+                .parse()
+                .map_err(|e: String| anyhow!(e))?;
+            let subtitle_style = opt_str(args, "subtitle_style")
+                .map(|s| parse_subtitle_style(Some(s)))
+                .transpose()?;
+            let subtitle_animation = opt_str(args, "subtitle_animation")
+                .map(|s| parse_subtitle_animation(Some(s)))
+                .transpose()?;
+            let opts = BrandKitOptions {
+                genre,
+                brand_name: opt_str(args, "brand_name").map(str::to_string),
+                badge_corner: opt_str(args, "badge_corner")
+                    .unwrap_or("top-right")
+                    .to_string(),
+                subtitle_style,
+                subtitle_animation,
+                lut_dir: opt_str(args, "lut_dir").map(PathBuf::from),
+                enable_room_tone: opt_bool(args, "room_tone", true),
+            };
+            let (report, _) = mutate_project(proj_path, |p| Ok(apply_brand_kit(p, &opts)))?;
+            Ok(serde_json::to_value(report)?)
+        }
         "timeline_apply_look" => {
             let proj_path = Path::new(req_str(args, "project")?);
             let genre: DirectorGenre = opt_str(args, "genre")
@@ -2447,6 +2473,19 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
                 "report": report,
                 "out_project": out_proj.map(|x| x.to_string_lossy().to_string())
             }))
+        }
+        "media_export_gif" => {
+            let media = Path::new(req_str(args, "media")?);
+            let out = Path::new(req_str(args, "out")?);
+            let opts = GifExportOptions {
+                start_sec: opt_f64(args, "start_sec").unwrap_or(0.0),
+                duration_sec: opt_f64(args, "duration_sec").unwrap_or(3.5),
+                width: opt_f64(args, "width").unwrap_or(480.0).max(160.0) as u32,
+                fps: opt_f64(args, "fps").unwrap_or(12.0).max(5.0) as u32,
+            };
+            Ok(serde_json::to_value(export_animated_preview(
+                media, out, &opts,
+            )?)?)
         }
         "director_extract_shorts" => {
             let media = Path::new(req_str(args, "media")?);
@@ -3521,6 +3560,24 @@ fn tool_definitions() -> Value {
             }
         }),
         json!({
+            "name": "timeline_apply_brand_kit",
+            "description": "Apply a cohesive 1-click creator Brand Kit (genre cinema look + optional CC0 LUT, subtitle styling, idempotent corner badge, room tone & subtitle normalization).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" },
+                    "genre": { "type": "string" },
+                    "brand_name": { "type": "string" },
+                    "badge_corner": { "type": "string" },
+                    "subtitle_style": { "type": "string" },
+                    "subtitle_animation": { "type": "string" },
+                    "lut_dir": { "type": "string" },
+                    "room_tone": { "type": "boolean" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
             "name": "timeline_apply_look",
             "description": "Apply a restrained genre-appropriate CinemaStyleConfig (and optional matching CC0 .cube LUT from lut_dir).",
             "inputSchema": {
@@ -4084,6 +4141,22 @@ fn tool_definitions() -> Value {
                     "out_project": { "type": "string" }
                 },
                 "required": ["project", "out_dir"]
+            }
+        }),
+        json!({
+            "name": "media_export_gif",
+            "description": "Export a palettegen social GIF or animated WebP teaser clip from a video.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "media": { "type": "string" },
+                    "out": { "type": "string" },
+                    "start_sec": { "type": "number" },
+                    "duration_sec": { "type": "number" },
+                    "width": { "type": "integer" },
+                    "fps": { "type": "integer" }
+                },
+                "required": ["media", "out"]
             }
         }),
         json!({

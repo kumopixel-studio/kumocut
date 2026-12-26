@@ -17,6 +17,7 @@ pub mod providers;
 pub mod reframe;
 pub mod render;
 pub mod shorts;
+pub mod social;
 pub mod storyboard;
 pub mod text_edit;
 pub mod thumbnail;
@@ -64,8 +65,9 @@ pub use ffmpeg::{
     RenderError, ensure_ffmpeg, ensure_ffprobe, escape_ffmpeg_filter_path, find_default_font,
 };
 pub use grade::{
-    AutoFixReport, AutoGradeClipResult, AutoGradeReport, CinemaLookReport, QualityGateReport,
-    apply_genre_cinema_look, auto_fix_quality_gate, auto_grade_project, evaluate_quality_gate,
+    AutoFixReport, AutoGradeClipResult, AutoGradeReport, BrandKitOptions, BrandKitReport,
+    CinemaLookReport, QualityGateReport, apply_brand_kit, apply_genre_cinema_look,
+    auto_fix_quality_gate, auto_grade_project, evaluate_quality_gate,
 };
 pub use highlight::{HighlightSelectionReport, HighlightWindow, select_best_clip_segment};
 pub use hw::{
@@ -94,6 +96,7 @@ pub use shorts::{
     ShortCandidate, ShortsExtractReport, build_short_project_from_candidate, extract_viral_shorts,
     try_auto_transcribe_for_shorts,
 };
+pub use social::{GifExportOptions, GifExportReport, export_animated_preview};
 pub use storyboard::{AnalyzeOptions, ShotInfo, VideoAnalysisDossier, analyze_video};
 pub use text_edit::{
     EditableTranscript, TextEditOptions, TextEditReport, TokenKind, TranscriptToken,

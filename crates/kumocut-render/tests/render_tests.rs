@@ -5838,3 +5838,101 @@ fn v2037_quality_gate_dedup_overlap_and_edge_safe_blur_fill() {
     assert_eq!(portrait.video_track[0].crop_x, 0.0);
     assert_eq!(portrait.video_track[1].fit_mode, FitMode::Cover);
 }
+
+#[test]
+fn v2038_social_gif_webp_export_and_brand_kit() {
+    use kumocut_render::{
+        BrandKitOptions, DirectorGenre, GifExportOptions, apply_brand_kit, evaluate_quality_gate,
+        export_animated_preview,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let vid = dir.path().join("social_src.mp4");
+    run_ffmpeg_ok(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=duration=3.0:size=640x360:rate=24",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:duration=3.0",
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-pix_fmt",
+        "yuv420p",
+        "-c:a",
+        "aac",
+        "-shortest",
+        "-y",
+        vid.to_str().unwrap(),
+    ]);
+
+    let gif_out = dir.path().join("teaser.gif");
+    let grep = export_animated_preview(
+        &vid,
+        &gif_out,
+        &GifExportOptions {
+            start_sec: 0.2,
+            duration_sec: 1.5,
+            width: 320,
+            fps: 10,
+        },
+    )
+    .unwrap();
+    let gbytes = fs::read(&gif_out).unwrap();
+    assert!(gbytes.starts_with(b"GIF89a"));
+    assert!(grep.size_bytes > 500);
+    assert_eq!(grep.format, "gif");
+
+    let webp_out = dir.path().join("teaser.webp");
+    let wrep = export_animated_preview(
+        &vid,
+        &webp_out,
+        &GifExportOptions {
+            start_sec: 0.2,
+            duration_sec: 1.5,
+            width: 320,
+            fps: 10,
+        },
+    )
+    .unwrap();
+    let wbytes = fs::read(&webp_out).unwrap();
+    assert!(wbytes.starts_with(b"RIFF") && &wbytes[8..12] == b"WEBP");
+    assert_eq!(wrep.format, "webp");
+
+    let mut proj = TimelineProject::new_with_preset("brand_test", ProjectPreset::Landscape16x9);
+    proj.add_video_clip(
+        vid.to_string_lossy().to_string(),
+        0.0,
+        3.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let opts = BrandKitOptions {
+        genre: DirectorGenre::HypeMontage,
+        brand_name: Some("KumoCut Lab".into()),
+        badge_corner: "top-right".into(),
+        subtitle_style: None,
+        subtitle_animation: None,
+        lut_dir: None,
+        enable_room_tone: true,
+    };
+    let r1 = apply_brand_kit(&mut proj, &opts);
+    assert!(r1.badge_added);
+    assert_eq!(proj.vector_overlays.len(), 1);
+    let r2 = apply_brand_kit(&mut proj, &opts);
+    assert!(r2.badge_added);
+    assert_eq!(
+        proj.vector_overlays.len(),
+        1,
+        "brand badge must be idempotent"
+    );
+
+    let gate = evaluate_quality_gate(&proj, None, 0).unwrap();
+    assert_eq!(gate.score_0_100, 100, "expected 100/100, got {:?}", gate);
+}
