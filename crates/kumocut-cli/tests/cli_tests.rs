@@ -2885,3 +2885,79 @@ fn v2150_baked_text_audit_and_clean_cli() {
     let c2 = run_cli_json(&["timeline", "clean-baked-text", &proj, "--samples", "3"]);
     assert_eq!(c2["clips_cleaned"], 0, "{c2}");
 }
+
+#[test]
+fn v2154_eyetrace_audit_and_optimize_cli() {
+    let dir = TempDir::new().unwrap();
+    let obstr = dir.path().join("opening_block.mp4");
+    let vf = "[0:v][2:v]overlay=x='t*360':y=130:shortest=1[s0];\
+              [1:v]drawbox=x=120:y=20:w=80:h=40:color=0xE8B84A:t=fill[s1];\
+              [s0][s1]concat=n=2:v=1:a=0[v]";
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x141820:size=320x180:rate=24:duration=0.7",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x1e2836:size=320x180:rate=24:duration=4.3",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=white:size=140x45:rate=24:duration=0.7",
+                "-filter_complex",
+                vf,
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&obstr)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let proj_path = dir.path().join("v2154_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2154_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &obstr.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "2.0",
+    ]);
+
+    let bad = run_cli_json(&["audit", "eyetrace", &proj]);
+    assert_eq!(bad["opening_foreground_blocks"], 1, "{bad}");
+    assert_eq!(bad["eyetrace_score_0_100"], 85, "{bad}");
+
+    let o1 = run_cli_json(&["timeline", "optimize-eyetrace", &proj]);
+    assert_eq!(o1["openings_cleared"], 1, "{o1}");
+    assert_eq!(o1["after_score_0_100"], 100, "{o1}");
+
+    let o2 = run_cli_json(&["timeline", "optimize-eyetrace", &proj]);
+    assert_eq!(o2["clips_optimized"], 0, "{o2}");
+}

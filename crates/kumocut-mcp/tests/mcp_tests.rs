@@ -154,7 +154,7 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 154);
+    assert_eq!(tools.len(), 156);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert!(tool_names.contains(&"audit_visual_pacing"));
@@ -2033,4 +2033,68 @@ fn v2150_baked_text_audit_and_clean_mcp() {
     assert_eq!(c1["after_score_0_100"], 100, "{c1}");
     let c2 = parse_tool_payload(&resps[4]);
     assert_eq!(c2["clips_cleaned"], 0, "{c2}");
+}
+
+#[test]
+fn v2154_eyetrace_audit_and_optimize_mcp() {
+    let dir = TempDir::new().unwrap();
+    let obstr = dir.path().join("opening_block.mp4");
+    let vf = "[0:v][2:v]overlay=x='t*360':y=130:shortest=1[s0];\
+              [1:v]drawbox=x=120:y=20:w=80:h=40:color=0xE8B84A:t=fill[s1];\
+              [s0][s1]concat=n=2:v=1:a=0[v]";
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x141820:size=320x180:rate=24:duration=0.7",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x1e2836:size=320x180:rate=24:duration=4.3",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=white:size=140x45:rate=24:duration=0.7",
+                "-filter_complex",
+                vf,
+                "-map",
+                "[v]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&obstr)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let project_path = dir.path().join("v2154.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2154","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":obstr.to_string_lossy(),"in_sec":0.0,"out_sec":2.0}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"audit_eyetrace_framing","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_optimize_eyetrace","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_optimize_eyetrace","arguments":{"project":proj}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    parse_tool_payload(&resps[0]);
+    parse_tool_payload(&resps[1]);
+    let bad = parse_tool_payload(&resps[2]);
+    assert_eq!(bad["opening_foreground_blocks"], 1, "{bad}");
+    assert_eq!(bad["eyetrace_score_0_100"], 85, "{bad}");
+    let o1 = parse_tool_payload(&resps[3]);
+    assert_eq!(o1["openings_cleared"], 1, "{o1}");
+    assert_eq!(o1["after_score_0_100"], 100, "{o1}");
+    let o2 = parse_tool_payload(&resps[4]);
+    assert_eq!(o2["clips_optimized"], 0, "{o2}");
 }
