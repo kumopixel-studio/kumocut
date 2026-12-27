@@ -95,6 +95,8 @@
     btnCleanBlanks: document.getElementById("btn-clean-blanks"),
     btnAuditSpeechCuts: document.getElementById("btn-audit-speech-cuts"),
     btnCleanSpeechCuts: document.getElementById("btn-clean-speech-cuts"),
+    btnAuditTitleFraming: document.getElementById("btn-audit-title-framing"),
+    btnFixTitleFraming: document.getElementById("btn-fix-title-framing"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2960,6 +2962,40 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`人声气口断字精修失败：${err}`, "error"); }
       finally { els.btnCleanSpeechCuts.disabled = false; }
+    });
+
+    els.btnAuditTitleFraming?.addEventListener("click", async () => {
+      els.btnAuditTitleFraming.disabled = true;
+      showToast("正在体检宽屏标题卡在竖屏裁切下的完整性…");
+      try {
+        const res = await rpc("audit_title_framing", "POST", "/audit/title-framing", {});
+        const r = res?.report || {};
+        const msg = `标题卡构图 ${r.title_framing_score_0_100 ?? 0}/100 · 裁切 ${r.clipped_title_count ?? 0}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
+      } catch (err) { showToast(`宽屏字幕卡裁切体检失败：${err}`, "error"); }
+      finally { els.btnAuditTitleFraming.disabled = false; }
+    });
+
+    els.btnFixTitleFraming?.addEventListener("click", async () => {
+      els.btnFixTitleFraming.disabled = true;
+      showToast("正在将裁切的宽屏标题卡切换为模糊留边完整呈现…");
+      try {
+        const res = await rpc("fix_title_framing", "POST", "/director/fix-title-framing", {});
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `标题卡留边精修：修复 ${r.clips_fixed ?? 0} (${r.before_score_0_100 ?? 0}→${r.after_score_0_100 ?? 0})`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`标题卡完整留边精修失败：${err}`, "error"); }
+      finally { els.btnFixTitleFraming.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

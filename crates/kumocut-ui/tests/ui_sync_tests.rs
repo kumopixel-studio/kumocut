@@ -4951,3 +4951,91 @@ fn ui_v2168_speech_cuts_routes_and_buttons() {
         "{crep2}"
     );
 }
+
+#[test]
+fn ui_v2173_title_framing_routes_and_buttons() {
+    let dir = TempDir::new().unwrap();
+    let title_mp4 = dir.path().join("wide_title_ui_v2173.mp4");
+    let mut drawboxes = String::new();
+    for k in 0..42 {
+        let x = 140 + k * 24;
+        if !drawboxes.is_empty() {
+            drawboxes.push(',');
+        }
+        let h = if k % 3 == 0 { 48 } else { 36 };
+        let y = 340 + (48 - h) / 2;
+        drawboxes.push_str(&format!(
+            "drawbox=x={x}:y={y}:w=8:h={h}:color=white@0.98:t=fill"
+        ));
+    }
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x161b24:s=1280x720:r=24:d=2.0",
+                "-vf",
+                &drawboxes,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&title_mp4)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let project_path = dir.path().join("v2173_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2173_ui",
+        kumocut_timeline::ProjectPreset::ShortDrama9x16,
+    );
+    project
+        .add_video_clip(
+            title_mp4.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let html = std::process::Command::new("curl")
+        .args(["-s", &format!("{base}/")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    assert!(html.contains("btn-audit-title-framing"));
+    assert!(html.contains("btn-fix-title-framing"));
+
+    let (ac1, arep1) = http_request(&base, "POST", "/audit/title-framing", Some("{}"));
+    assert_eq!(ac1, 200, "{arep1}");
+    assert_eq!(arep1["report"]["clipped_title_count"], 1, "{arep1}");
+    assert_eq!(arep1["report"]["title_framing_score_0_100"], 80, "{arep1}");
+
+    let (fc1, frep1) = http_request(&base, "POST", "/director/fix-title-framing", Some("{}"));
+    assert_eq!(fc1, 200, "{frep1}");
+    assert_eq!(frep1["report"]["clips_fixed"], 1, "{frep1}");
+    assert_eq!(frep1["report"]["after_score_0_100"], 100, "{frep1}");
+
+    let reloaded = load_project(&project_path).unwrap();
+    assert_eq!(reloaded.video_track[0].fit_mode, FitMode::BlurFill);
+
+    let (fc2, frep2) = http_request(&base, "POST", "/director/fix-title-framing", Some("{}"));
+    assert_eq!(fc2, 200, "{frep2}");
+    assert_eq!(frep2["report"]["clips_fixed"], 0, "{frep2}");
+    assert_eq!(frep2["report"]["after_score_0_100"], 100, "{frep2}");
+}
