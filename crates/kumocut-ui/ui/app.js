@@ -97,6 +97,8 @@
     btnCleanSpeechCuts: document.getElementById("btn-clean-speech-cuts"),
     btnAuditTitleFraming: document.getElementById("btn-audit-title-framing"),
     btnFixTitleFraming: document.getElementById("btn-fix-title-framing"),
+    btnAuditDialogueOverlaps: document.getElementById("btn-audit-dialogue-overlaps"),
+    btnCleanDialogueOverlaps: document.getElementById("btn-clean-dialogue-overlaps"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -172,6 +174,7 @@
     playerStatus: document.getElementById("player-status"),
     aspectFrame: document.getElementById("aspect-frame"),
     fxLayer: document.getElementById("fx-layer"),
+    liveVideoBg: document.getElementById("live-video-bg"),
     liveVideo: document.getElementById("live-video"),
     gpuFrame: document.getElementById("gpu-frame"),
     flashLayer: document.getElementById("flash-layer"),
@@ -514,6 +517,11 @@
     if (!clip) {
       els.liveVideo.pause();
       els.liveVideo.removeAttribute("src");
+      if (els.liveVideoBg) {
+        els.liveVideoBg.pause();
+        els.liveVideoBg.removeAttribute("src");
+        els.liveVideoBg.classList.add("hidden");
+      }
       activeVideoKey = "";
       return;
     }
@@ -523,20 +531,50 @@
       activeVideoKey = clip.id + "|" + wantUrl;
       els.liveVideo.src = wantUrl;
       els.liveVideo.load();
+      if (els.liveVideoBg) {
+        els.liveVideoBg.src = wantUrl;
+        els.liveVideoBg.load();
+      }
     }
     const rawClip = (snap?.project?.video_track || []).find((c) => c.id === clip.id);
     const clipRelT = Math.max(0, t - clip.timeline_start_sec);
     const cx = Math.max(-1, Math.min(1, evalClipKf(rawClip, "crop_x", clipRelT, Number(rawClip?.crop_x) || 0)));
     const cy = Math.max(-1, Math.min(1, evalClipKf(rawClip, "crop_y", clipRelT, Number(rawClip?.crop_y) || 0)));
     const fm = rawClip?.fit_mode || "cover";
-    els.liveVideo.style.objectFit = fm === "contain" ? "contain" : "cover";
-    els.liveVideo.style.objectPosition = `${((cx + 1) * 50).toFixed(2)}% ${((cy + 1) * 50).toFixed(2)}%`;
+    const useBlurFill = fm === "blur_fill";
+    els.liveVideo.style.objectFit = (fm === "contain" || useBlurFill) ? "contain" : "cover";
+    els.liveVideo.style.objectPosition = useBlurFill
+      ? "50% 50%"
+      : `${((cx + 1) * 50).toFixed(2)}% ${((cy + 1) * 50).toFixed(2)}%`;
 
     const spd = Number(clip.speed) > 0 ? Number(clip.speed) : 1.0;
     const localT = Math.max(clip.in_sec, Math.min(clip.out_sec, clip.in_sec + (t - clip.timeline_start_sec) * spd));
     els.liveVideo.playbackRate = Math.min(4.0, Math.max(0.25, spd));
     els.liveVideo.muted = Boolean(clip.mute);
     els.liveVideo.volume = Math.min(1, Math.max(0, masterVolume * (Number(clip.volume) || 1)));
+
+    if (els.liveVideoBg) {
+      const showBg = useBlurFill && previewMode === "live";
+      els.liveVideoBg.classList.toggle("hidden", !showBg);
+      if (showBg) {
+        els.liveVideoBg.playbackRate = els.liveVideo.playbackRate;
+        els.liveVideoBg.muted = true;
+        if (forceSeek || !playing || Math.abs(els.liveVideoBg.currentTime - localT) > 0.16) {
+          if (els.liveVideoBg.readyState >= 1) {
+            try { els.liveVideoBg.currentTime = localT; } catch {}
+          } else {
+            const bgTarget = localT;
+            els.liveVideoBg.addEventListener("loadedmetadata", () => {
+              try { els.liveVideoBg.currentTime = bgTarget; } catch {}
+            }, { once: true });
+          }
+        }
+        if (playing && els.liveVideoBg.paused) els.liveVideoBg.play().catch(() => {});
+        else if (!playing && !els.liveVideoBg.paused) els.liveVideoBg.pause();
+      } else if (!els.liveVideoBg.paused) {
+        els.liveVideoBg.pause();
+      }
+    }
 
     if (forceSeek || !playing || Math.abs(els.liveVideo.currentTime - localT) > 0.16) {
       if (els.liveVideo.readyState >= 1) {
@@ -556,15 +594,28 @@
     }
   }
 
+  let gpuFrameBlobUrl = "";
   async function refreshGpuFrameIfNeeded() {
-    if (previewMode !== "gpu" || !invoke) return;
+    if (previewMode !== "gpu") return;
     const token = ++gpuFetchToken;
     els.playerStatus.textContent = "GPU 精确渲染中…";
     try {
-      await invoke("seek_time", { timeSec: masterTimeSec });
-      const b64 = await invoke("get_preview_frame_png_base64");
-      if (token !== gpuFetchToken) return;
-      if (b64) els.gpuFrame.src = `data:image/png;base64,${b64}`;
+      if (invoke) {
+        await invoke("seek_time", { timeSec: masterTimeSec });
+        const b64 = await invoke("get_preview_frame_png_base64");
+        if (token !== gpuFetchToken) return;
+        if (b64) els.gpuFrame.src = `data:image/png;base64,${b64}`;
+      } else {
+        const resp = await fetch(`/frame?t=${masterTimeSec.toFixed(3)}&rev=${Date.now()}`, { cache: "no-store" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        if (token !== gpuFetchToken) return;
+        const nextUrl = URL.createObjectURL(blob);
+        const prevUrl = gpuFrameBlobUrl;
+        gpuFrameBlobUrl = nextUrl;
+        els.gpuFrame.src = nextUrl;
+        if (prevUrl) URL.revokeObjectURL(prevUrl);
+      }
       els.playerStatus.textContent = "GPU 单帧精确";
     } catch (err) {
       els.playerStatus.textContent = String(err);
@@ -575,6 +626,7 @@
     isPlaying = false;
     els.btnPlay.textContent = "播放";
     els.liveVideo.pause();
+    if (els.liveVideoBg) els.liveVideoBg.pause();
     for (const a of sfxAudioMap.values()) a.pause();
     for (const a of bgmAudioMap.values()) a.pause();
     if (invoke) {
@@ -651,6 +703,7 @@
     els.modeLive.classList.toggle("active", mode === "live");
     els.modeGpu.classList.toggle("active", mode === "gpu");
     els.liveVideo.classList.toggle("hidden", mode !== "live");
+    if (els.liveVideoBg && mode !== "live") els.liveVideoBg.classList.add("hidden");
     els.gpuFrame.classList.toggle("hidden", mode !== "gpu");
     els.subtitleLayer.classList.toggle("hidden", mode !== "live");
     els.vectorLayer.classList.toggle("hidden", mode !== "live");
@@ -2996,6 +3049,40 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`标题卡完整留边精修失败：${err}`, "error"); }
       finally { els.btnFixTitleFraming.disabled = false; }
+    });
+
+    els.btnAuditDialogueOverlaps?.addEventListener("click", async () => {
+      els.btnAuditDialogueOverlaps.disabled = true;
+      showToast("正在体检 J/L 切边界的对话叠音与串话…");
+      try {
+        const res = await rpc("audit_dialogue_overlaps", "POST", "/audit/dialogue-overlaps", {});
+        const r = res?.report || {};
+        const msg = `对话叠音 ${r.overlap_score_0_100 ?? 0}/100 · J切 ${r.j_cut_clashes ?? 0} · L切 ${r.l_cut_clashes ?? 0}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
+      } catch (err) { showToast(`对话叠音串话体检失败：${err}`, "error"); }
+      finally { els.btnAuditDialogueOverlaps.disabled = false; }
+    });
+
+    els.btnCleanDialogueOverlaps?.addEventListener("click", async () => {
+      els.btnCleanDialogueOverlaps.disabled = true;
+      showToast("正在收紧冲突的 J/L 切叠音时长…");
+      try {
+        const res = await rpc("clean_dialogue_overlaps", "POST", "/director/clean-dialogue-overlaps", {});
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `叠音精修：J切 ${r.j_cuts_trimmed ?? 0} · L切 ${r.l_cuts_trimmed ?? 0} (${r.before_score_0_100 ?? 0}→${r.after_score_0_100 ?? 0})`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`J/L切叠音自动精修失败：${err}`, "error"); }
+      finally { els.btnCleanDialogueOverlaps.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {

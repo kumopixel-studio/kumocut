@@ -222,6 +222,10 @@
             <button id="btn-audit-title-framing" type="button" class="chip-btn">宽屏字幕卡裁切体检</button>
             <button id="btn-fix-title-framing" type="button" class="chip-btn">标题卡完整留边精修</button>
           </div>
+          <div class="row-2" style="margin-top:6px;">
+            <button id="btn-audit-dialogue-overlaps" type="button" class="chip-btn">对话叠音串话体检</button>
+            <button id="btn-clean-dialogue-overlaps" type="button" class="chip-btn">J/L切叠音自动精修</button>
+          </div>
           <div class="section-label">音频精修与智能配乐</div>
           <div class="stack-form">
             <div class="row-2">
@@ -425,6 +429,7 @@
         <div class="canvas-stage">
           <div id="aspect-frame" class="aspect-frame">
             <div id="fx-layer" class="fx-layer">
+              <video id="live-video-bg" class="live-video-bg hidden" muted playsinline preload="auto"></video>
               <video id="live-video" playsinline preload="auto"></video>
               <img id="gpu-frame" class="hidden" alt="GPU rendered frame" />
               <div id="flash-layer" class="flash-layer"></div>

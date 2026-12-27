@@ -5039,3 +5039,138 @@ fn ui_v2173_title_framing_routes_and_buttons() {
     assert_eq!(frep2["report"]["clips_fixed"], 0, "{frep2}");
     assert_eq!(frep2["report"]["after_score_0_100"], 100, "{frep2}");
 }
+
+#[test]
+fn ui_v2177_dialogue_overlaps_and_web_gpu_frame() {
+    let dir = TempDir::new().unwrap();
+    let speech_a = dir.path().join("speech_a_ui_v2177.mp4");
+    let speech_b = dir.path().join("speech_b_ui_v2177.mp4");
+    let make_speech = |out: &std::path::Path, af: &str| {
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=0x26323e:s=320x180:r=24:d=4.0",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=700:sample_rate=48000:duration=4.0",
+                    "-af",
+                    af,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-shortest",
+                ])
+                .arg(out)
+                .status()
+                .expect("ffmpeg")
+                .success()
+        );
+    };
+    make_speech(
+        &speech_a,
+        "volume='if(between(t,0.4,1.2)+between(t,2.0,3.8),0.55,0.001)':eval=frame",
+    );
+    make_speech(
+        &speech_b,
+        "volume='if(between(t,0.8,2.2)+between(t,2.8,3.6),0.55,0.001)':eval=frame",
+    );
+
+    let project_path = dir.path().join("v2177_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2177_ui",
+        kumocut_timeline::ProjectPreset::ShortDrama9x16,
+    );
+    project
+        .add_video_clip(
+            speech_a.to_string_lossy().to_string(),
+            0.2,
+            3.2,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    let cid_b = project
+        .add_video_clip(
+            speech_b.to_string_lossy().to_string(),
+            1.4,
+            3.8,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    project.set_clip_audio_overlap(&cid_b, 0.40, 0.0).unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let html = std::process::Command::new("curl")
+        .args(["-s", &format!("{base}/")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    assert!(html.contains("btn-audit-dialogue-overlaps"));
+    assert!(html.contains("btn-clean-dialogue-overlaps"));
+    assert!(html.contains("live-video-bg"));
+
+    // Verify GET /frame returns valid PNG bytes in --web mode
+    let frame_out = std::process::Command::new("curl")
+        .args(["-sf", &format!("{base}/frame?t=0.5")])
+        .output()
+        .expect("curl /frame");
+    assert!(frame_out.status.success(), "GET /frame failed");
+    assert!(
+        frame_out.stdout.len() > 16
+            && frame_out.stdout[0] == 0x89
+            && frame_out.stdout[1] == b'P'
+            && frame_out.stdout[2] == b'N'
+            && frame_out.stdout[3] == b'G',
+        "expected PNG header from GET /frame, got {} bytes",
+        frame_out.stdout.len()
+    );
+
+    let (ac1, arep1) = http_request(&base, "POST", "/audit/dialogue-overlaps", Some("{}"));
+    assert_eq!(ac1, 200, "{arep1}");
+    assert_eq!(arep1["report"]["j_cut_clashes"], 1, "{arep1}");
+    assert_eq!(arep1["report"]["overlap_score_0_100"], 80, "{arep1}");
+
+    let (cc1, crep1) = http_request(
+        &base,
+        "POST",
+        "/director/clean-dialogue-overlaps",
+        Some("{}"),
+    );
+    assert_eq!(cc1, 200, "{crep1}");
+    assert_eq!(crep1["report"]["j_cuts_trimmed"], 1, "{crep1}");
+    assert_eq!(crep1["report"]["after_score_0_100"], 100, "{crep1}");
+
+    let (cc2, crep2) = http_request(
+        &base,
+        "POST",
+        "/director/clean-dialogue-overlaps",
+        Some("{}"),
+    );
+    assert_eq!(cc2, 200, "{crep2}");
+    assert_eq!(
+        crep2["report"]["j_cuts_trimmed"].as_u64().unwrap()
+            + crep2["report"]["l_cuts_trimmed"].as_u64().unwrap(),
+        0,
+        "{crep2}"
+    );
+}

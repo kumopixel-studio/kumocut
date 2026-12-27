@@ -21,20 +21,21 @@ use kumocut_render::{
     apply_genre_cinema_look, apply_outro_breathing_hold, apply_smart_transitions_with_l_cut,
     apply_text_edits, apply_transcript_to_project, audit_audio_continuity, audit_audio_mix_balance,
     audit_baked_text_collisions, audit_blank_frames, audit_clip_framing, audit_color_consistency,
-    audit_cut_continuity, audit_documentary, audit_eyetrace_framing, audit_publish_readiness,
-    audit_retention_pacing, audit_shot_boundaries, audit_speech_cuts, audit_story_coherence,
-    audit_subtitle_hygiene, audit_subtitle_readability, audit_title_framing,
+    audit_cut_continuity, audit_dialogue_overlaps, audit_documentary, audit_eyetrace_framing,
+    audit_publish_readiness, audit_retention_pacing, audit_shot_boundaries, audit_speech_cuts,
+    audit_story_coherence, audit_subtitle_hygiene, audit_subtitle_readability, audit_title_framing,
     audit_transition_harmony, audit_visual_overlays, audit_visual_pacing, auto_balance_audio_mix,
     auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
     auto_reframe_project, auto_sfx_project, balance_live_ambience, build_chapter_cards,
     build_cold_open_hook, build_editable_transcript_from_subtitles,
     build_short_project_from_candidate, build_social_delivery_pack, clean_baked_text_windows,
-    clean_blank_frames, clean_shot_boundaries, clean_speech_cuts, detect_available_hw_encoders,
-    detect_framing_bars, detect_media_baked_text, director_auto_edit, director_master_finish,
-    director_polish, duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords,
-    enhance_speech_file, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
-    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_title_framing,
-    fix_vertical_safe_zones, generate_project_proxies, heal_subtitle_hygiene, inject_climax_stings,
+    clean_blank_frames, clean_dialogue_overlaps, clean_shot_boundaries, clean_speech_cuts,
+    detect_available_hw_encoders, detect_framing_bars, detect_media_baked_text, director_auto_edit,
+    director_master_finish, director_polish, duck_clip_ambience_for_voiceover,
+    emphasize_subtitle_keywords, enhance_speech_file, evaluate_quality_gate,
+    export_animated_preview, export_documentary_bundle, export_multi_aspect,
+    export_project_storyboard, extract_viral_shorts, fix_title_framing, fix_vertical_safe_zones,
+    generate_project_proxies, heal_subtitle_hygiene, inject_climax_stings,
     inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
     match_shot_color_consistency, optimize_eyetrace_framing, parse_chapter_list,
     plan_documentary_gaps, polish_subtitles, probe_media, probe_provider_account,
@@ -2505,6 +2506,42 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                         .with_status_code(StatusCode(200));
                     if let Ok(hdr) = Header::from_bytes("Content-Type", content_type) {
                         resp = resp.with_header(hdr);
+                    }
+                    let _ = request.respond(add_cors_headers(resp));
+                    continue;
+                }
+
+                // Exact composited PNG single-frame renderer for --web GPU preview mode
+                if method == Method::Get && path == "/frame" {
+                    let project = match load_project(&core.project_path) {
+                        Ok(p) => p,
+                        Err(err) => {
+                            let _ = request.respond(json_response(
+                                500,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ));
+                            continue;
+                        }
+                    };
+                    let default_t = core
+                        .cached
+                        .read()
+                        .map(|c| c.preview_state.playhead_sec)
+                        .unwrap_or(0.0);
+                    let t = query_map
+                        .get("t")
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .unwrap_or(default_t)
+                        .clamp(0.0, project.total_duration_sec().max(0.0));
+                    let (png, _render_err) = {
+                        let mut engines = core.engines.lock().expect("engines lock poisoned");
+                        render_project_png_or_fallback(&project, t, &mut engines)
+                    };
+                    let mut resp = Response::from_data(png).with_status_code(StatusCode(200));
+                    for (k, v) in [("Content-Type", "image/png"), ("Cache-Control", "no-store")] {
+                        if let Ok(hdr) = Header::from_bytes(k, v) {
+                            resp = resp.with_header(hdr);
+                        }
                     }
                     let _ = request.respond(add_cors_headers(resp));
                     continue;
@@ -5276,6 +5313,66 @@ fn run_http_bridge(server: Server, core: Arc<SessionCore>, stop_flag: Arc<Atomic
                                 None => json_response(
                                     500,
                                     &serde_json::json!({ "ok": false, "error": "missing title-framing fix report" }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                500,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/audit/dialogue-overlaps") => {
+                        match load_project(&core.project_path) {
+                            Ok(project) => match audit_dialogue_overlaps(&project) {
+                                Ok(rep) => json_response(
+                                    200,
+                                    &serde_json::json!({ "ok": true, "report": rep }),
+                                ),
+                                Err(err) => json_response(
+                                    400,
+                                    &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                ),
+                            },
+                            Err(err) => json_response(
+                                500,
+                                &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                            ),
+                        }
+                    }
+                    (Method::Post, "/director/clean-dialogue-overlaps") => {
+                        let mut rep_res: Option<Result<_, String>> = None;
+                        let update_res = {
+                            let _op = core.op_mutex.lock().expect("op_mutex poisoned");
+                            update_project_locked(&core.project_path, "ui", |project| {
+                                rep_res = Some(
+                                    clean_dialogue_overlaps(project).map_err(|e| e.to_string()),
+                                );
+                                Ok(())
+                            })
+                        };
+                        match update_res {
+                            Ok(_) => match rep_res {
+                                Some(Ok(rep)) => match core.reload_metadata_only(true) {
+                                    Ok(snapshot) => json_response(
+                                        200,
+                                        &serde_json::json!({
+                                            "ok": true,
+                                            "report": rep,
+                                            "snapshot": snapshot
+                                        }),
+                                    ),
+                                    Err(err) => json_response(
+                                        500,
+                                        &serde_json::json!({ "ok": false, "error": err.to_string() }),
+                                    ),
+                                },
+                                Some(Err(msg)) => json_response(
+                                    400,
+                                    &serde_json::json!({ "ok": false, "error": msg }),
+                                ),
+                                None => json_response(
+                                    500,
+                                    &serde_json::json!({ "ok": false, "error": "missing dialogue-overlaps cleanup report" }),
                                 ),
                             },
                             Err(err) => json_response(
