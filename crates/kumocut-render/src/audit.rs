@@ -3760,9 +3760,55 @@ pub fn audit_subtitle_hygiene(
                                 .map(|i| i.height > i.width)
                                 .unwrap_or(false);
                         let native_sub = ok
-                            && crate::social::detect_media_baked_text(path, 8).is_ok_and(|det| {
+                            && (crate::social::detect_media_baked_text(path, 8).is_ok_and(|det| {
                                 det.dominant_zone.as_deref() == Some("lower_center")
                                     && det.hit_count >= 2
+                            }) || {
+                                let spans: Vec<(f64, f64)> = project
+                                    .video_track
+                                    .iter()
+                                    .filter(|vc| {
+                                        vc.source == clip.source && vc.out_sec > vc.in_sec + 0.05
+                                    })
+                                    .map(|vc| (vc.in_sec, vc.out_sec))
+                                    .collect();
+                                let total_used: f64 = spans.iter().map(|(a, b)| b - a).sum();
+                                let min_sc = if port { 0.50_f32 } else { 0.72_f32 };
+                                let mut hits = 0_usize;
+                                if total_used >= 0.5 {
+                                    let n_pts = 8_usize;
+                                    for k in 0..n_pts {
+                                        let mut rem =
+                                            total_used * ((k as f64 + 0.5) / n_pts as f64);
+                                        let mut t_pick = spans[0].0;
+                                        for &(a, b) in &spans {
+                                            let d = b - a;
+                                            if rem <= d {
+                                                t_pick = (a + rem).clamp(a, b);
+                                                break;
+                                            }
+                                            rem -= d;
+                                            t_pick = b;
+                                        }
+                                        if let Ok((rgba, fw, fh)) =
+                                            crate::storyboard::extract_native_aspect_rgba_frame(
+                                                path, t_pick, port,
+                                            )
+                                        {
+                                            let (hit, sc, zone) =
+                                                crate::storyboard::detect_baked_text_zone(
+                                                    &rgba, fw, fh,
+                                                );
+                                            if hit && zone == "lower_center" && sc >= min_sc {
+                                                hits += 1;
+                                                if hits >= 2 {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                hits >= 2
                             });
                         (port, ok, native_sub)
                     });
@@ -4123,8 +4169,8 @@ pub(crate) fn probe_speech_band_envelope(
     Some(env)
 }
 
-/// Estimates the 85th-percentile speech-band ceiling (dBFS) across up to `6.0s` inside `[in_sec..out_sec]`.
-pub(crate) fn clip_speech_ceiling_db(path: &Path, in_sec: f64, out_sec: f64) -> Option<f64> {
+/// Estimates `(p85_ceiling_db, p15_floor_db)` across up to `6.0s` inside `[in_sec..out_sec]`.
+pub(crate) fn clip_speech_stats_db(path: &Path, in_sec: f64, out_sec: f64) -> Option<(f64, f64)> {
     let dur = (out_sec - in_sec).max(0.0);
     if dur < 0.25 {
         return None;
@@ -4136,8 +4182,14 @@ pub(crate) fn clip_speech_ceiling_db(path: &Path, in_sec: f64, out_sec: f64) -> 
         return None;
     }
     env.sort_by(|a, b| a.total_cmp(b));
-    let idx = ((env.len() - 1) * 85) / 100;
-    Some(env[idx])
+    let idx85 = ((env.len() - 1) * 85) / 100;
+    let idx15 = ((env.len() - 1) * 15) / 100;
+    Some((env[idx85], env[idx15]))
+}
+
+/// Estimates the 85th-percentile speech-band ceiling (dBFS) across up to `6.0s` inside `[in_sec..out_sec]`.
+pub(crate) fn clip_speech_ceiling_db(path: &Path, in_sec: f64, out_sec: f64) -> Option<f64> {
+    clip_speech_stats_db(path, in_sec, out_sec).map(|(p85, _)| p85)
 }
 
 /// Pure read-only speech-boundary audit: detects mid-word dialogue heads, tails, and abrupt outros
@@ -4191,8 +4243,9 @@ pub fn audit_speech_cuts(project: &TimelineProject) -> Result<SpeechCutAuditRepo
             continue;
         }
         clips_checked += 1;
-        let active_db = clip_speech_ceiling_db(path, clip.in_sec, clip.out_sec).unwrap_or(-90.0);
-        if active_db < -34.0 {
+        let (active_db, floor_db) =
+            clip_speech_stats_db(path, clip.in_sec, clip.out_sec).unwrap_or((-90.0, -90.0));
+        if active_db < -34.0 || (active_db - floor_db) < 7.5 {
             continue;
         }
         let hot_thr = (active_db - 10.0).max(-28.0);

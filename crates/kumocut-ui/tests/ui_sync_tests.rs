@@ -4863,3 +4863,91 @@ fn ui_v2163_blank_frames_routes_and_buttons() {
         "{crep2}"
     );
 }
+
+#[test]
+fn ui_v2168_speech_cuts_routes_and_buttons() {
+    let dir = TempDir::new().unwrap();
+    let burst_mp4 = dir.path().join("burst_ui_v2168.mp4");
+    let af = "volume='if(between(t,0.5,1.8)+between(t,2.4,3.8)+between(t,4.5,5.6),0.55,0.001)':eval=frame";
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x283440:size=320x180:rate=24:duration=6.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=700:sample_rate=48000:duration=6.0",
+                "-af",
+                af,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-shortest",
+                "-y",
+            ])
+            .arg(&burst_mp4)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let project_path = dir.path().join("v2168_ui.timeline.json");
+    let mut project = TimelineProject::new_with_preset(
+        "v2168_ui",
+        kumocut_timeline::ProjectPreset::Landscape16x9,
+    );
+    project
+        .add_video_clip(
+            burst_mp4.to_string_lossy().to_string(),
+            1.1,
+            5.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    save_project(&project_path, &project).unwrap();
+
+    let session = SharedPreviewSession::open(&project_path).unwrap();
+    let base = session.ui_control_url().expect("control URL");
+
+    let html = std::process::Command::new("curl")
+        .args(["-s", &format!("{base}/")])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+        .unwrap_or_default();
+    assert!(html.contains("btn-audit-speech-cuts"));
+    assert!(html.contains("btn-clean-speech-cuts"));
+
+    let (ac1, arep1) = http_request(&base, "POST", "/audit/speech-cuts", Some("{}"));
+    assert_eq!(ac1, 200, "{arep1}");
+    assert_eq!(arep1["report"]["truncated_heads"], 1, "{arep1}");
+    assert_eq!(arep1["report"]["abrupt_outro"], true, "{arep1}");
+    assert_eq!(arep1["report"]["speech_cut_score_0_100"], 65, "{arep1}");
+
+    let (cc1, crep1) = http_request(&base, "POST", "/director/clean-speech-cuts", Some("{}"));
+    assert_eq!(cc1, 200, "{crep1}");
+    assert_eq!(crep1["report"]["after_score_0_100"], 100, "{crep1}");
+
+    let (cc2, crep2) = http_request(&base, "POST", "/director/clean-speech-cuts", Some("{}"));
+    assert_eq!(cc2, 200, "{crep2}");
+    assert_eq!(
+        crep2["report"]["heads_cleaned"].as_u64().unwrap()
+            + crep2["report"]["tails_cleaned"].as_u64().unwrap()
+            + crep2["report"]["outro_cleaned"].as_u64().unwrap(),
+        0,
+        "{crep2}"
+    );
+}

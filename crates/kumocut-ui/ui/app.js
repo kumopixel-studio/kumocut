@@ -93,6 +93,8 @@
     btnHealSubtitles: document.getElementById("btn-heal-subtitles"),
     btnAuditBlankFrames: document.getElementById("btn-audit-blank-frames"),
     btnCleanBlanks: document.getElementById("btn-clean-blanks"),
+    btnAuditSpeechCuts: document.getElementById("btn-audit-speech-cuts"),
+    btnCleanSpeechCuts: document.getElementById("btn-clean-speech-cuts"),
     btnExportFcpxml: document.getElementById("btn-export-fcpxml"),
     btnExportEdl: document.getElementById("btn-export-edl"),
     btnExportBatch: document.getElementById("btn-export-batch"),
@@ -2924,6 +2926,40 @@
         await refreshHealthAudit();
       } catch (err) { showToast(`黑场死帧自动清理失败：${err}`, "error"); }
       finally { els.btnCleanBlanks.disabled = false; }
+    });
+
+    els.btnAuditSpeechCuts?.addEventListener("click", async () => {
+      els.btnAuditSpeechCuts.disabled = true;
+      showToast("正在体检人声切字、尾音截断与片尾收束…");
+      try {
+        const res = await rpc("audit_speech_cuts", "POST", "/audit/speech-cuts", {});
+        const r = res?.report || {};
+        const msg = `人声切字 ${r.speech_cut_score_0_100 ?? 0}/100 · 开头 ${r.truncated_heads ?? 0} · 结尾 ${r.truncated_tails ?? 0} · 片尾 ${r.abrupt_outro ? "截断" : "完整"}`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, (r.issues || []).length === 0 ? "ok" : "warn");
+      } catch (err) { showToast(`人声切字尾音体检失败：${err}`, "error"); }
+      finally { els.btnAuditSpeechCuts.disabled = false; }
+    });
+
+    els.btnCleanSpeechCuts?.addEventListener("click", async () => {
+      els.btnCleanSpeechCuts.disabled = true;
+      showToast("正在将切字边界对齐至干净气口停顿…");
+      try {
+        const res = await rpc("clean_speech_cuts", "POST", "/director/clean-speech-cuts", {});
+        if (res?.snapshot) applySnapshot(res.snapshot, false);
+        const r = res?.report || {};
+        const msg = `气口精修：开头 ${r.heads_cleaned ?? 0} · 结尾 ${r.tails_cleaned ?? 0} · 片尾 ${r.outro_cleaned ?? 0} (${r.before_score_0_100 ?? 0}→${r.after_score_0_100 ?? 0})`;
+        if (els.pacingStatus) {
+          els.pacingStatus.textContent = msg;
+          els.pacingStatus.classList.remove("hidden");
+        }
+        showToast(msg, "ok");
+        await refreshHealthAudit();
+      } catch (err) { showToast(`人声气口断字精修失败：${err}`, "error"); }
+      finally { els.btnCleanSpeechCuts.disabled = false; }
     });
 
     els.btnAutoChapters?.addEventListener("click", async () => {
