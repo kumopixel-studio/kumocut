@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 162);
+    assert_eq!(tools.len(), 164);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"audit_title_framing"));
+    assert!(tool_names.contains(&"timeline_fix_title_framing"));
     assert!(tool_names.contains(&"audit_speech_cuts"));
     assert!(tool_names.contains(&"timeline_clean_speech_cuts"));
     assert!(tool_names.contains(&"audit_blank_frames"));
@@ -2288,4 +2290,68 @@ fn v2167_mcp_audit_and_clean_speech_cuts() {
         0,
         "{c2}"
     );
+}
+
+#[test]
+fn v2172_mcp_audit_and_fix_title_framing() {
+    let dir = TempDir::new().unwrap();
+    let title_mp4 = dir.path().join("wide_title_mcp_v2172.mp4");
+    let mut drawboxes = String::new();
+    for k in 0..42 {
+        let x = 140 + k * 24;
+        if !drawboxes.is_empty() {
+            drawboxes.push(',');
+        }
+        let h = if k % 3 == 0 { 48 } else { 36 };
+        let y = 340 + (48 - h) / 2;
+        drawboxes.push_str(&format!(
+            "drawbox=x={x}:y={y}:w=8:h={h}:color=white@0.98:t=fill"
+        ));
+    }
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x161b24:s=1280x720:r=24:d=2.0",
+                "-vf",
+                &drawboxes,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&title_mp4)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let project_path = dir.path().join("v2172.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2172","preset":"short-drama-9x16"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":title_mp4.to_string_lossy(),"in_sec":0.0,"out_sec":2.0,"fit_mode":"cover"}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"audit_title_framing","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_fix_title_framing","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_fix_title_framing","arguments":{"project":proj}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    parse_tool_payload(&resps[0]);
+    parse_tool_payload(&resps[1]);
+    let bad = parse_tool_payload(&resps[2]);
+    assert_eq!(bad["clipped_title_count"], 1, "{bad}");
+    assert_eq!(bad["title_framing_score_0_100"], 80, "{bad}");
+    let f1 = parse_tool_payload(&resps[3]);
+    assert_eq!(f1["clips_fixed"], 1, "{f1}");
+    assert_eq!(f1["after_score_0_100"], 100, "{f1}");
+    let f2 = parse_tool_payload(&resps[4]);
+    assert_eq!(f2["clips_fixed"], 0, "{f2}");
+    assert_eq!(f2["after_score_0_100"], 100, "{f2}");
 }

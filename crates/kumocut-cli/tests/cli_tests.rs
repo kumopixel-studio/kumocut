@@ -3204,3 +3204,81 @@ fn v2167_cli_audit_and_clean_speech_cuts() {
         "{c2}"
     );
 }
+
+#[test]
+fn v2172_cli_audit_and_fix_title_framing() {
+    let dir = TempDir::new().unwrap();
+    let title_mp4 = dir.path().join("wide_title_cli_v2172.mp4");
+    let mut drawboxes = String::new();
+    for k in 0..42 {
+        let x = 140 + k * 24;
+        if !drawboxes.is_empty() {
+            drawboxes.push(',');
+        }
+        let h = if k % 3 == 0 { 48 } else { 36 };
+        let y = 340 + (48 - h) / 2;
+        drawboxes.push_str(&format!(
+            "drawbox=x={x}:y={y}:w=8:h={h}:color=white@0.98:t=fill"
+        ));
+    }
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x161b24:s=1280x720:r=24:d=2.0",
+                "-vf",
+                &drawboxes,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+            ])
+            .arg(&title_mp4)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let proj_path = dir.path().join("v2172_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2172_cli",
+        "--preset",
+        "short-drama-9x16",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &title_mp4.to_string_lossy(),
+        "--in",
+        "0.0",
+        "--out",
+        "2.0",
+        "--fit-mode",
+        "cover",
+    ]);
+
+    let bad = run_cli_json(&["audit", "title-framing", &proj]);
+    assert_eq!(bad["clipped_title_count"], 1, "{bad}");
+    assert_eq!(bad["title_framing_score_0_100"], 80, "{bad}");
+
+    let f1 = run_cli_json(&["timeline", "fix-title-framing", &proj]);
+    assert_eq!(f1["clips_fixed"], 1, "{f1}");
+    assert_eq!(f1["after_score_0_100"], 100, "{f1}");
+
+    let f2 = run_cli_json(&["timeline", "fix-title-framing", &proj]);
+    assert_eq!(f2["clips_fixed"], 0, "{f2}");
+    assert_eq!(f2["after_score_0_100"], 100, "{f2}");
+}
