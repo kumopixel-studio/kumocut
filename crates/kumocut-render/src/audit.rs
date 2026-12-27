@@ -4252,8 +4252,8 @@ pub fn audit_speech_cuts(project: &TimelineProject) -> Result<SpeechCutAuditRepo
         let valley_thr = (active_db - 18.0).max(-42.0);
 
         let check_cut = |cut_t: f64| -> Option<f64> {
-            let win_s = (cut_t - 0.50).max(0.0);
-            let win_e = (cut_t + 0.50).min(info.duration_sec);
+            let win_s = (cut_t - 1.20).max(0.0);
+            let win_e = (cut_t + 0.80).min(info.duration_sec);
             let env = probe_speech_band_envelope(path, win_s, win_e - win_s)?;
             if env.len() < 12 {
                 return None;
@@ -4278,7 +4278,12 @@ pub fn audit_speech_cuts(project: &TimelineProject) -> Result<SpeechCutAuditRepo
                 .iter()
                 .copied()
                 .fold(f64::INFINITY, f64::min);
-            if pre_db > hot_thr && post_db > hot_thr && min_valley > valley_thr {
+            let min_local = env.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_local = env.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let has_local_valley = min_local <= valley_thr
+                || (max_local - min_local >= 12.0 && min_local <= active_db - 14.0);
+            if has_local_valley && pre_db > hot_thr && post_db > hot_thr && min_valley > valley_thr
+            {
                 Some(min_valley)
             } else {
                 None

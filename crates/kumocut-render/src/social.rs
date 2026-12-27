@@ -7733,6 +7733,15 @@ pub fn heal_subtitle_hygiene(
         }
     }
 
+    // Wrap overlong single-line subtitles into balanced 2-line captions without breaking **bold** spans
+    let is_vert = project.canvas.height > project.canvas.width;
+    let max_line_units = if is_vert { 13.5 } else { 21.0 };
+    for sub in &mut project.subtitle_track {
+        if let Some(wrapped) = balance_wrap_subtitle_line(&sub.text, max_line_units) {
+            sub.text = wrapped;
+        }
+    }
+
     let after_score_0_100 = crate::audit::audit_subtitle_hygiene(project)?.hygiene_score_0_100;
     Ok(SubtitleHygieneHealReport {
         subtitles_checked,
@@ -7743,6 +7752,75 @@ pub fn heal_subtitle_hygiene(
         before_score_0_100: before.hygiene_score_0_100,
         after_score_0_100,
     })
+}
+
+fn balance_wrap_subtitle_line(text: &str, max_units: f64) -> Option<String> {
+    let orig_max = text
+        .replace("**", "")
+        .split('\n')
+        .map(crate::audit::weighted_text_units)
+        .fold(0.0_f64, f64::max);
+    if orig_max <= max_units {
+        return None;
+    }
+    let flat = text.replace('\n', " ");
+    let flat = flat.trim();
+    let bytes = flat.as_bytes();
+    let mut in_bold = false;
+    let mut i = 0_usize;
+    let mut best: Option<(usize, f64, f64)> = None; // (split_idx, adjusted_cost, true_max)
+    while i < bytes.len() {
+        if flat[i..].starts_with("**") {
+            in_bold = !in_bold;
+            i += 2;
+            continue;
+        }
+        let ch = flat[i..].chars().next()?;
+        let next_i = i + ch.len_utf8();
+        if !in_bold && next_i < bytes.len() && !flat[next_i..].starts_with("**") {
+            let left = flat[..next_i].trim();
+            let right = flat[next_i..].trim();
+            if !left.is_empty() && !right.is_empty() {
+                let lu = crate::audit::weighted_text_units(&left.replace("**", ""));
+                let ru = crate::audit::weighted_text_units(&right.replace("**", ""));
+                let true_max = lu.max(ru);
+                let punct_bonus = if matches!(
+                    ch,
+                    ' ' | '，'
+                        | ','
+                        | '。'
+                        | '、'
+                        | '；'
+                        | ';'
+                        | '：'
+                        | ':'
+                        | '！'
+                        | '!'
+                        | '？'
+                        | '?'
+                ) {
+                    0.9
+                } else {
+                    0.0
+                };
+                let adj = true_max - punct_bonus + (lu - ru).abs() * 0.05;
+                if best.is_none_or(|(_, ba, _)| adj < ba) {
+                    best = Some((next_i, adj, true_max));
+                }
+            }
+        }
+        i = next_i;
+    }
+    let (split_at, _, best_max) = best?;
+    if best_max < orig_max {
+        Some(format!(
+            "{}\n{}",
+            flat[..split_at].trim(),
+            flat[split_at..].trim()
+        ))
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

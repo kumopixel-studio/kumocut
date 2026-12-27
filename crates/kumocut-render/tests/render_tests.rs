@@ -12605,4 +12605,87 @@ fn v2166_speech_cuts_audit_clean_non_face_saliency_and_mixed_baked() {
     let vp = probe_media_visual_profile(&port_mp4).unwrap();
     assert_eq!(vp.aspect_label, "9:16", "{vp:?}");
     assert_eq!(vp.recommended_fit, "cover", "{vp:?}");
+
+    // 4. Continuous pink-noise/rain clip produces ZERO speech-cut false positives
+    let rain_mp4 = dir.path().join("steady_rain.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x181c22:size=320x180:rate=24:duration=6.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "anoisesrc=d=6.0:c=pink:a=0.18",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-shortest",
+                "-y",
+            ])
+            .arg(&rain_mp4)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut rproj = TimelineProject::new_with_preset("v2169_rain", ProjectPreset::Landscape16x9);
+    rproj
+        .add_video_clip(
+            rain_mp4.to_string_lossy().to_string(),
+            1.1,
+            5.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    let rr = audit_speech_cuts(&rproj).unwrap();
+    assert_eq!(rr.speech_cut_score_0_100, 100, "{rr:?}");
+    assert!(rr.issues.is_empty(), "{rr:?}");
+
+    // 5. Portrait 9:16 overlong subtitle wraps cleanly without splitting **bold** markers
+    use kumocut_render::heal_subtitle_hygiene;
+    use kumocut_timeline::{SubtitlePosition, SubtitleSource, SubtitleStyle};
+    let mut wproj = TimelineProject::new_with_preset("v2169_wrap", ProjectPreset::ShortDrama9x16);
+    wproj
+        .add_video_clip(
+            port_mp4.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    wproj
+        .add_subtitle(
+            0.0,
+            2.0,
+            "所以我把服务器成本直接压低了**4%**".to_string(),
+            SubtitleStyle::Punch,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    wproj.subtitle_track[0].source = SubtitleSource::LiveDialogue;
+    let _ = heal_subtitle_hygiene(&mut wproj).unwrap();
+    let wrapped = &wproj.subtitle_track[0].text;
+    assert!(wrapped.contains('\n'), "expected wrap: {wrapped:?}");
+    assert!(
+        wrapped.contains("**4%**"),
+        "bold marker split/lost: {wrapped:?}"
+    );
+    for line in wrapped.replace("**", "").split('\n') {
+        assert!(line.chars().count() <= 14, "line too long: {wrapped:?}");
+    }
 }
