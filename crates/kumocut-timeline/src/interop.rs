@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
-use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
@@ -77,9 +76,8 @@ fn file_uri(path: &str) -> String {
 }
 
 fn file_stem_label(path: &str) -> String {
-    Path::new(path)
-        .file_name()
-        .and_then(|n| n.to_str())
+    path.rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
         .unwrap_or(path)
         .to_string()
 }
