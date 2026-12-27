@@ -3125,3 +3125,82 @@ fn cli_v2162_blank_frames_audit_and_clean() {
         "{c2}"
     );
 }
+
+#[test]
+fn v2167_cli_audit_and_clean_speech_cuts() {
+    let dir = TempDir::new().unwrap();
+    let burst_mp4 = dir.path().join("burst_cli_v2167.mp4");
+    let af = "volume='if(between(t,0.5,1.8)+between(t,2.4,3.8)+between(t,4.5,5.6),0.55,0.001)':eval=frame";
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x283440:size=320x180:rate=24:duration=6.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=700:sample_rate=48000:duration=6.0",
+                "-af",
+                af,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-shortest",
+                "-y",
+            ])
+            .arg(&burst_mp4)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let proj_path = dir.path().join("v2167_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2167_cli",
+        "--preset",
+        "landscape-16x9",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &burst_mp4.to_string_lossy(),
+        "--in",
+        "1.1",
+        "--out",
+        "5.0",
+    ]);
+
+    let bad = run_cli_json(&["audit", "speech-cuts", &proj]);
+    assert_eq!(bad["truncated_heads"], 1, "{bad}");
+    assert_eq!(bad["abrupt_outro"], true, "{bad}");
+    assert_eq!(bad["speech_cut_score_0_100"], 65, "{bad}");
+
+    let c1 = run_cli_json(&["timeline", "clean-speech-cuts", &proj]);
+    assert_eq!(c1["after_score_0_100"], 100, "{c1}");
+
+    let c2 = run_cli_json(&["timeline", "clean-speech-cuts", &proj]);
+    assert_eq!(
+        c2["heads_cleaned"].as_u64().unwrap()
+            + c2["tails_cleaned"].as_u64().unwrap()
+            + c2["outro_cleaned"].as_u64().unwrap(),
+        0,
+        "{c2}"
+    );
+}

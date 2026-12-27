@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 160);
+    assert_eq!(tools.len(), 162);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"audit_speech_cuts"));
+    assert!(tool_names.contains(&"timeline_clean_speech_cuts"));
     assert!(tool_names.contains(&"audit_blank_frames"));
     assert!(tool_names.contains(&"timeline_clean_blank_frames"));
     assert!(tool_names.contains(&"audit_subtitle_hygiene"));
@@ -2216,6 +2218,73 @@ fn mcp_v2162_blank_frames_tools() {
         c2["clips_trimmed"].as_u64().unwrap()
             + c2["clips_relocated"].as_u64().unwrap()
             + c2["clips_removed"].as_u64().unwrap(),
+        0,
+        "{c2}"
+    );
+}
+
+#[test]
+fn v2167_mcp_audit_and_clean_speech_cuts() {
+    let dir = TempDir::new().unwrap();
+    let burst_mp4 = dir.path().join("burst_mcp_v2167.mp4");
+    let af = "volume='if(between(t,0.5,1.8)+between(t,2.4,3.8)+between(t,4.5,5.6),0.55,0.001)':eval=frame";
+    assert!(
+        std::process::Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x283440:size=320x180:rate=24:duration=6.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=700:sample_rate=48000:duration=6.0",
+                "-af",
+                af,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-shortest",
+                "-y",
+            ])
+            .arg(&burst_mp4)
+            .status()
+            .expect("ffmpeg")
+            .success()
+    );
+
+    let project_path = dir.path().join("v2167.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2167","preset":"landscape-16x9"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":burst_mp4.to_string_lossy(),"in_sec":1.1,"out_sec":5.0}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"audit_speech_cuts","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"timeline_clean_speech_cuts","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_clean_speech_cuts","arguments":{"project":proj}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    parse_tool_payload(&resps[0]);
+    parse_tool_payload(&resps[1]);
+    let bad = parse_tool_payload(&resps[2]);
+    assert_eq!(bad["truncated_heads"], 1, "{bad}");
+    assert_eq!(bad["abrupt_outro"], true, "{bad}");
+    assert_eq!(bad["speech_cut_score_0_100"], 65, "{bad}");
+    let c1 = parse_tool_payload(&resps[3]);
+    assert_eq!(c1["after_score_0_100"], 100, "{c1}");
+    let c2 = parse_tool_payload(&resps[4]);
+    assert_eq!(
+        c2["heads_cleaned"].as_u64().unwrap()
+            + c2["tails_cleaned"].as_u64().unwrap()
+            + c2["outro_cleaned"].as_u64().unwrap(),
         0,
         "{c2}"
     );
