@@ -4687,3 +4687,185 @@ pub fn audit_title_framing(
         suggestions,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DialogueOverlapIssue {
+    pub clip_id: String,
+    pub neighbor_clip_id: String,
+    pub code: String,
+    pub time_sec: f64,
+    pub overlap_sec: f64,
+    pub clash_ms: u32,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DialogueOverlapAuditReport {
+    pub boundaries_checked: usize,
+    pub j_cut_clashes: usize,
+    pub l_cut_clashes: usize,
+    pub overlap_score_0_100: u32,
+    pub issues: Vec<DialogueOverlapIssue>,
+    pub suggestions: Vec<String>,
+}
+
+/// Pure read-only Pillar #16 audit: detects J-cut / L-cut boundaries where BOTH clips carry
+/// active dynamic speech simultaneously (`>= 75ms`, skipping ambient noise / rain beds & VO).
+pub fn audit_dialogue_overlaps(
+    project: &TimelineProject,
+) -> Result<DialogueOverlapAuditReport, RenderError> {
+    let insp = project.inspect().video_clips;
+    let vo_ranges: Vec<(f64, f64)> = project
+        .audio_beds
+        .iter()
+        .filter(|b| b.kind == AudioBedKind::Voiceover)
+        .map(|b| {
+            (
+                b.start_sec,
+                b.end_sec.unwrap_or(project.total_duration_sec()),
+            )
+        })
+        .collect();
+    let covered_by_vo =
+        |cut_t: f64| -> bool { vo_ranges.iter().any(|&(vs, ve)| cut_t >= vs && cut_t <= ve) };
+
+    let mut boundaries_checked = 0_usize;
+    let mut j_cut_clashes = 0_usize;
+    let mut l_cut_clashes = 0_usize;
+    let mut issues = Vec::new();
+    let mut suggestions = Vec::new();
+
+    for i in 1..project.video_track.len() {
+        let prev = &project.video_track[i - 1];
+        let cur = &project.video_track[i];
+        let cut_t = insp.get(i).map(|c| c.timeline_start_sec).unwrap_or(0.0);
+        if covered_by_vo(cut_t) {
+            continue;
+        }
+        if prev.mute
+            || cur.mute
+            || prev.volume < 0.55
+            || cur.volume < 0.55
+            || crate::render::is_still_image_path(&prev.source)
+            || crate::render::is_still_image_path(&cur.source)
+        {
+            continue;
+        }
+        let lead = cur.audio_lead_sec;
+        let lag = prev.audio_lag_sec;
+        if lead <= 0.01 && lag <= 0.01 {
+            continue;
+        }
+        let prev_path = Path::new(&prev.source);
+        let cur_path = Path::new(&cur.source);
+        if !prev_path.exists() || !cur_path.exists() {
+            continue;
+        }
+        let (Ok(prev_info), Ok(cur_info)) = (probe_media(prev_path), probe_media(cur_path)) else {
+            continue;
+        };
+        if !prev_info.has_audio || !cur_info.has_audio {
+            continue;
+        }
+        boundaries_checked += 1;
+
+        let (Some((prev_p85, prev_p15)), Some((cur_p85, cur_p15))) = (
+            clip_speech_stats_db(prev_path, prev.in_sec, prev.out_sec),
+            clip_speech_stats_db(cur_path, cur.in_sec, cur.out_sec),
+        ) else {
+            continue;
+        };
+        // Require real dynamic speech on BOTH sides (preserves ambient rain / room-tone J-cuts).
+        if prev_p85 < -34.0 || (prev_p85 - prev_p15) < 7.5 {
+            continue;
+        }
+        if cur_p85 < -34.0 || (cur_p85 - cur_p15) < 7.5 {
+            continue;
+        }
+        let prev_hot = (prev_p85 - 10.0).max(-28.0);
+        let cur_hot = (cur_p85 - 10.0).max(-28.0);
+
+        if lead > 0.01 {
+            let ov = lead
+                .min((prev.out_sec - prev.in_sec).max(0.0))
+                .min(cur.in_sec.max(0.0));
+            if ov >= 0.075
+                && let (Some(env_prev), Some(env_cur)) = (
+                    probe_speech_band_envelope(prev_path, (prev.out_sec - ov).max(0.0), ov),
+                    probe_speech_band_envelope(cur_path, (cur.in_sec - ov).max(0.0), ov),
+                )
+            {
+                let n = env_prev.len().min(env_cur.len());
+                let clash_frames = (0..n)
+                    .filter(|&k| env_prev[k] > prev_hot && env_cur[k] > cur_hot)
+                    .count();
+                if clash_frames >= 3 {
+                    let clash_ms = (clash_frames as u32) * 25;
+                    j_cut_clashes += 1;
+                    issues.push(DialogueOverlapIssue {
+                        clip_id: cur.id.clone(),
+                        neighbor_clip_id: prev.id.clone(),
+                        code: "j_cut_speech_clash".to_string(),
+                        time_sec: round2(cut_t),
+                        overlap_sec: round2(ov),
+                        clash_ms,
+                        message: format!(
+                            "J-cut into '{}' ({lead:.2}s) clashes with active speech tail of '{}' ({clash_ms}ms)",
+                            cur.id, prev.id
+                        ),
+                    });
+                }
+            }
+        }
+
+        if lag > 0.01 {
+            let ov = lag
+                .min((prev_info.duration_sec - prev.out_sec).max(0.0))
+                .min((cur.out_sec - cur.in_sec).max(0.0));
+            if ov >= 0.075
+                && let (Some(env_prev), Some(env_cur)) = (
+                    probe_speech_band_envelope(prev_path, prev.out_sec, ov),
+                    probe_speech_band_envelope(cur_path, cur.in_sec, ov),
+                )
+            {
+                let n = env_prev.len().min(env_cur.len());
+                let clash_frames = (0..n)
+                    .filter(|&k| env_prev[k] > prev_hot && env_cur[k] > cur_hot)
+                    .count();
+                if clash_frames >= 3 {
+                    let clash_ms = (clash_frames as u32) * 25;
+                    l_cut_clashes += 1;
+                    issues.push(DialogueOverlapIssue {
+                        clip_id: prev.id.clone(),
+                        neighbor_clip_id: cur.id.clone(),
+                        code: "l_cut_speech_clash".to_string(),
+                        time_sec: round2(cut_t),
+                        overlap_sec: round2(ov),
+                        clash_ms,
+                        message: format!(
+                            "L-cut from '{}' ({lag:.2}s) clashes with active speech head of '{}' ({clash_ms}ms)",
+                            prev.id, cur.id
+                        ),
+                    });
+                }
+            }
+        }
+    }
+
+    let overlap_score_0_100 = 100u32.saturating_sub(((j_cut_clashes + l_cut_clashes) as u32) * 20);
+    if overlap_score_0_100 < 100 {
+        suggestions.push(
+            "Run `timeline clean-dialogue-overlaps` to trim colliding J-cut / L-cut dialogue overlaps cleanly."
+                .to_string(),
+        );
+    }
+
+    Ok(DialogueOverlapAuditReport {
+        boundaries_checked,
+        j_cut_clashes,
+        l_cut_clashes,
+        overlap_score_0_100,
+        issues,
+        suggestions,
+    })
+}

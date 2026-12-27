@@ -6161,13 +6161,34 @@ pub fn upgrade_closing_hero_shot(
 
     let (old_intr, old_energy, old_score, old_motion) =
         score_probe(Path::new(&old_source), old_in, old_out);
+    let old_is_portrait = project.canvas.height > project.canvas.width;
+    let old_can_ar = (project.canvas.width.max(1) as f32) / (project.canvas.height.max(1) as f32);
+    let old_src_ar = probe_media(Path::new(&old_source))
+        .ok()
+        .and_then(|i| Some((i.width?.max(1) as f32) / (i.height?.max(1) as f32)))
+        .unwrap_or(old_can_ar);
     let old_empty_sky_road = crate::storyboard::extract_scaled_rgba_frame(
         Path::new(&old_source),
         (old_in + old_out) * 0.5,
         160,
         90,
     )
-    .map(|rgba| crate::highlight::is_empty_sky_road_pixels(&rgba, 160, 90, 4))
+    .map(|rgba| {
+        if old_is_portrait
+            && project.video_track[last_idx].fit_mode == FitMode::Cover
+            && old_src_ar > old_can_ar + 0.15
+        {
+            let (xl, xr) = crate::reframe::portrait_visible_x_range(
+                project.video_track[last_idx].crop_x,
+                old_src_ar,
+                old_can_ar,
+            );
+            crate::highlight::is_empty_sky_road_crop_rgba(&rgba, 160, 90, xl, xr)
+                || crate::highlight::is_empty_sky_road_pixels(&rgba, 160, 90, 4)
+        } else {
+            crate::highlight::is_empty_sky_road_pixels(&rgba, 160, 90, 4)
+        }
+    })
     .unwrap_or(false);
 
     let mut prev_energies = Vec::new();
@@ -6438,7 +6459,6 @@ pub fn upgrade_closing_hero_shot(
     let new_out = r2(best_in + clip_dur);
     let is_portrait = project.canvas.height > project.canvas.width;
     let can_ar = (project.canvas.width.max(1) as f64) / (project.canvas.height.max(1) as f64);
-    let src_changed = best_src != old_source;
     let hold_thr = min_hold_sec.clamp(1.0, 6.0);
     {
         let last = &mut project.video_track[last_idx];
@@ -6454,7 +6474,7 @@ pub fn upgrade_closing_hero_shot(
         if clip_dur >= hold_thr && !has_spatial {
             last.motion = ClipMotion::SlowZoomIn;
         }
-        if is_portrait && last.fit_mode == FitMode::Cover && src_changed {
+        if is_portrait && last.fit_mode == FitMode::Cover {
             recenter_portrait_cover_clip(last, can_ar);
         }
     }
@@ -8614,6 +8634,203 @@ pub fn fix_title_framing(
         clips_scanned: before.clips_checked,
         clips_fixed,
         before_score_0_100: before.title_framing_score_0_100,
+        after_score_0_100,
+        items,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DialogueOverlapCleanItem {
+    pub clip_id: String,
+    pub kind: String,
+    pub old_sec: f64,
+    pub new_sec: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DialogueOverlapCleanReport {
+    pub boundaries_scanned: usize,
+    pub j_cuts_trimmed: usize,
+    pub l_cuts_trimmed: usize,
+    pub before_score_0_100: u32,
+    pub after_score_0_100: u32,
+    pub items: Vec<DialogueOverlapCleanItem>,
+}
+
+/// Idempotently trims colliding J-cut / L-cut audio overlaps down to the largest safe value
+/// where simultaneous active speech frames (`220–3200 Hz`) drop to `<= 1` (25ms).
+pub fn clean_dialogue_overlaps(
+    project: &mut TimelineProject,
+) -> Result<DialogueOverlapCleanReport, RenderError> {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let before = crate::audit::audit_dialogue_overlaps(project)?;
+    let mut j_cuts_trimmed = 0_usize;
+    let mut l_cuts_trimmed = 0_usize;
+    let mut items = Vec::new();
+
+    for issue in &before.issues {
+        match issue.code.as_str() {
+            "j_cut_speech_clash" => {
+                let Some(cur_idx) = project
+                    .video_track
+                    .iter()
+                    .position(|c| c.id == issue.clip_id)
+                else {
+                    continue;
+                };
+                let Some(prev_idx) = project
+                    .video_track
+                    .iter()
+                    .position(|c| c.id == issue.neighbor_clip_id)
+                else {
+                    continue;
+                };
+                let prev = &project.video_track[prev_idx];
+                let cur = &project.video_track[cur_idx];
+                let old_lead = cur.audio_lead_sec;
+                let cur_lag = cur.audio_lag_sec;
+                let prev_path = Path::new(&prev.source);
+                let cur_path = Path::new(&cur.source);
+                let (Some((pp85, _)), Some((cp85, _))) = (
+                    crate::audit::clip_speech_stats_db(prev_path, prev.in_sec, prev.out_sec),
+                    crate::audit::clip_speech_stats_db(cur_path, cur.in_sec, cur.out_sec),
+                ) else {
+                    continue;
+                };
+                let prev_hot = (pp85 - 10.0).max(-28.0);
+                let cur_hot = (cp85 - 10.0).max(-28.0);
+                let max_ov = old_lead
+                    .min((prev.out_sec - prev.in_sec).max(0.0))
+                    .min(cur.in_sec.max(0.0));
+                let (Some(env_prev), Some(env_cur)) = (
+                    crate::audit::probe_speech_band_envelope(
+                        prev_path,
+                        (prev.out_sec - max_ov).max(0.0),
+                        max_ov,
+                    ),
+                    crate::audit::probe_speech_band_envelope(
+                        cur_path,
+                        (cur.in_sec - max_ov).max(0.0),
+                        max_ov,
+                    ),
+                ) else {
+                    continue;
+                };
+                let mut new_lead = 0.0_f64;
+                let mut cand = old_lead;
+                while cand >= 0.08 {
+                    let frames = ((cand / 0.025).round() as usize)
+                        .min(env_prev.len())
+                        .min(env_cur.len());
+                    let p_start = env_prev.len().saturating_sub(frames);
+                    let c_start = env_cur.len().saturating_sub(frames);
+                    let clash = (0..frames)
+                        .filter(|&k| {
+                            env_prev[p_start + k] > prev_hot && env_cur[c_start + k] > cur_hot
+                        })
+                        .count();
+                    if clash <= 1 {
+                        new_lead = r2(cand);
+                        break;
+                    }
+                    cand -= 0.025;
+                }
+                let cur_id = cur.id.clone();
+                if (new_lead - old_lead).abs() >= 0.01
+                    && project
+                        .set_clip_audio_overlap(&cur_id, new_lead, cur_lag)
+                        .is_ok()
+                {
+                    j_cuts_trimmed += 1;
+                    items.push(DialogueOverlapCleanItem {
+                        clip_id: cur_id,
+                        kind: "j_cut".to_string(),
+                        old_sec: r2(old_lead),
+                        new_sec: new_lead,
+                    });
+                }
+            }
+            "l_cut_speech_clash" => {
+                let Some(prev_idx) = project
+                    .video_track
+                    .iter()
+                    .position(|c| c.id == issue.clip_id)
+                else {
+                    continue;
+                };
+                let Some(cur_idx) = project
+                    .video_track
+                    .iter()
+                    .position(|c| c.id == issue.neighbor_clip_id)
+                else {
+                    continue;
+                };
+                let prev = &project.video_track[prev_idx];
+                let cur = &project.video_track[cur_idx];
+                let old_lag = prev.audio_lag_sec;
+                let prev_lead = prev.audio_lead_sec;
+                let prev_path = Path::new(&prev.source);
+                let cur_path = Path::new(&cur.source);
+                let Ok(prev_info) = probe_media(prev_path) else {
+                    continue;
+                };
+                let (Some((pp85, _)), Some((cp85, _))) = (
+                    crate::audit::clip_speech_stats_db(prev_path, prev.in_sec, prev.out_sec),
+                    crate::audit::clip_speech_stats_db(cur_path, cur.in_sec, cur.out_sec),
+                ) else {
+                    continue;
+                };
+                let prev_hot = (pp85 - 10.0).max(-28.0);
+                let cur_hot = (cp85 - 10.0).max(-28.0);
+                let max_ov = old_lag
+                    .min((prev_info.duration_sec - prev.out_sec).max(0.0))
+                    .min((cur.out_sec - cur.in_sec).max(0.0));
+                let (Some(env_prev), Some(env_cur)) = (
+                    crate::audit::probe_speech_band_envelope(prev_path, prev.out_sec, max_ov),
+                    crate::audit::probe_speech_band_envelope(cur_path, cur.in_sec, max_ov),
+                ) else {
+                    continue;
+                };
+                let mut new_lag = 0.0_f64;
+                let mut cand = old_lag;
+                while cand >= 0.08 {
+                    let frames = ((cand / 0.025).round() as usize)
+                        .min(env_prev.len())
+                        .min(env_cur.len());
+                    let clash = (0..frames)
+                        .filter(|&k| env_prev[k] > prev_hot && env_cur[k] > cur_hot)
+                        .count();
+                    if clash <= 1 {
+                        new_lag = r2(cand);
+                        break;
+                    }
+                    cand -= 0.025;
+                }
+                let prev_id = prev.id.clone();
+                if (new_lag - old_lag).abs() >= 0.01
+                    && project
+                        .set_clip_audio_overlap(&prev_id, prev_lead, new_lag)
+                        .is_ok()
+                {
+                    l_cuts_trimmed += 1;
+                    items.push(DialogueOverlapCleanItem {
+                        clip_id: prev_id,
+                        kind: "l_cut".to_string(),
+                        old_sec: r2(old_lag),
+                        new_sec: new_lag,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let after_score_0_100 = crate::audit::audit_dialogue_overlaps(project)?.overlap_score_0_100;
+    Ok(DialogueOverlapCleanReport {
+        boundaries_scanned: before.boundaries_checked,
+        j_cuts_trimmed,
+        l_cuts_trimmed,
+        before_score_0_100: before.overlap_score_0_100,
         after_score_0_100,
         items,
     })

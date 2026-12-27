@@ -1567,6 +1567,36 @@ pub fn director_auto_edit(
         }
     }
 
+    // Preserve a dramatic final spoken close-up on narrative single-source HypeMontage reels
+    // (dynamic speech p85-p15 >= 8.5 dB cleanly excludes continuous dance/BGM music videos).
+    if opts.genre == DirectorGenre::HypeMontage
+        && probed.len() == 1
+        && vo_segments.is_empty()
+        && let Some(last) = project.video_track.last_mut()
+        && last.out_sec - last.in_sec >= 2.2
+        && crate::face::default_face_model_path().exists()
+    {
+        let lp = Path::new(&last.source);
+        let has_closeup_face =
+            crate::face::detect_faces_in_clip(lp, last.in_sec, last.out_sec, 1.0, None)
+                .map(|frames| {
+                    frames.iter().any(|fr| {
+                        fr.faces
+                            .iter()
+                            .any(|f| f.score >= 0.75 && (f.bbox_norm[3] - f.bbox_norm[1]) >= 0.16)
+                    })
+                })
+                .unwrap_or(false);
+        let has_dynamic_speech = crate::audit::clip_speech_stats_db(lp, last.in_sec, last.out_sec)
+            .is_some_and(|(p85, p15)| p85 >= -30.0 && (p85 - p15) >= 8.5);
+        if has_closeup_face && has_dynamic_speech {
+            last.mute = false;
+            last.volume = 0.95;
+            last.speed = 1.0;
+            last.speed_end = None;
+        }
+    }
+
     if chronological_montage && project.video_track.len() >= 2 {
         let mut r_start = 0_usize;
         while r_start < project.video_track.len() {
@@ -3207,6 +3237,32 @@ pub fn director_master_finish(
                 project.effects = saved_fx;
                 project.transitions = saved_tr;
                 project.markers = saved_markers;
+            }
+        }
+    }
+
+    // 3.307. Trim colliding J-cut / L-cut simultaneous speech overlaps (gate-monotonic)
+    if project.video_track.len() >= 2 {
+        let saved_track = project.video_track.clone();
+        let pre_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+            .map(|g| g.score_0_100)
+            .unwrap_or(100);
+        if let Ok(ov) = crate::social::clean_dialogue_overlaps(project)
+            && (ov.j_cuts_trimmed + ov.l_cuts_trimmed) > 0
+        {
+            let post_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+                .map(|g| g.score_0_100)
+                .unwrap_or(pre_gate);
+            if post_gate >= pre_gate {
+                steps_applied.push(format!(
+                    "trimmed dialogue overlaps (j={}, l={}, {}->{})",
+                    ov.j_cuts_trimmed,
+                    ov.l_cuts_trimmed,
+                    ov.before_score_0_100,
+                    ov.after_score_0_100
+                ));
+            } else {
+                project.video_track = saved_track;
             }
         }
     }

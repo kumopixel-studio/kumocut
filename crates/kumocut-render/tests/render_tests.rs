@@ -12923,3 +12923,151 @@ fn v2171_title_framing_audit_fix_compound_wrap_and_sky_guard() {
         "unexpected model path: {mp:?}"
     );
 }
+
+#[test]
+fn v2175_dialogue_overlaps_foliage_sky_guard_and_scifi_closing() {
+    use kumocut_render::{audit_dialogue_overlaps, clean_dialogue_overlaps};
+
+    let dir = TempDir::new().unwrap();
+    let speech_a = dir.path().join("speech_a_v2175.mp4");
+    let speech_b = dir.path().join("speech_b_v2175.mp4");
+    let rain_amb = dir.path().join("rain_amb_v2175.mp4");
+
+    // 1. Dynamic speech bursts (700 Hz on/off -> p85-p15 >= 15 dB)
+    let make_speech = |out: &Path, af: &str| {
+        let st = Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x26323e:s=320x180:r=24:d=4.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=700:sample_rate=48000:duration=4.0",
+                "-af",
+                af,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-shortest",
+                &out.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+    make_speech(
+        &speech_a,
+        "volume='if(between(t,0.4,1.2)+between(t,2.0,3.8),0.55,0.001)':eval=frame",
+    );
+    make_speech(
+        &speech_b,
+        "volume='if(between(t,0.8,2.2)+between(t,2.8,3.6),0.55,0.001)':eval=frame",
+    );
+
+    let mut proj = TimelineProject::new_with_preset("v2175_do", ProjectPreset::ShortDrama9x16);
+    proj.add_video_clip(
+        speech_a.to_string_lossy().to_string(),
+        0.2,
+        3.2,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+    let cid_b = proj
+        .add_video_clip(
+            speech_b.to_string_lossy().to_string(),
+            1.4,
+            3.8,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    // 0.40s J-cut collides with speech_a [2.8..3.2] and speech_b pre-roll [1.0..1.4]
+    proj.set_clip_audio_overlap(&cid_b, 0.40, 0.0).unwrap();
+
+    let bad = audit_dialogue_overlaps(&proj).unwrap();
+    assert_eq!(bad.j_cut_clashes, 1, "{bad:?}");
+    assert_eq!(bad.overlap_score_0_100, 80, "{bad:?}");
+
+    let c1 = clean_dialogue_overlaps(&mut proj).unwrap();
+    assert_eq!(c1.j_cuts_trimmed, 1, "{c1:?}");
+    assert_eq!(c1.before_score_0_100, 80);
+    assert_eq!(c1.after_score_0_100, 100);
+    assert!(proj.video_track[1].audio_lead_sec < 0.15);
+
+    // Idempotent 2nd run
+    let c2 = clean_dialogue_overlaps(&mut proj).unwrap();
+    assert_eq!(c2.j_cuts_trimmed + c2.l_cuts_trimmed, 0, "{c2:?}");
+    assert_eq!(c2.after_score_0_100, 100);
+
+    // 2. Continuous ambient rain/noise (p85 - p15 < 5 dB) is NOT falsely flagged
+    let st_r = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x161b24:s=320x180:r=24:d=4.0",
+            "-f",
+            "lavfi",
+            "-i",
+            "anoisesrc=color=pink:amplitude=0.18:sample_rate=48000:duration=4.0",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-shortest",
+            &rain_amb.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st_r.success());
+
+    let mut rproj = TimelineProject::new_with_preset("v2175_rain", ProjectPreset::ShortDrama9x16);
+    rproj
+        .add_video_clip(
+            speech_a.to_string_lossy().to_string(),
+            0.2,
+            3.2,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    let rid_b = rproj
+        .add_video_clip(
+            rain_amb.to_string_lossy().to_string(),
+            1.0,
+            3.6,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    rproj.set_clip_audio_overlap(&rid_b, 0.35, 0.0).unwrap();
+    let rr = audit_dialogue_overlaps(&rproj).unwrap();
+    assert_eq!(rr.overlap_score_0_100, 100, "{rr:?}");
+    assert!(rr.issues.is_empty(), "{rr:?}");
+}

@@ -318,7 +318,10 @@ pub(crate) fn is_empty_sky_road_pixels(px: &[u8], w: usize, h: usize, bpp: usize
                 }
             } else if y >= ly0 {
                 lower_tot += 1;
-                if grad < 14.0 && chroma < 0.12 && lum > 85.0 {
+                let is_road = grad < 14.0 && chroma < 0.12 && lum > 85.0;
+                let is_green_brush = g >= r && g > b + 6 && lum < 175.0;
+                let is_dry_grass = r > b + 12 && r >= g && lum > 55.0 && lum < 160.0 && grad < 28.0;
+                if is_road || is_green_brush || is_dry_grass {
                     lower_hits += 1;
                 }
             }
@@ -326,8 +329,34 @@ pub(crate) fn is_empty_sky_road_pixels(px: &[u8], w: usize, h: usize, bpp: usize
     }
 
     let upper_sky_frac = upper_hits as f64 / upper_tot.max(1) as f64;
-    let lower_road_frac = lower_hits as f64 / lower_tot.max(1) as f64;
-    upper_sky_frac >= 0.78 && lower_road_frac >= 0.35
+    let lower_bg_frac = lower_hits as f64 / lower_tot.max(1) as f64;
+    upper_sky_frac >= 0.72 && lower_bg_frac >= 0.42
+}
+
+/// Evaluates `is_empty_sky_road_pixels` inside a normalized horizontal crop span `[x_left..x_right]`
+/// of an RGBA frame so `9:16` portrait crops panned into sky+foliage are caught accurately.
+pub(crate) fn is_empty_sky_road_crop_rgba(
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    x_left: f32,
+    x_right: f32,
+) -> bool {
+    if w < 16 || h < 16 || rgba.len() < w * h * 4 {
+        return false;
+    }
+    if x_right - x_left >= 0.95 {
+        return is_empty_sky_road_pixels(rgba, w, h, 4);
+    }
+    let x0 = ((x_left.clamp(0.0, 1.0) * w as f32).floor() as usize).min(w.saturating_sub(16));
+    let x1 = ((x_right.clamp(0.0, 1.0) * w as f32).ceil() as usize).clamp(x0 + 16, w);
+    let cw = x1 - x0;
+    let mut sub = Vec::with_capacity(cw * h * 4);
+    for y in 0..h {
+        let row = y * w * 4;
+        sub.extend_from_slice(&rgba[row + x0 * 4..row + x1 * 4]);
+    }
+    is_empty_sky_road_pixels(&sub, cw, h, 4)
 }
 
 pub(crate) fn is_empty_sky_road_frame(rgb: &[u8], w: usize, h: usize) -> bool {
@@ -844,5 +873,37 @@ mod tests {
             }
         }
         assert!(!is_empty_sky_road_frame(&hero, w, h));
+
+        // 3. Blue sky + green roadside foliage/brush triggers empty-crop guard
+        let mut sky_bush = sky_road.clone();
+        for y in (h * 60 / 100)..h {
+            for x in 0..w {
+                let o = (y * w + x) * 3;
+                sky_bush[o] = 58 + ((x * 7 + y * 13) % 28) as u8;
+                sky_bush[o + 1] = 88 + ((x * 11 + y * 5) % 34) as u8;
+                sky_bush[o + 2] = 38 + ((x * 3 + y * 7) % 18) as u8;
+            }
+        }
+        assert!(is_empty_sky_road_frame(&sky_bush, w, h));
+
+        // 4. Portrait crop over right-side sky+bush triggers even when a rocket sits on far left
+        let mut wide_rgba = vec![255_u8; w * h * 4];
+        for y in 0..h {
+            for x in 0..w {
+                let s = (y * w + x) * 3;
+                let d = (y * w + x) * 4;
+                if x < 42 && (15..=82).contains(&y) {
+                    wide_rgba[d] = if (x + y) % 4 < 2 { 235 } else { 245 };
+                    wide_rgba[d + 1] = if (x + y) % 4 < 2 { 110 } else { 245 };
+                    wide_rgba[d + 2] = if (x + y) % 4 < 2 { 45 } else { 250 };
+                } else {
+                    wide_rgba[d] = sky_bush[s];
+                    wide_rgba[d + 1] = sky_bush[s + 1];
+                    wide_rgba[d + 2] = sky_bush[s + 2];
+                }
+            }
+        }
+        assert!(is_empty_sky_road_crop_rgba(&wide_rgba, w, h, 0.55, 0.90));
+        assert!(!is_empty_sky_road_crop_rgba(&wide_rgba, w, h, 0.0, 0.35));
     }
 }
