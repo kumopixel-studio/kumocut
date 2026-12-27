@@ -17,7 +17,6 @@ edition = "2024"
 license = "MIT"
 authors = ["KumoPixel Studio <kumopixel@proton.me>"]
 repository = "https://github.com/kumopixel-studio/kumocut"
-description = "AI-Native video editor written in Rust — CLI, MCP, declarative timeline, and CC0 asset hub built for AI agents."
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

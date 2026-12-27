@@ -2985,8 +2985,12 @@ fn select_climax_hit_points(
     if !source_changes.is_empty() {
         cands.extend(source_changes);
     } else {
-        for i in 0..insp.video_clips.len().saturating_sub(1) {
-            let t = insp.video_clips[i].timeline_end_sec;
+        for clip in insp
+            .video_clips
+            .iter()
+            .take(insp.video_clips.len().saturating_sub(1))
+        {
+            let t = clip.timeline_end_sec;
             if t >= cut_min && t <= max_hit {
                 cands.push((t, 1_u8, "scene_cut".to_string()));
             }
@@ -7733,20 +7737,16 @@ pub fn heal_subtitle_hygiene(
         .subtitle_track
         .sort_by(|a, b| a.start_sec.total_cmp(&b.start_sec));
     let tl_dur = project.total_duration_sec();
-    let sub_len = project.subtitle_track.len();
-    for i in 0..sub_len {
-        let stripped = project.subtitle_track[i].text.replace("**", "");
+    for sub in &mut project.subtitle_track {
+        let stripped = sub.text.replace("**", "");
         let units = crate::audit::weighted_text_units(&stripped);
-        let dur =
-            (project.subtitle_track[i].end_sec - project.subtitle_track[i].start_sec).max(0.01);
-        if project.subtitle_track[i].source == kumocut_timeline::SubtitleSource::LiveDialogue
-            && units <= 4.5
-            && dur > 2.6
+        let dur = (sub.end_sec - sub.start_sec).max(0.01);
+        if sub.source == kumocut_timeline::SubtitleSource::LiveDialogue && units <= 4.5 && dur > 2.6
         {
-            project.subtitle_track[i].end_sec =
-                ((project.subtitle_track[i].start_sec + 2.4) * 100.0).round() / 100.0;
+            sub.end_sec = ((sub.start_sec + 2.4) * 100.0).round() / 100.0;
         }
     }
+    let sub_len = project.subtitle_track.len();
     for i in 0..sub_len {
         let stripped = project.subtitle_track[i].text.replace("**", "");
         let units = crate::audit::weighted_text_units(&stripped);

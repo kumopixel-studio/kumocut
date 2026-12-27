@@ -241,12 +241,12 @@ pub fn extract_viral_shorts(
         for i in 0..tr.segments.len() {
             let st = tr.segments[i].start_sec.max(0.0);
             let mut text_buf = String::new();
-            for j in i..tr.segments.len() {
-                let en = tr.segments[j].end_sec.min(dur);
+            for seg in &tr.segments[i..] {
+                let en = seg.end_sec.min(dur);
                 if !text_buf.is_empty() {
                     text_buf.push(' ');
                 }
-                text_buf.push_str(tr.segments[j].text.trim());
+                text_buf.push_str(seg.text.trim());
                 let span = en - st;
                 if span > hi {
                     break;
