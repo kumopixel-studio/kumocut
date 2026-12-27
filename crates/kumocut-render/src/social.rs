@@ -6332,7 +6332,7 @@ pub fn upgrade_closing_hero_shot(
         }
     }
 
-    let mut best: Option<(String, f64, f64, f64, bool, f64)> = None; // (src, in_sec, energy, rank_score, intr, motion)
+    let mut best: Option<(String, f64, f64, f64, bool, f64, bool)> = None; // (src, in_sec, energy, rank_score, intr, motion, empty_sky)
     for src in eligible_sources {
         let sp = Path::new(&src);
         if !sp.exists() {
@@ -6382,40 +6382,50 @@ pub fn upgrade_closing_hero_shot(
             } else {
                 0.0
             };
-            let cand_sky_pen =
+            let cand_empty_sky =
                 crate::storyboard::extract_scaled_rgba_frame(sp, (cs + ce) * 0.5, 160, 90)
-                    .map(|rgba| {
-                        if crate::highlight::is_empty_sky_road_pixels(&rgba, 160, 90, 4) {
-                            18.0
-                        } else {
-                            0.0
-                        }
-                    })
-                    .unwrap_or(0.0);
+                    .map(|rgba| crate::highlight::is_empty_sky_road_pixels(&rgba, 160, 90, 4))
+                    .unwrap_or(false);
+            let cand_sky_pen = if cand_empty_sky { 35.0 } else { 0.0 };
             let rank = raw_sc + asc_bonus - cand_sky_pen;
             let replace = match &best {
                 None => true,
-                Some((_, _, best_energy, best_rank, best_intr, best_motion)) => {
+                Some((_, _, best_energy, best_rank, best_intr, best_motion, best_empty_sky)) => {
                     (!cand_intr && *best_intr)
                         || (cand_intr == *best_intr
-                            && ((weak_energy && cand_energy >= 24.0 && *best_energy < 24.0)
-                                || ((cand_energy >= 24.0) == (*best_energy >= 24.0)
-                                    && ((static_tail
-                                        && cand_motion >= 4.0
-                                        && *best_motion < 4.0)
-                                        || (static_tail
-                                            && (cand_motion >= 4.0) == (*best_motion >= 4.0)
-                                            && rank > *best_rank)
-                                        || (!static_tail && rank > *best_rank)))))
+                            && ((!cand_empty_sky && *best_empty_sky)
+                                || (cand_empty_sky == *best_empty_sky
+                                    && ((weak_energy
+                                        && cand_energy >= 24.0
+                                        && *best_energy < 24.0)
+                                        || ((cand_energy >= 24.0) == (*best_energy >= 24.0)
+                                            && ((static_tail
+                                                && cand_motion >= 4.0
+                                                && *best_motion < 4.0)
+                                                || (static_tail
+                                                    && (cand_motion >= 4.0)
+                                                        == (*best_motion >= 4.0)
+                                                    && rank > *best_rank)
+                                                || (!static_tail && rank > *best_rank)))))))
                 }
             };
             if replace {
-                best = Some((src.clone(), cs, cand_energy, rank, cand_intr, cand_motion));
+                best = Some((
+                    src.clone(),
+                    cs,
+                    cand_energy,
+                    rank,
+                    cand_intr,
+                    cand_motion,
+                    cand_empty_sky,
+                ));
             }
         }
     }
 
-    let Some((best_src, best_in, best_energy, best_rank, best_intr, best_motion)) = best else {
+    let Some((best_src, best_in, best_energy, best_rank, best_intr, best_motion, best_empty_sky)) =
+        best
+    else {
         let fade_out_added = ensure_closing_fade_out(project);
         return Ok(ClosingHeroShotReport {
             upgraded: false,
@@ -6434,10 +6444,11 @@ pub fn upgrade_closing_hero_shot(
     };
 
     let clears_intr = old_intr && !best_intr;
+    let clears_sky = old_empty_sky_road && !best_empty_sky;
     let lifts_static = old_motion < static_thr && best_motion >= 4.0;
     let beats_score = best_rank > old_score + 4.0;
     let lifts_energy = weak_energy && (best_energy >= 24.0 || best_energy > old_energy + 4.0);
-    if !clears_intr && !old_empty_sky_road && !lifts_static && !beats_score && !lifts_energy {
+    if !clears_intr && !clears_sky && !lifts_static && !beats_score && !lifts_energy {
         let fade_out_added = ensure_closing_fade_out(project);
         return Ok(ClosingHeroShotReport {
             upgraded: false,
@@ -7182,7 +7193,7 @@ pub fn match_shot_color_consistency(
         let is_low_key = raw_y < 62.0;
         if clips_scanned >= 2 && eff_y > before.median_luma + 38.0 && raw_y >= 95.0 {
             let outlier_target = (before.median_luma + 32.0).min(target_luma).max(52.0);
-            let pull_b = ((outlier_target - raw_y) / 180.0).clamp(-0.18, 0.10);
+            let pull_b = ((outlier_target - raw_y) / 180.0).clamp(-0.22, 0.10);
             if pull_b < new_b {
                 new_b = pull_b;
             }
