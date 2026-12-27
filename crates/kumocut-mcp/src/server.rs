@@ -26,28 +26,28 @@ use kumocut_render::{
     apply_genre_cinema_look, apply_outro_breathing_hold, apply_smart_transitions_with_l_cut,
     apply_text_edits, apply_transcript_to_project, audit_audio, audit_audio_continuity,
     audit_audio_mix_balance, audit_baked_text_collisions, audit_blank_frames, audit_clip_framing,
-    audit_color_consistency, audit_cut_continuity, audit_documentary, audit_eyetrace_framing,
-    audit_publish_readiness, audit_retention_pacing, audit_shot_boundaries, audit_speech_cuts,
-    audit_story_coherence, audit_subtitle_hygiene, audit_subtitle_readability, audit_title_framing,
-    audit_transition_harmony, audit_visual_overlays, audit_visual_pacing, auto_balance_audio_mix,
-    auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters, auto_grade_project,
-    auto_punch_in_project, auto_reframe_project, auto_sfx_project, balance_live_ambience,
-    build_chapter_cards, build_cold_open_hook, build_editable_transcript,
+    audit_color_consistency, audit_cut_continuity, audit_dialogue_overlaps, audit_documentary,
+    audit_eyetrace_framing, audit_publish_readiness, audit_retention_pacing, audit_shot_boundaries,
+    audit_speech_cuts, audit_story_coherence, audit_subtitle_hygiene, audit_subtitle_readability,
+    audit_title_framing, audit_transition_harmony, audit_visual_overlays, audit_visual_pacing,
+    auto_balance_audio_mix, auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters,
+    auto_grade_project, auto_punch_in_project, auto_reframe_project, auto_sfx_project,
+    balance_live_ambience, build_chapter_cards, build_cold_open_hook, build_editable_transcript,
     build_editable_transcript_from_subtitles, build_short_project_from_candidate,
     build_social_delivery_pack, clean_baked_text_windows, clean_blank_frames,
-    clean_shot_boundaries, clean_speech_cuts, compare_media_shots, detect_available_hw_encoders,
-    detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
-    detect_silence_gaps, director_auto_edit, director_master_finish, director_polish,
-    director_review_pack, download_face_model, download_whisper_model,
-    duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords, enhance_speech_file,
-    ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
-    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_title_framing,
-    fix_vertical_safe_zones, generate_contact_sheet, generate_project_proxies,
-    heal_subtitle_hygiene, ingest_media, inject_climax_stings, inject_music_breath_dropouts,
-    inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
-    match_shot_color_consistency, optimize_eyetrace_framing, parse_chapter_list,
-    plan_documentary_gaps, polish_subtitles, probe_clip_color_stats, probe_media,
-    probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
+    clean_dialogue_overlaps, clean_shot_boundaries, clean_speech_cuts, compare_media_shots,
+    detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
+    detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
+    director_master_finish, director_polish, director_review_pack, download_face_model,
+    download_whisper_model, duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords,
+    enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate, export_animated_preview,
+    export_documentary_bundle, export_multi_aspect, export_project_storyboard,
+    extract_viral_shorts, fix_title_framing, fix_vertical_safe_zones, generate_contact_sheet,
+    generate_project_proxies, heal_subtitle_hygiene, ingest_media, inject_climax_stings,
+    inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
+    match_broll_to_script, match_shot_color_consistency, optimize_eyetrace_framing,
+    parse_chapter_list, plan_documentary_gaps, polish_subtitles, probe_clip_color_stats,
+    probe_media, probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
     rebalance_genre_transitions, rebalance_subtitle_phrasing, remix_bgm_to_duration,
     render_project, render_project_thumbnail_poster_with_layout,
     render_thumbnail_poster_with_layout, reposition_overlays_for_subject,
@@ -2416,6 +2416,16 @@ fn call_tool(name: &str, args: &Value) -> Result<Value> {
         "timeline_fix_title_framing" => {
             let proj_path = Path::new(req_str(args, "project")?);
             let (report, _) = mutate_project(proj_path, |p| Ok(fix_title_framing(p)?))?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "audit_dialogue_overlaps" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let proj = load_project(proj_path)?;
+            Ok(serde_json::to_value(audit_dialogue_overlaps(&proj)?)?)
+        }
+        "timeline_clean_dialogue_overlaps" => {
+            let proj_path = Path::new(req_str(args, "project")?);
+            let (report, _) = mutate_project(proj_path, |p| Ok(clean_dialogue_overlaps(p)?))?;
             Ok(serde_json::to_value(report)?)
         }
         "timeline_apply_look" => {
@@ -4992,6 +5002,28 @@ fn tool_definitions() -> Value {
         json!({
             "name": "timeline_fix_title_framing",
             "description": "Idempotently switches clipped wide title-card Cover clips to BlurFill, clears crop keyframes, and softens handheld shake to SlowZoomIn so full typography stays legible.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "audit_dialogue_overlaps",
+            "description": "Read-only Pillar #16 audit detecting J-cut / L-cut boundaries where both adjacent clips carry active dynamic speech simultaneously.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": { "type": "string" }
+                },
+                "required": ["project"]
+            }
+        }),
+        json!({
+            "name": "timeline_clean_dialogue_overlaps",
+            "description": "Idempotently trims colliding J-cut / L-cut simultaneous speech overlaps down to the largest safe overlap (<=25ms active clash).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

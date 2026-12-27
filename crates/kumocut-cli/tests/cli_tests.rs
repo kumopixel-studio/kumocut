@@ -3282,3 +3282,105 @@ fn v2172_cli_audit_and_fix_title_framing() {
     assert_eq!(f2["clips_fixed"], 0, "{f2}");
     assert_eq!(f2["after_score_0_100"], 100, "{f2}");
 }
+
+#[test]
+fn v2176_cli_audit_and_clean_dialogue_overlaps() {
+    let dir = TempDir::new().unwrap();
+    let speech_a = dir.path().join("speech_a_cli_v2176.mp4");
+    let speech_b = dir.path().join("speech_b_cli_v2176.mp4");
+    let make_speech = |out: &std::path::Path, af: &str| {
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=0x26323e:s=320x180:r=24:d=4.0",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=700:sample_rate=48000:duration=4.0",
+                    "-af",
+                    af,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-shortest",
+                ])
+                .arg(out)
+                .status()
+                .expect("ffmpeg")
+                .success()
+        );
+    };
+    make_speech(
+        &speech_a,
+        "volume='if(between(t,0.4,1.2)+between(t,2.0,3.8),0.55,0.001)':eval=frame",
+    );
+    make_speech(
+        &speech_b,
+        "volume='if(between(t,0.8,2.2)+between(t,2.8,3.6),0.55,0.001)':eval=frame",
+    );
+
+    let proj_path = dir.path().join("v2176_cli.timeline.json");
+    let proj = proj_path.to_string_lossy().to_string();
+    run_cli_json(&[
+        "init",
+        &proj,
+        "--name",
+        "v2176_cli",
+        "--preset",
+        "short-drama-9x16",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &speech_a.to_string_lossy(),
+        "--in",
+        "0.2",
+        "--out",
+        "3.2",
+    ]);
+    run_cli_json(&[
+        "timeline",
+        "add-clip",
+        &proj,
+        "--source",
+        &speech_b.to_string_lossy(),
+        "--in",
+        "1.4",
+        "--out",
+        "3.8",
+    ]);
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&proj_path).unwrap()).unwrap();
+    raw["video_track"][1]["audio_lead_sec"] = serde_json::json!(0.40);
+    std::fs::write(&proj_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let bad = run_cli_json(&["audit", "dialogue-overlaps", &proj]);
+    assert_eq!(bad["j_cut_clashes"], 1, "{bad}");
+    assert_eq!(bad["overlap_score_0_100"], 80, "{bad}");
+
+    let c1 = run_cli_json(&["timeline", "clean-dialogue-overlaps", &proj]);
+    assert_eq!(c1["j_cuts_trimmed"], 1, "{c1}");
+    assert_eq!(c1["after_score_0_100"], 100, "{c1}");
+
+    let c2 = run_cli_json(&["timeline", "clean-dialogue-overlaps", &proj]);
+    assert_eq!(
+        c2["j_cuts_trimmed"].as_u64().unwrap() + c2["l_cuts_trimmed"].as_u64().unwrap(),
+        0,
+        "{c2}"
+    );
+}

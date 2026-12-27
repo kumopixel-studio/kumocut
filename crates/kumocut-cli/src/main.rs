@@ -30,28 +30,28 @@ use kumocut_render::{
     apply_smart_transitions_with_l_cut, apply_text_edits, apply_transcript_to_project, audit_audio,
     audit_audio_continuity, audit_audio_mix_balance, audit_baked_text_collisions,
     audit_blank_frames, audit_clip_framing, audit_color_consistency, audit_cut_continuity,
-    audit_documentary, audit_eyetrace_framing, audit_publish_readiness, audit_retention_pacing,
-    audit_shot_boundaries, audit_speech_cuts, audit_story_coherence, audit_subtitle_hygiene,
-    audit_subtitle_readability, audit_title_framing, audit_transition_harmony,
-    audit_visual_overlays, audit_visual_pacing, auto_balance_audio_mix, auto_cut_into_project,
-    auto_fix_quality_gate, auto_generate_chapters, auto_grade_project, auto_punch_in_project,
-    auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project, balance_live_ambience,
-    build_chapter_cards, build_cold_open_hook, build_editable_transcript,
+    audit_dialogue_overlaps, audit_documentary, audit_eyetrace_framing, audit_publish_readiness,
+    audit_retention_pacing, audit_shot_boundaries, audit_speech_cuts, audit_story_coherence,
+    audit_subtitle_hygiene, audit_subtitle_readability, audit_title_framing,
+    audit_transition_harmony, audit_visual_overlays, audit_visual_pacing, auto_balance_audio_mix,
+    auto_cut_into_project, auto_fix_quality_gate, auto_generate_chapters, auto_grade_project,
+    auto_punch_in_project, auto_reframe_project, auto_reframe_project_with_mode, auto_sfx_project,
+    balance_live_ambience, build_chapter_cards, build_cold_open_hook, build_editable_transcript,
     build_editable_transcript_from_subtitles, build_short_project_from_candidate,
     build_social_delivery_pack, clean_baked_text_windows, clean_blank_frames,
-    clean_shot_boundaries, clean_speech_cuts, compare_media_shots, detect_available_hw_encoders,
-    detect_faces_in_clip, detect_framing_bars, detect_media_baked_text, detect_scene_cuts,
-    detect_silence_gaps, director_auto_edit, director_master_finish, director_polish,
-    director_review_pack, download_face_model, download_whisper_model,
-    duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords, enhance_speech_file,
-    ensure_ffmpeg, evaluate_quality_gate, export_animated_preview, export_documentary_bundle,
-    export_multi_aspect, export_project_storyboard, extract_viral_shorts, fix_title_framing,
-    fix_vertical_safe_zones, generate_contact_sheet, generate_project_proxies,
-    heal_subtitle_hygiene, ingest_media, inject_climax_stings, inject_music_breath_dropouts,
-    inject_pattern_interrupts, inject_riser_impact_combos, match_broll_to_script,
-    match_shot_color_consistency, optimize_eyetrace_framing, parse_chapter_list,
-    plan_documentary_gaps, polish_subtitles, probe_clip_color_stats, probe_media,
-    probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
+    clean_dialogue_overlaps, clean_shot_boundaries, clean_speech_cuts, compare_media_shots,
+    detect_available_hw_encoders, detect_faces_in_clip, detect_framing_bars,
+    detect_media_baked_text, detect_scene_cuts, detect_silence_gaps, director_auto_edit,
+    director_master_finish, director_polish, director_review_pack, download_face_model,
+    download_whisper_model, duck_clip_ambience_for_voiceover, emphasize_subtitle_keywords,
+    enhance_speech_file, ensure_ffmpeg, evaluate_quality_gate, export_animated_preview,
+    export_documentary_bundle, export_multi_aspect, export_project_storyboard,
+    extract_viral_shorts, fix_title_framing, fix_vertical_safe_zones, generate_contact_sheet,
+    generate_project_proxies, heal_subtitle_hygiene, ingest_media, inject_climax_stings,
+    inject_music_breath_dropouts, inject_pattern_interrupts, inject_riser_impact_combos,
+    match_broll_to_script, match_shot_color_consistency, optimize_eyetrace_framing,
+    parse_chapter_list, plan_documentary_gaps, polish_subtitles, probe_clip_color_stats,
+    probe_media, probe_media_visual_profile, probe_provider_account, probe_subject_trajectory,
     rebalance_genre_transitions, rebalance_subtitle_phrasing, remix_bgm_to_duration,
     render_project, render_project_thumbnail_poster_with_layout,
     render_thumbnail_poster_with_layout, reposition_overlays_for_subject,
@@ -1196,6 +1196,10 @@ enum TimelineCommands {
     },
     /// Preserve wide horizontal landscape title/credit cards on portrait canvases by upgrading clipped Cover clips to BlurFill.
     FixTitleFraming {
+        project: PathBuf,
+    },
+    /// Trim colliding J-cut / L-cut simultaneous active dialogue overlaps cleanly.
+    CleanDialogueOverlaps {
         project: PathBuf,
     },
     /// Add a synchronized 2-panel split-screen overlay pair (side-by-side or top-bottom) with optional CompareLabel.
@@ -2372,6 +2376,8 @@ enum AuditCommands {
     SpeechCuts { project: PathBuf },
     /// Audit wide horizontal landscape title/credit cards clipped by Cover crop on narrower canvases.
     TitleFraming { project: PathBuf },
+    /// Audit J-cut / L-cut boundaries where both adjacent clips carry active dynamic speech simultaneously.
+    DialogueOverlaps { project: PathBuf },
 }
 
 fn emit<T: serde::Serialize>(json_mode: bool, value: &T, human: &str) -> Result<()> {
@@ -4344,6 +4350,20 @@ fn handle_timeline_meta(json_mode: bool, action: TimelineCommands) -> Result<()>
                 ),
             )
         }
+        TimelineCommands::CleanDialogueOverlaps { project } => {
+            let (report, _) = mutate_and_save(&project, |p| Ok(clean_dialogue_overlaps(p)?))?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Dialogue overlaps cleaned: {} -> {} | j={} l={}",
+                    report.before_score_0_100,
+                    report.after_score_0_100,
+                    report.j_cuts_trimmed,
+                    report.l_cuts_trimmed
+                ),
+            )
+        }
         TimelineCommands::AddSplitScreen {
             project,
             left_source,
@@ -5920,6 +5940,18 @@ fn handle_audit(json_mode: bool, action: AuditCommands) -> Result<()> {
                 &format!(
                     "Title framing audit: score={}/100 clipped={}",
                     report.title_framing_score_0_100, report.clipped_title_count
+                ),
+            )
+        }
+        AuditCommands::DialogueOverlaps { project } => {
+            let proj = load_project(&project)?;
+            let report = audit_dialogue_overlaps(&proj)?;
+            emit(
+                json_mode,
+                &report,
+                &format!(
+                    "Dialogue overlaps audit: score={}/100 j={} l={}",
+                    report.overlap_score_0_100, report.j_cut_clashes, report.l_cut_clashes
                 ),
             )
         }

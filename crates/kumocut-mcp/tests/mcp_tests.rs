@@ -154,9 +154,11 @@ fn mcp_initialize_list_and_tool_roundtrip() {
     assert_eq!(lines.len(), 4);
     assert_eq!(lines[0]["result"]["serverInfo"]["name"], "kumocut");
     let tools = lines[1]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 164);
+    assert_eq!(tools.len(), 166);
 
     let tool_names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert!(tool_names.contains(&"audit_dialogue_overlaps"));
+    assert!(tool_names.contains(&"timeline_clean_dialogue_overlaps"));
     assert!(tool_names.contains(&"audit_title_framing"));
     assert!(tool_names.contains(&"timeline_fix_title_framing"));
     assert!(tool_names.contains(&"audit_speech_cuts"));
@@ -2354,4 +2356,89 @@ fn v2172_mcp_audit_and_fix_title_framing() {
     let f2 = parse_tool_payload(&resps[4]);
     assert_eq!(f2["clips_fixed"], 0, "{f2}");
     assert_eq!(f2["after_score_0_100"], 100, "{f2}");
+}
+
+#[test]
+fn v2176_mcp_audit_and_clean_dialogue_overlaps() {
+    let dir = TempDir::new().unwrap();
+    let speech_a = dir.path().join("speech_a_mcp_v2176.mp4");
+    let speech_b = dir.path().join("speech_b_mcp_v2176.mp4");
+    let make_speech = |out: &std::path::Path, af: &str| {
+        assert!(
+            std::process::Command::new("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=0x26323e:s=320x180:r=24:d=4.0",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=frequency=700:sample_rate=48000:duration=4.0",
+                    "-af",
+                    af,
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "ultrafast",
+                    "-pix_fmt",
+                    "yuv420p",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-shortest",
+                ])
+                .arg(out)
+                .status()
+                .expect("ffmpeg")
+                .success()
+        );
+    };
+    make_speech(
+        &speech_a,
+        "volume='if(between(t,0.4,1.2)+between(t,2.0,3.8),0.55,0.001)':eval=frame",
+    );
+    make_speech(
+        &speech_b,
+        "volume='if(between(t,0.8,2.2)+between(t,2.8,3.6),0.55,0.001)':eval=frame",
+    );
+
+    let project_path = dir.path().join("v2176.timeline.json");
+    let proj = project_path.to_string_lossy().to_string();
+    let init = [
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"project_init","arguments":{"project":proj,"name":"v2176","preset":"short-drama-9x16"}}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":speech_a.to_string_lossy(),"in_sec":0.2,"out_sec":3.2}}}),
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"timeline_add_clip","arguments":{"project":proj,"source":speech_b.to_string_lossy(),"in_sec":1.4,"out_sec":3.8}}}),
+    ];
+    let ir = call_mcp(&init);
+    for r in &ir {
+        parse_tool_payload(r);
+    }
+    let mut raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&project_path).unwrap()).unwrap();
+    raw["video_track"][1]["audio_lead_sec"] = serde_json::json!(0.40);
+    std::fs::write(&project_path, serde_json::to_string_pretty(&raw).unwrap()).unwrap();
+
+    let reqs = [
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"audit_dialogue_overlaps","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"timeline_clean_dialogue_overlaps","arguments":{"project":proj}}}),
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"timeline_clean_dialogue_overlaps","arguments":{"project":proj}}}),
+    ];
+    let resps = call_mcp(&reqs);
+    let bad = parse_tool_payload(&resps[0]);
+    assert_eq!(bad["j_cut_clashes"], 1, "{bad}");
+    assert_eq!(bad["overlap_score_0_100"], 80, "{bad}");
+    let c1 = parse_tool_payload(&resps[1]);
+    assert_eq!(c1["j_cuts_trimmed"], 1, "{c1}");
+    assert_eq!(c1["after_score_0_100"], 100, "{c1}");
+    let c2 = parse_tool_payload(&resps[2]);
+    assert_eq!(
+        c2["j_cuts_trimmed"].as_u64().unwrap() + c2["l_cuts_trimmed"].as_u64().unwrap(),
+        0,
+        "{c2}"
+    );
 }
