@@ -12689,3 +12689,237 @@ fn v2166_speech_cuts_audit_clean_non_face_saliency_and_mixed_baked() {
         assert!(line.chars().count() <= 14, "line too long: {wrapped:?}");
     }
 }
+
+#[test]
+fn v2171_title_framing_audit_fix_compound_wrap_and_sky_guard() {
+    use kumocut_render::{
+        audit_title_framing, fix_title_framing, heal_subtitle_hygiene, resolve_whisper_model_path,
+        select_best_clip_segment,
+    };
+    use kumocut_timeline::{ClipMotion, SubtitlePosition, SubtitleSource, SubtitleStyle};
+
+    let dir = TempDir::new().unwrap();
+    let title_mp4 = dir.path().join("wide_title_card.mp4");
+    let mullion_mp4 = dir.path().join("vertical_mullions.mp4");
+    let dashcam_mp4 = dir.path().join("dashcam_sky_to_rocket.mp4");
+
+    // 1. 1280x720 wide horizontal title card (isolated white glyph-like strokes spanning x=140..1140)
+    let mut drawboxes = String::new();
+    for k in 0..42 {
+        let x = 140 + k * 24;
+        if !drawboxes.is_empty() {
+            drawboxes.push(',');
+        }
+        let h = if k % 3 == 0 { 48 } else { 36 };
+        let y = 340 + (48 - h) / 2;
+        drawboxes.push_str(&format!(
+            "drawbox=x={x}:y={y}:w=8:h={h}:color=white@0.98:t=fill"
+        ));
+    }
+    let st = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x161b24:s=1280x720:r=24:d=2.0",
+            "-vf",
+            &drawboxes,
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            &title_mp4.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    // 2. 1280x720 vertical-mullion control (continuous full-height stripes top to bottom)
+    let mut stripes = String::new();
+    for k in 0..18 {
+        let x = 120 + k * 60;
+        if !stripes.is_empty() {
+            stripes.push(',');
+        }
+        stripes.push_str(&format!(
+            "drawbox=x={x}:y=0:w=8:h=720:color=white@0.92:t=fill"
+        ));
+    }
+    let st2 = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x161b24:s=1280x720:r=24:d=2.0",
+            "-vf",
+            &stripes,
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            &mullion_mp4.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(st2.success());
+
+    let mut proj = TimelineProject::new_with_preset("v2171_tf", ProjectPreset::ShortDrama9x16);
+    proj.add_video_clip(
+        mullion_mp4.to_string_lossy().to_string(),
+        0.0,
+        2.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.add_video_clip(
+        title_mp4.to_string_lossy().to_string(),
+        0.0,
+        2.0,
+        0.0,
+        true,
+        FitMode::Cover,
+    )
+    .unwrap();
+    proj.video_track[1].motion = ClipMotion::Handheld;
+
+    let before = audit_title_framing(&proj).unwrap();
+    assert_eq!(before.clipped_title_count, 1, "{before:?}");
+    assert_eq!(before.title_framing_score_0_100, 80, "{before:?}");
+    assert_eq!(before.issues[0].clip_id, proj.video_track[1].id);
+
+    let fixed = fix_title_framing(&mut proj).unwrap();
+    assert_eq!(fixed.clips_fixed, 1, "{fixed:?}");
+    assert_eq!(fixed.before_score_0_100, 80);
+    assert_eq!(fixed.after_score_0_100, 100);
+    assert_eq!(proj.video_track[0].fit_mode, FitMode::Cover);
+    assert_eq!(proj.video_track[1].fit_mode, FitMode::BlurFill);
+    assert_eq!(proj.video_track[1].crop_x, 0.0);
+    assert_eq!(proj.video_track[1].motion, ClipMotion::SlowZoomIn);
+
+    // Idempotent second call
+    let fixed2 = fix_title_framing(&mut proj).unwrap();
+    assert_eq!(fixed2.clips_fixed, 0, "{fixed2:?}");
+    assert_eq!(fixed2.after_score_0_100, 100);
+
+    // 3. Compound-noun-aware portrait 2-line wrap preserves "服务器成本" and "**4%**"
+    let mut wproj = TimelineProject::new_with_preset("v2171_wrap", ProjectPreset::ShortDrama9x16);
+    wproj
+        .add_video_clip(
+            title_mp4.to_string_lossy().to_string(),
+            0.0,
+            2.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    wproj
+        .add_subtitle(
+            0.0,
+            2.0,
+            "所以我把服务器成本直接压低了**4%**".to_string(),
+            SubtitleStyle::Punch,
+            SubtitlePosition::Bottom,
+        )
+        .unwrap();
+    wproj.subtitle_track[0].source = SubtitleSource::LiveDialogue;
+    let _ = heal_subtitle_hygiene(&mut wproj).unwrap();
+    assert_eq!(
+        wproj.subtitle_track[0].text,
+        "所以我把服务器成本\n直接压低了**4%**"
+    );
+
+    // 4. Empty sky+road highlight penalty favors rich subject window
+    let sky_seg = dir.path().join("seg_sky.mp4");
+    let hero_seg = dir.path().join("seg_hero.mp4");
+    let s1 = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x4484d4:s=640x360:r=24:d=3.0",
+            "-vf",
+            "drawbox=x=0:y=216:w=640:h=144:color=0x8a8c8e:t=fill",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            &sky_seg.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(s1.success());
+    let s2 = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x4484d4:s=640x360:r=24:d=3.0",
+            "-vf",
+            "drawbox=x=0:y=216:w=640:h=144:color=0x8a8c8e:t=fill,drawbox=x=240:y=40:w=160:h=290:color=0xe86a24:t=fill,drawbox=x=265:y=65:w=110:h=240:color=0xf5f5f8:t=fill,drawbox=x=295:y=95:w=50:h=180:color=0x22262e:t=fill",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            &hero_seg.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(s2.success());
+    let list_txt = dir.path().join("concat.txt");
+    std::fs::write(
+        &list_txt,
+        format!(
+            "file '{}'\nfile '{}'\n",
+            sky_seg.to_string_lossy().replace('\\', "/"),
+            hero_seg.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let s3 = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            &list_txt.to_string_lossy(),
+            "-c",
+            "copy",
+            &dashcam_mp4.to_string_lossy(),
+        ])
+        .status()
+        .unwrap();
+    assert!(s3.success());
+    let hl = select_best_clip_segment(&dashcam_mp4, 1.5, 4, false).unwrap();
+    assert!(
+        hl.best.start_sec >= 2.5,
+        "expected hero segment (>=2.5s), got {:?}",
+        hl.best
+    );
+
+    // 5. Whisper auto-resolver returns a ggml-*.bin path cleanly
+    let mp = resolve_whisper_model_path("auto");
+    let fname = mp.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    assert!(
+        fname.starts_with("ggml-") && fname.ends_with(".bin"),
+        "unexpected model path: {mp:?}"
+    );
+}

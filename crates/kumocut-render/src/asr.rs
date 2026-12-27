@@ -1158,6 +1158,27 @@ pub fn whisper_model_path(model_name: &str) -> PathBuf {
     default_whisper_model_dir().join(format!("ggml-{clean}.bin"))
 }
 
+/// Resolves an explicit model name/path or `"auto"` to the highest-quality cached GGML model
+/// (`large-v3-turbo` → `medium` → `small` → `base` → `tiny`), defaulting to `base`.
+pub fn resolve_whisper_model_path(model_name: &str) -> PathBuf {
+    let trimmed = model_name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        for candidate in ["large-v3-turbo", "medium", "small", "base", "tiny"] {
+            let p = whisper_model_path(candidate);
+            if p.is_file() {
+                return p;
+            }
+        }
+        return whisper_model_path("base");
+    }
+    let explicit = PathBuf::from(trimmed);
+    if explicit.is_file() {
+        explicit
+    } else {
+        whisper_model_path(trimmed)
+    }
+}
+
 /// Downloads a whisper.cpp GGML model (`tiny`, `base`, `small`, `medium`) using pure-Rust TLS.
 pub fn download_whisper_model(
     model_name: &str,

@@ -6161,6 +6161,14 @@ pub fn upgrade_closing_hero_shot(
 
     let (old_intr, old_energy, old_score, old_motion) =
         score_probe(Path::new(&old_source), old_in, old_out);
+    let old_empty_sky_road = crate::storyboard::extract_scaled_rgba_frame(
+        Path::new(&old_source),
+        (old_in + old_out) * 0.5,
+        160,
+        90,
+    )
+    .map(|rgba| crate::highlight::is_empty_sky_road_pixels(&rgba, 160, 90, 4))
+    .unwrap_or(false);
 
     let mut prev_energies = Vec::new();
     let mut prev_scores = Vec::new();
@@ -6194,7 +6202,7 @@ pub fn upgrade_closing_hero_shot(
             && avg_prev_energy > 1.0
             && old_energy < avg_prev_energy * 0.62);
     let marked = project.markers.iter().any(|m| m.author == "closing-hero");
-    if marked && !old_intr && !weak_energy {
+    if marked && !old_intr && !weak_energy && !old_empty_sky_road {
         let fade_out_added = ensure_closing_fade_out(project);
         return Ok(ClosingHeroShotReport {
             upgraded: false,
@@ -6224,6 +6232,7 @@ pub fn upgrade_closing_hero_shot(
     let static_tail =
         project.video_track.len() >= 2 && old_motion < static_thr && avg_prev_motion >= 6.0;
     let needs_upgrade = old_intr
+        || old_empty_sky_road
         || weak_energy
         || old_score < 16.0
         || static_tail
@@ -6352,7 +6361,17 @@ pub fn upgrade_closing_hero_shot(
             } else {
                 0.0
             };
-            let rank = raw_sc + asc_bonus;
+            let cand_sky_pen =
+                crate::storyboard::extract_scaled_rgba_frame(sp, (cs + ce) * 0.5, 160, 90)
+                    .map(|rgba| {
+                        if crate::highlight::is_empty_sky_road_pixels(&rgba, 160, 90, 4) {
+                            18.0
+                        } else {
+                            0.0
+                        }
+                    })
+                    .unwrap_or(0.0);
+            let rank = raw_sc + asc_bonus - cand_sky_pen;
             let replace = match &best {
                 None => true,
                 Some((_, _, best_energy, best_rank, best_intr, best_motion)) => {
@@ -6397,7 +6416,7 @@ pub fn upgrade_closing_hero_shot(
     let lifts_static = old_motion < static_thr && best_motion >= 4.0;
     let beats_score = best_rank > old_score + 4.0;
     let lifts_energy = weak_energy && (best_energy >= 24.0 || best_energy > old_energy + 4.0);
-    if !clears_intr && !lifts_static && !beats_score && !lifts_energy {
+    if !clears_intr && !old_empty_sky_road && !lifts_static && !beats_score && !lifts_energy {
         let fade_out_added = ensure_closing_fade_out(project);
         return Ok(ClosingHeroShotReport {
             upgraded: false,
@@ -7755,6 +7774,145 @@ pub fn heal_subtitle_hygiene(
 }
 
 fn balance_wrap_subtitle_line(text: &str, max_units: f64) -> Option<String> {
+    const PROTECTED_COMPOUNDS: &[&str] = &[
+        "服务器成本",
+        "服务器",
+        "成本",
+        "直接",
+        "压低",
+        "各条线",
+        "条线",
+        "上个月底",
+        "上个月",
+        "月底",
+        "助理",
+        "清单",
+        "交接",
+        "报告",
+        "公司",
+        "上市",
+        "项目",
+        "时间",
+        "世界",
+        "问题",
+        "工作",
+        "系统",
+        "数据",
+        "视频",
+        "剪辑",
+        "画面",
+        "镜头",
+        "声音",
+        "字幕",
+        "音乐",
+        "节奏",
+        "故事",
+        "情绪",
+        "结构",
+        "方法",
+        "方案",
+        "结果",
+        "原因",
+        "影响",
+        "机会",
+        "选择",
+        "决定",
+        "发现",
+        "开始",
+        "结束",
+        "现在",
+        "已经",
+        "正在",
+        "可以",
+        "应该",
+        "需要",
+        "必须",
+        "知道",
+        "觉得",
+        "认为",
+        "希望",
+        "火箭",
+        "发射场",
+        "发射",
+        "海岸线",
+        "山手线",
+        "纪录片",
+        "短剧",
+        "播客",
+        "人工智能",
+        "机器人",
+        "未来",
+        "科技",
+        "人类",
+        "大家",
+        "我们",
+        "你们",
+        "他们",
+        "自己",
+        "所有",
+        "一切",
+        "什么",
+        "为什么",
+        "怎么",
+        "哪里",
+        "这样",
+        "那样",
+        "但是",
+        "不过",
+        "因为",
+        "所以",
+        "如果",
+        "虽然",
+        "而且",
+        "或者",
+        "以及",
+        "关于",
+        "通过",
+        "进行",
+        "完成",
+        "实现",
+        "提升",
+        "降低",
+        "优化",
+        "测试",
+        "检查",
+        "准备",
+        "离开",
+        "回来",
+        "过去",
+        "以后",
+        "之前",
+        "之后",
+        "这里",
+        "那里",
+        "今天",
+        "明天",
+        "昨天",
+        "老板",
+        "同事",
+        "朋友",
+        "家人",
+        "客户",
+        "用户",
+        "产品",
+        "团队",
+        "部门",
+        "领导",
+        "经理",
+        "总监",
+        "周总",
+        "陈哥",
+        "成哥",
+        "邮件",
+        "抄送",
+        "急事",
+        "人效",
+    ];
+    const PHRASE_STARTERS: &[&str] = &[
+        "直接", "正在", "已经", "开始", "立刻", "马上", "突然", "但是", "不过", "而且", "所以",
+        "因为", "如果", "然后", "接着", "最后", "其实", "还是", "只是", "并且",
+    ];
+
     let orig_max = text
         .replace("**", "")
         .split('\n')
@@ -7766,6 +7924,21 @@ fn balance_wrap_subtitle_line(text: &str, max_units: f64) -> Option<String> {
     let flat = text.replace('\n', " ");
     let flat = flat.trim();
     let bytes = flat.as_bytes();
+
+    // Collect protected byte intervals strictly forbidding mid-word splits.
+    let mut protected_spans: Vec<(usize, usize)> = Vec::new();
+    for term in PROTECTED_COMPOUNDS {
+        let mut search_from = 0_usize;
+        while let Some(rel) = flat[search_from..].find(term) {
+            let s = search_from + rel;
+            let e = s + term.len();
+            protected_spans.push((s, e));
+            search_from = s + term.chars().next().map(char::len_utf8).unwrap_or(1);
+        }
+    }
+
+    let is_ascii_token = |c: char| c.is_ascii_alphanumeric() || matches!(c, '%' | '.');
+
     let mut in_bold = false;
     let mut i = 0_usize;
     let mut best: Option<(usize, f64, f64)> = None; // (split_idx, adjusted_cost, true_max)
@@ -7803,7 +7976,58 @@ fn balance_wrap_subtitle_line(text: &str, max_units: f64) -> Option<String> {
                 } else {
                     0.0
                 };
-                let adj = true_max - punct_bonus + (lu - ru).abs() * 0.05;
+                let inside_compound = protected_spans
+                    .iter()
+                    .any(|&(s, e)| next_i > s && next_i < e);
+                let next_ch = flat[next_i..].chars().next();
+                let inside_ascii = is_ascii_token(ch) && next_ch.is_some_and(is_ascii_token);
+                let compound_penalty = if inside_compound { 1.8 } else { 0.0 };
+                let ascii_penalty = if inside_ascii { 4.0 } else { 0.0 };
+                let phrase_bonus = if !inside_compound
+                    && (matches!(
+                        ch,
+                        '的' | '了'
+                            | '着'
+                            | '过'
+                            | '把'
+                            | '被'
+                            | '给'
+                            | '让'
+                            | '向'
+                            | '从'
+                            | '在'
+                            | '到'
+                            | '对'
+                            | '与'
+                            | '和'
+                            | '跟'
+                            | '或'
+                            | '找'
+                            | '去'
+                            | '来'
+                            | '看'
+                            | '说'
+                            | '问'
+                            | '想'
+                            | '做'
+                            | '用'
+                            | '得'
+                            | '地'
+                    ) || PHRASE_STARTERS.iter().any(|p| right.starts_with(p)))
+                {
+                    0.45
+                } else {
+                    0.0
+                };
+                let overflow_penalty = if true_max > max_units {
+                    (true_max - max_units) * 3.0
+                } else {
+                    0.0
+                };
+                let adj = true_max + overflow_penalty + compound_penalty + ascii_penalty
+                    - punct_bonus
+                    - phrase_bonus
+                    + (lu - ru).abs() * 0.05;
                 if best.is_none_or(|(_, ba, _)| adj < ba) {
                     best = Some((next_i, adj, true_max));
                 }
@@ -8315,6 +8539,81 @@ pub fn clean_speech_cuts(
         tails_cleaned,
         outro_cleaned,
         before_score_0_100: before.speech_cut_score_0_100,
+        after_score_0_100,
+        items,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TitleFramingFixItem {
+    pub clip_id: String,
+    pub old_fit_mode: String,
+    pub new_fit_mode: String,
+    pub title_span_x: [f32; 2],
+    pub clipped_ratio: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TitleFramingFixReport {
+    pub clips_scanned: usize,
+    pub clips_fixed: usize,
+    pub before_score_0_100: u32,
+    pub after_score_0_100: u32,
+    pub items: Vec<TitleFramingFixItem>,
+}
+
+/// Idempotently preserves wide horizontal landscape title/credit cards on narrower canvases
+/// by upgrading clipped `Cover` clips to `BlurFill`, clearing crop keyframes, and softening
+/// handheld shake to gentle `SlowZoomIn`.
+pub fn fix_title_framing(
+    project: &mut TimelineProject,
+) -> Result<TitleFramingFixReport, RenderError> {
+    let before = crate::audit::audit_title_framing(project)?;
+    let mut clips_fixed = 0_usize;
+    let mut items = Vec::new();
+
+    for issue in &before.issues {
+        if issue.code != "wide_title_clipped" {
+            continue;
+        }
+        let Some(clip) = project
+            .video_track
+            .iter_mut()
+            .find(|c| c.id == issue.clip_id)
+        else {
+            continue;
+        };
+        if clip.fit_mode == FitMode::BlurFill {
+            continue;
+        }
+        let old_fit = format!("{:?}", clip.fit_mode).to_ascii_lowercase();
+        clip.fit_mode = FitMode::BlurFill;
+        clip.keyframes.retain(|k| {
+            !matches!(
+                k.property,
+                KeyframeProperty::CropX | KeyframeProperty::CropY
+            )
+        });
+        clip.crop_x = 0.0;
+        clip.crop_y = 0.0;
+        if clip.motion == ClipMotion::Handheld {
+            clip.motion = ClipMotion::SlowZoomIn;
+        }
+        clips_fixed += 1;
+        items.push(TitleFramingFixItem {
+            clip_id: clip.id.clone(),
+            old_fit_mode: old_fit,
+            new_fit_mode: "blur_fill".to_string(),
+            title_span_x: [issue.title_left_x, issue.title_right_x],
+            clipped_ratio: issue.clipped_ratio,
+        });
+    }
+
+    let after_score_0_100 = crate::audit::audit_title_framing(project)?.title_framing_score_0_100;
+    Ok(TitleFramingFixReport {
+        clips_scanned: before.clips_checked,
+        clips_fixed,
+        before_score_0_100: before.title_framing_score_0_100,
         after_score_0_100,
         items,
     })

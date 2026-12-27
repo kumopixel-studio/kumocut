@@ -4364,3 +4364,326 @@ pub fn audit_speech_cuts(project: &TimelineProject) -> Result<SpeechCutAuditRepo
         suggestions,
     })
 }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TitleFramingIssue {
+    pub clip_id: String,
+    pub code: String,
+    pub time_sec: f64,
+    pub title_left_x: f32,
+    pub title_right_x: f32,
+    pub visible_left_x: f32,
+    pub visible_right_x: f32,
+    pub clipped_ratio: f32,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TitleFramingAuditReport {
+    pub clips_checked: usize,
+    pub clipped_title_count: usize,
+    pub title_framing_score_0_100: u32,
+    pub issues: Vec<TitleFramingIssue>,
+    pub suggestions: Vec<String>,
+}
+
+/// Detects wide horizontal typography/title-card bands whose glyphs extend far across the frame
+/// while remaining vertically isolated from surrounding rows (rejecting window mullions, blinds,
+/// and dense foliage). Returns normalized `(left_x, right_x)` when found.
+pub(crate) fn detect_wide_horizontal_title_span(rgba: &[u8], w: u32, h: u32) -> Option<(f32, f32)> {
+    let wu = w as usize;
+    let hu = h as usize;
+    if wu < 64 || hu < 48 || rgba.len() < wu * hu * 4 {
+        return None;
+    }
+
+    let y_lo = (hu * 18) / 100;
+    let y_hi = (hu * 76) / 100;
+    if y_hi <= y_lo + 8 {
+        return None;
+    }
+
+    let px_at = |x: usize, y: usize| -> (u8, u8, u8, f32) {
+        let o = (y * wu + x) * 4;
+        let r = rgba[o];
+        let g = rgba[o + 1];
+        let b = rgba[o + 2];
+        let luma = 0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32;
+        (r, g, b, luma)
+    };
+
+    const COLS: usize = 16;
+    let mut best_span: Option<(f32, f32)> = None;
+    let mut best_width = 0.0_f32;
+
+    for bright_mode in [true, false] {
+        let is_ink = |r: u8, g: u8, b: u8, luma: f32| -> bool {
+            if bright_mode {
+                luma >= 185.0 || r.max(g).max(b) >= 195
+            } else {
+                luma <= 65.0
+            }
+        };
+
+        let mut row_strokes = vec![0_u32; hu];
+        let mut row_col_mask = vec![0_u16; hu];
+        let mut row_col_hits = vec![[0_u16; COLS]; hu];
+
+        let scan_start = y_lo.saturating_sub(16);
+        let scan_end = (y_hi + 16).min(hu);
+        for y in scan_start..scan_end {
+            let mut x = 2_usize;
+            let x_lim = wu.saturating_sub(2);
+            while x < x_lim {
+                let (r, g, b, luma) = px_at(x, y);
+                if !is_ink(r, g, b, luma) {
+                    x += 1;
+                    continue;
+                }
+                let rx0 = x;
+                let mut peak_luma = luma;
+                x += 1;
+                while x < x_lim {
+                    let (nr, ng, nb, nl) = px_at(x, y);
+                    if !is_ink(nr, ng, nb, nl) {
+                        break;
+                    }
+                    if (bright_mode && nl > peak_luma) || (!bright_mode && nl < peak_luma) {
+                        peak_luma = nl;
+                    }
+                    x += 1;
+                }
+                let rx1 = x;
+                let rw = rx1 - rx0;
+                if (1..=6).contains(&rw) && rx0 >= 2 && rx1 + 2 <= wu {
+                    let left_ext = if bright_mode {
+                        px_at(rx0 - 1, y).3.min(px_at(rx0 - 2, y).3)
+                    } else {
+                        px_at(rx0 - 1, y).3.max(px_at(rx0 - 2, y).3)
+                    };
+                    let right_ext = if bright_mode {
+                        px_at(rx1, y).3.min(px_at(rx1 + 1, y).3)
+                    } else {
+                        px_at(rx1, y).3.max(px_at(rx1 + 1, y).3)
+                    };
+                    let edge_ok = if bright_mode {
+                        peak_luma - left_ext >= 55.0 && peak_luma - right_ext >= 55.0
+                    } else {
+                        left_ext - peak_luma >= 55.0 && right_ext - peak_luma >= 55.0
+                    };
+                    if edge_ok {
+                        let mid_x = (rx0 + rx1) / 2;
+                        let col = (mid_x * COLS / wu).min(COLS - 1);
+                        row_strokes[y] += 1;
+                        row_col_mask[y] |= 1_u16 << col;
+                        row_col_hits[y][col] = row_col_hits[y][col].saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        // Group vertical text bands allowing a 1-row gap.
+        let mut y = y_lo;
+        while y < y_hi {
+            if row_strokes[y] < 4 || row_col_mask[y].count_ones() < 3 {
+                y += 1;
+                continue;
+            }
+            let by0 = y;
+            let mut by1 = y;
+            let mut gap = 0_usize;
+            y += 1;
+            while y < y_hi {
+                if row_strokes[y] >= 4 && row_col_mask[y].count_ones() >= 3 {
+                    by1 = y;
+                    gap = 0;
+                } else {
+                    gap += 1;
+                    if gap > 1 {
+                        break;
+                    }
+                }
+                y += 1;
+            }
+
+            let band_h = by1 - by0 + 1;
+            if !(6..=44).contains(&band_h) {
+                continue;
+            }
+
+            let active_thr = ((band_h / 4) as u16).max(3);
+            let mut col_hits = [0_u16; COLS];
+            for row_hits in &row_col_hits[by0..=by1] {
+                for (c, &v) in row_hits.iter().enumerate() {
+                    col_hits[c] = col_hits[c].saturating_add(v);
+                }
+            }
+
+            let up0 = by0.saturating_sub(14);
+            let up1 = by0.saturating_sub(2);
+            let dn0 = (by1 + 2).min(hu);
+            let dn1 = (by1 + 14).min(hu);
+
+            let mut active_cols = Vec::new();
+            let mut quiet_cols = Vec::new();
+            for (c, &bh) in col_hits.iter().enumerate() {
+                if bh < active_thr {
+                    continue;
+                }
+                active_cols.push(c);
+                let up_hits: u16 = if up1 > up0 {
+                    row_col_hits[up0..up1].iter().map(|r| r[c]).sum()
+                } else {
+                    0
+                };
+                let dn_hits: u16 = if dn1 > dn0 {
+                    row_col_hits[dn0..dn1].iter().map(|r| r[c]).sum()
+                } else {
+                    0
+                };
+                if up_hits <= 2 && dn_hits <= 2 {
+                    quiet_cols.push(c);
+                }
+            }
+
+            if active_cols.is_empty() || quiet_cols.len() < 4 {
+                continue;
+            }
+            if (quiet_cols.len() as f32) / (active_cols.len() as f32) < 0.65 {
+                continue;
+            }
+            let min_c = quiet_cols[0];
+            let max_c = quiet_cols[quiet_cols.len() - 1];
+            let q_left = min_c as f32 / COLS as f32;
+            let q_right = (max_c + 1) as f32 / COLS as f32;
+            let width = q_right - q_left;
+            if width >= 0.35 && width > best_width {
+                best_width = width;
+                best_span = Some((q_left, q_right));
+            }
+        }
+    }
+
+    best_span
+}
+
+/// Pure read-only title-card framing audit (Pillar #15): detects wide horizontal landscape
+/// title/credit cards whose typography gets sliced off by `FitMode::Cover` on narrower canvases.
+pub fn audit_title_framing(
+    project: &TimelineProject,
+) -> Result<TitleFramingAuditReport, RenderError> {
+    let insp = project.inspect().video_clips;
+    let can_ar = (project.canvas.width.max(1) as f32) / (project.canvas.height.max(1) as f32);
+    let has_yunet = crate::face::default_face_model_path().exists();
+
+    let mut clips_checked = 0_usize;
+    let mut clipped_title_count = 0_usize;
+    let mut issues = Vec::new();
+    let mut suggestions = Vec::new();
+
+    for (idx, clip) in project.video_track.iter().enumerate() {
+        let path = Path::new(&clip.source);
+        if clip.fit_mode != FitMode::Cover || !path.exists() {
+            continue;
+        }
+        let is_still = crate::render::is_still_image_path(&clip.source);
+        let Ok(info) = probe_media(path) else {
+            continue;
+        };
+        let (Some(w), Some(h)) = (info.width, info.height) else {
+            continue;
+        };
+        let src_ar = (w.max(1) as f32) / (h.max(1) as f32);
+        if src_ar <= can_ar + 0.25 {
+            continue;
+        }
+        clips_checked += 1;
+
+        // Skip medium/close-up talking heads (prominent faces are not graphic title cards).
+        if !is_still
+            && has_yunet
+            && crate::face::detect_faces_in_clip(path, clip.in_sec, clip.out_sec, 1.0, None)
+                .map(|frames| {
+                    frames.iter().any(|fr| {
+                        fr.faces
+                            .iter()
+                            .any(|f| f.score >= 0.75 && (f.bbox_norm[3] - f.bbox_norm[1]) >= 0.18)
+                    })
+                })
+                .unwrap_or(false)
+        {
+            continue;
+        }
+
+        let dur = (clip.out_sec - clip.in_sec).max(0.1);
+        let samples: Vec<f64> = if is_still {
+            vec![0.0]
+        } else {
+            [0.20_f64, 0.45, 0.70]
+                .into_iter()
+                .map(|f| {
+                    (clip.in_sec + dur * f)
+                        .clamp(clip.in_sec, (clip.out_sec - 0.05).max(clip.in_sec))
+                })
+                .collect()
+        };
+
+        let ts = insp.get(idx).map(|c| c.timeline_start_sec).unwrap_or(0.0);
+
+        for sample_t in samples {
+            let Ok(rgba) = crate::storyboard::extract_scaled_rgba_frame(path, sample_t, 320, 180)
+            else {
+                continue;
+            };
+            let Some((q_left, q_right)) = detect_wide_horizontal_title_span(&rgba, 320, 180) else {
+                continue;
+            };
+            let local_t = if is_still {
+                0.0
+            } else {
+                (sample_t - clip.in_sec).max(0.0)
+            };
+            let cx = eval_clip_crop_x(clip, local_t);
+            let (xl, xr) = crate::reframe::portrait_visible_x_range(cx, src_ar, can_ar);
+            let clipped_left = (xl - q_left).max(0.0);
+            let clipped_right = (q_right - xr).max(0.0);
+            let span_w = (q_right - q_left).max(0.01);
+            let clipped_ratio = (clipped_left + clipped_right) / span_w;
+            if clipped_ratio >= 0.15 && (q_left < xl - 0.03 || q_right > xr + 0.03) {
+                clipped_title_count += 1;
+                issues.push(TitleFramingIssue {
+                    clip_id: clip.id.clone(),
+                    code: "wide_title_clipped".to_string(),
+                    time_sec: round2(ts + local_t),
+                    title_left_x: (q_left * 1000.0).round() / 1000.0,
+                    title_right_x: (q_right * 1000.0).round() / 1000.0,
+                    visible_left_x: (xl * 1000.0).round() / 1000.0,
+                    visible_right_x: (xr * 1000.0).round() / 1000.0,
+                    clipped_ratio: (clipped_ratio * 1000.0).round() / 1000.0,
+                    message: format!(
+                        "Clip '{}' wide title [{q_left:.2}..{q_right:.2}] is {:.0}% clipped by Cover crop [{xl:.2}..{xr:.2}]",
+                        clip.id,
+                        clipped_ratio * 100.0
+                    ),
+                });
+                break;
+            }
+        }
+    }
+
+    let title_framing_score_0_100 = 100u32.saturating_sub((clipped_title_count as u32) * 20);
+    if title_framing_score_0_100 < 100 {
+        suggestions.push(
+            "Run `timeline fix-title-framing` to switch clipped wide title-card clips to BlurFill so full typography stays legible."
+                .to_string(),
+        );
+    }
+
+    Ok(TitleFramingAuditReport {
+        clips_checked,
+        clipped_title_count,
+        title_framing_score_0_100,
+        issues,
+        suggestions,
+    })
+}

@@ -271,6 +271,69 @@ pub(crate) fn is_blank_rgb_frame(rgb: &[u8]) -> bool {
     (mean_y < 7.0 && max_y < 28.0) || (mean_y > 248.0 && min_y > 235.0)
 }
 
+/// Returns `true` when a frame is dominated by a featureless upper sky and featureless lower
+/// road/ground (typical dashcam turning-away shot with no hero subject in center frame).
+pub(crate) fn is_empty_sky_road_pixels(px: &[u8], w: usize, h: usize, bpp: usize) -> bool {
+    if w < 16 || h < 16 || bpp < 3 || px.len() < w * h * bpp {
+        return false;
+    }
+    let mut luma = vec![0.0_f64; w * h];
+    for y in 0..h {
+        let row = y * w;
+        for x in 0..w {
+            let o = (row + x) * bpp;
+            luma[row + x] =
+                0.299 * px[o] as f64 + 0.587 * px[o + 1] as f64 + 0.114 * px[o + 2] as f64;
+        }
+    }
+    let ux0 = w * 20 / 100;
+    let ux1 = w * 80 / 100;
+    let uy0 = h * 10 / 100;
+    let uy1 = h * 60 / 100;
+    let ly0 = h * 60 / 100;
+    let ly1 = h * 95 / 100;
+
+    let mut upper_hits = 0_usize;
+    let mut upper_tot = 0_usize;
+    let mut lower_hits = 0_usize;
+    let mut lower_tot = 0_usize;
+
+    for y in uy0..ly1.min(h.saturating_sub(1)) {
+        let row = y * w;
+        for x in ux0..ux1.min(w.saturating_sub(1)) {
+            let idx = row + x;
+            let o = idx * bpp;
+            let r = px[o] as i32;
+            let g = px[o + 1] as i32;
+            let b = px[o + 2] as i32;
+            let lum = luma[idx];
+            let grad = (luma[idx + 1] - lum).abs() + (luma[idx + w] - lum).abs();
+            let cmax = r.max(g).max(b) as f64;
+            let cmin = r.min(g).min(b) as f64;
+            let chroma = (cmax - cmin) / 255.0;
+            if y < uy1 {
+                upper_tot += 1;
+                if grad < 10.0 && ((b > r + 22 && b > 100) || (lum > 180.0 && chroma < 0.12)) {
+                    upper_hits += 1;
+                }
+            } else if y >= ly0 {
+                lower_tot += 1;
+                if grad < 14.0 && chroma < 0.12 && lum > 85.0 {
+                    lower_hits += 1;
+                }
+            }
+        }
+    }
+
+    let upper_sky_frac = upper_hits as f64 / upper_tot.max(1) as f64;
+    let lower_road_frac = lower_hits as f64 / lower_tot.max(1) as f64;
+    upper_sky_frac >= 0.78 && lower_road_frac >= 0.35
+}
+
+pub(crate) fn is_empty_sky_road_frame(rgb: &[u8], w: usize, h: usize) -> bool {
+    is_empty_sky_road_pixels(rgb, w, h, 3)
+}
+
 /// Scans a media file in one lightweight FFmpeg pass to find the active `[start_sec, end_sec]`
 /// span excluding leading/trailing dead-black or dead-white blank slates.
 pub fn detect_active_non_blank_span(media: &Path) -> Result<Option<(f64, f64)>, RenderError> {
@@ -507,12 +570,18 @@ pub fn select_best_clip_segment_with_face_weight(
         let contrast_norm = (contrast / 80.0).min(1.0);
         let motion_norm = (motion / 24.0).min(1.0);
         let color_norm = (color_richness / 0.35).min(1.0);
+        let sky_road_penalty = if is_empty_sky_road_frame(f_rep, HL_W, HL_H) {
+            0.45
+        } else {
+            1.0
+        };
         let total = if is_blank_rgb_frame(f_rep) {
             -1.0
         } else {
             (sharp_norm * 0.40 + contrast_norm * 0.25 + motion_norm * 0.20 + color_norm * 0.15)
                 * exposure
                 * edge_penalty
+                * sky_road_penalty
         };
 
         let frame_sig = compute_rgb_grid_signature(f_rep, HL_W, HL_H);
@@ -730,4 +799,50 @@ pub(crate) fn probe_clip_edge_intrusion(
         chroma_sum / denom,
         mean_center_motion,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v2171_empty_sky_road_guard_distinguishes_hero_subject() {
+        let w = 160_usize;
+        let h = 90_usize;
+        // 1. Uniform blue sky (top 60%) + uniform gray asphalt (bottom 40%)
+        let mut sky_road = vec![0_u8; w * h * 3];
+        for y in 0..h {
+            for x in 0..w {
+                let o = (y * w + x) * 3;
+                if y < h * 60 / 100 {
+                    sky_road[o] = 68;
+                    sky_road[o + 1] = 132;
+                    sky_road[o + 2] = 212;
+                } else {
+                    sky_road[o] = 138;
+                    sky_road[o + 1] = 140;
+                    sky_road[o + 2] = 142;
+                }
+            }
+        }
+        assert!(is_empty_sky_road_frame(&sky_road, w, h));
+
+        // 2. Hero rocket/tower occupying center band with orange/white high-contrast detail
+        let mut hero = sky_road.clone();
+        for y in 12..82 {
+            for x in 56..104 {
+                let o = (y * w + x) * 3;
+                if (x / 4 + y / 4) % 2 == 0 {
+                    hero[o] = 235;
+                    hero[o + 1] = 110;
+                    hero[o + 2] = 45;
+                } else {
+                    hero[o] = 240;
+                    hero[o + 1] = 240;
+                    hero[o + 2] = 245;
+                }
+            }
+        }
+        assert!(!is_empty_sky_road_frame(&hero, w, h));
+    }
 }

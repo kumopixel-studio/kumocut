@@ -7,9 +7,7 @@ use kumocut_timeline::{
     TimelineProject, VectorOverlayKind,
 };
 
-use crate::asr::{
-    AsrOptions, AsrTranscript, FfmpegWhisperBackend, transcribe_media, whisper_model_path,
-};
+use crate::asr::{AsrOptions, AsrTranscript, FfmpegWhisperBackend, transcribe_media};
 use crate::audit::analyze_audio_energy_with_spacing;
 use crate::autocut::detect_scene_cuts_in_range;
 use crate::ffmpeg::RenderError;
@@ -134,18 +132,23 @@ pub fn try_auto_transcribe_for_shorts(
     let trimmed_model = model_name.trim();
     let (resolved_name, mp) =
         if trimmed_model.is_empty() || trimmed_model.eq_ignore_ascii_case("auto") {
-            ["large-v3-turbo", "medium", "small", "base", "tiny"]
-                .into_iter()
-                .find_map(|name| {
-                    let p = whisper_model_path(name);
-                    p.is_file().then_some((name, p))
-                })?
-        } else {
-            let p = whisper_model_path(trimmed_model);
+            let p = crate::asr::resolve_whisper_model_path("auto");
             if !p.is_file() {
                 return None;
             }
-            (trimmed_model, p)
+            let stem = p
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("base")
+                .trim_start_matches("ggml-")
+                .to_string();
+            (stem, p)
+        } else {
+            let p = crate::asr::resolve_whisper_model_path(trimmed_model);
+            if !p.is_file() {
+                return None;
+            }
+            (trimmed_model.to_string(), p)
         };
     let backend = FfmpegWhisperBackend::new(mp, true);
     let opts = AsrOptions {
@@ -154,7 +157,7 @@ pub fn try_auto_transcribe_for_shorts(
         } else {
             Some(language.trim().to_string())
         },
-        model: Some(resolved_name.to_string()),
+        model: Some(resolved_name),
         word_timestamps: false,
         ..Default::default()
     };

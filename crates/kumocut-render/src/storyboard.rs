@@ -9,9 +9,7 @@ use kumocut_timeline::{
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
-use crate::asr::{
-    AsrOptions, AsrTranscript, FfmpegWhisperBackend, transcribe_media, whisper_model_path,
-};
+use crate::asr::{AsrOptions, AsrTranscript, FfmpegWhisperBackend, transcribe_media};
 use crate::audit::{SilentSpan, audit_audio};
 use crate::autocut::detect_scene_cuts;
 use crate::ffmpeg::{RenderError, ensure_ffmpeg, run_command};
@@ -121,17 +119,12 @@ pub fn analyze_video(
     // 3. Optional offline FFmpeg Whisper ASR
     let mut director_notes = Vec::new();
     let resolved_model = opts.asr_model_path.clone().or_else(|| {
-        let named = whisper_model_path(&opts.asr_model_name);
-        if named.exists() {
-            return Some(named);
+        let p = crate::asr::resolve_whisper_model_path(&opts.asr_model_name);
+        if p.is_file() {
+            return Some(p);
         }
-        for fallback in ["base", "tiny", "small"] {
-            let p = whisper_model_path(fallback);
-            if p.exists() {
-                return Some(p);
-            }
-        }
-        None
+        let auto_p = crate::asr::resolve_whisper_model_path("auto");
+        auto_p.is_file().then_some(auto_p)
     });
 
     let transcript = if opts.run_asr && probe.has_audio {
