@@ -27,7 +27,8 @@ pub struct VoiceSynthOptions {
     pub pitch: String,
     pub out_wav: PathBuf,
     pub out_vtt: Option<PathBuf>,
-    /// Allow falling back to OS offline TTS (`System.Speech` on Windows) if `edge-tts` fails.
+    /// Allow falling back to OS offline TTS (`System.Speech` on Windows) or cross-platform
+    /// offline speech-cadence synthesis if `edge-tts` fails.
     pub allow_offline_fallback: bool,
 }
 
@@ -58,7 +59,8 @@ pub struct VoiceSynthResult {
 
 /// Synthesizes narration to a 48 kHz stereo PCM16 WAV (plus optional VTT cue timings & word boundaries).
 /// Uses `edge-tts` with `boundary="WordBoundary"` as the primary neural voice backend, falling back
-/// to the `uvx edge-tts` CLI and then Windows offline SAPI when `allow_offline_fallback` is true.
+/// to the `uvx edge-tts` CLI, Windows offline SAPI (on Windows), and cross-platform offline
+/// speech-cadence synthesis when `allow_offline_fallback` is true.
 pub fn synthesize_voiceover(opts: &VoiceSynthOptions) -> Result<VoiceSynthResult, RenderError> {
     ensure_ffmpeg()?;
     let trimmed = opts.text.trim();
@@ -85,12 +87,17 @@ pub fn synthesize_voiceover(opts: &VoiceSynthOptions) -> Result<VoiceSynthResult
             (tag, vtt_raw, wb_words)
         }
         Err(err) if opts.allow_offline_fallback => {
-            run_offline_sapi_tts(opts, tmp.path()).map_err(|fb_err| {
+            #[cfg(target_os = "windows")]
+            let fb_res = run_offline_sapi_tts(opts, tmp.path())
+                .map(|()| ("windows-sapi".to_string(), String::new(), Vec::new()))
+                .or_else(|_| run_offline_synth_tts(opts));
+            #[cfg(not(target_os = "windows"))]
+            let fb_res = run_offline_synth_tts(opts);
+            fb_res.map_err(|fb_err| {
                 RenderError::Probe(format!(
                     "edge-tts failed ({err}) and offline TTS fallback failed ({fb_err})"
                 ))
-            })?;
-            ("windows-sapi".to_string(), String::new(), Vec::new())
+            })?
         }
         Err(err) => return Err(err),
     };
@@ -427,10 +434,163 @@ fn run_offline_sapi_tts(opts: &VoiceSynthOptions, tmp_dir: &Path) -> Result<(), 
     convert_to_48k_stereo_wav(&raw_wav, &opts.out_wav)
 }
 
-#[cfg(not(target_os = "windows"))]
-fn run_offline_sapi_tts(_opts: &VoiceSynthOptions, _tmp_dir: &Path) -> Result<(), RenderError> {
-    Err(RenderError::Probe(
-        "offline SAPI TTS fallback is only available on Windows".to_string(),
+fn parse_rate_multiplier(rate: &str) -> f64 {
+    let trimmed = rate.trim().trim_end_matches('%');
+    match trimmed.parse::<f64>() {
+        Ok(pct) if pct.is_finite() => (1.0 / (1.0 + pct / 100.0)).clamp(0.65, 1.50),
+        _ => 1.0,
+    }
+}
+
+fn split_offline_clauses(text: &str) -> Vec<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let mut clauses = Vec::new();
+    let mut cur = String::new();
+    let mut chars = trimmed.chars().peekable();
+    let flush = |buf: &mut String, out: &mut Vec<String>| {
+        let piece = buf.trim().to_string();
+        buf.clear();
+        if piece.chars().any(char::is_alphanumeric) {
+            out.push(piece);
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' => flush(&mut cur, &mut clauses),
+            '。' | '！' | '？' | '；' | '，' | '!' | '?' | ';' | ',' => {
+                cur.push(c);
+                flush(&mut cur, &mut clauses);
+            }
+            '.' => {
+                cur.push(c);
+                if chars.peek().is_none_or(|n| n.is_whitespace()) {
+                    flush(&mut cur, &mut clauses);
+                }
+            }
+            _ => cur.push(c),
+        }
+    }
+    flush(&mut cur, &mut clauses);
+    if clauses.is_empty() {
+        vec![trimmed.to_string()]
+    } else {
+        clauses
+    }
+}
+
+fn run_offline_synth_tts(
+    opts: &VoiceSynthOptions,
+) -> Result<(String, String, Vec<TimedWord>), RenderError> {
+    const SAMPLE_RATE: u32 = 48_000;
+    const LEAD_IN_SEC: f64 = 0.08;
+    const PAUSE_SEC: f64 = 0.28;
+    const TAIL_SEC: f64 = 0.16;
+
+    let clauses = split_offline_clauses(&opts.text);
+    if clauses.is_empty() {
+        return Err(RenderError::Timeline(
+            "voiceover text cannot be empty".to_string(),
+        ));
+    }
+    let rate_mult = parse_rate_multiplier(&opts.rate);
+
+    let mut segments = Vec::with_capacity(clauses.len());
+    let mut cursor = LEAD_IN_SEC;
+    for (idx, clause) in clauses.into_iter().enumerate() {
+        if idx > 0 {
+            cursor += PAUSE_SEC;
+        }
+        let raw_dur: f64 = clause
+            .chars()
+            .map(|c| {
+                if !c.is_ascii() && !c.is_whitespace() && c.is_alphanumeric() {
+                    0.23
+                } else if c.is_ascii_alphanumeric() {
+                    0.075
+                } else {
+                    0.02
+                }
+            })
+            .sum();
+        let dur = ((raw_dur * rate_mult).clamp(0.65, 4.50) * 1000.0).round() / 1000.0;
+        let start_sec = (cursor * 1000.0).round() / 1000.0;
+        let end_sec = ((cursor + dur) * 1000.0).round() / 1000.0;
+        cursor = end_sec;
+        segments.push(VoiceSegment {
+            start_sec,
+            end_sec,
+            text: clause,
+            words: Vec::new(),
+        });
+    }
+
+    let last_end = segments.last().map(|s| s.end_sec).unwrap_or(0.0);
+    let total_dur = (last_end + TAIL_SEC).max(0.8);
+    let total_samples = (total_dur * f64::from(SAMPLE_RATE)).round() as usize;
+
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: SAMPLE_RATE,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut writer = hound::WavWriter::create(&opts.out_wav, spec)
+        .map_err(|e| RenderError::Probe(format!("failed to create offline synth WAV: {e}")))?;
+
+    let sr_f64 = f64::from(SAMPLE_RATE);
+    let two_pi = std::f64::consts::TAU;
+    let fade_sec = 0.020;
+    let max_amp = 0.22 * f64::from(i16::MAX);
+    let mut seg_idx = 0_usize;
+    let mut active_seg: Option<usize> = None;
+    let mut phase = 0.0_f64;
+
+    for sample_idx in 0..total_samples {
+        let t = sample_idx as f64 / sr_f64;
+        while seg_idx < segments.len() && t >= segments[seg_idx].end_sec {
+            seg_idx += 1;
+        }
+        let sample = if let Some(seg) = segments.get(seg_idx)
+            && t >= seg.start_sec
+        {
+            if active_seg != Some(seg_idx) {
+                active_seg = Some(seg_idx);
+                phase = 0.0;
+            }
+            let local_t = t - seg.start_sec;
+            let seg_len = (seg.end_sec - seg.start_sec).max(fade_sec);
+            let f0 = 155.0 + 22.0 * (two_pi * 0.85 * local_t).sin();
+            phase += two_pi * f0 / sr_f64;
+            let harmonic =
+                0.52 * phase.sin() + 0.30 * (2.0 * phase).sin() + 0.18 * (3.5 * phase).sin();
+            let fade_in = (local_t / fade_sec).clamp(0.0, 1.0);
+            let fade_out = ((seg_len - local_t) / fade_sec).clamp(0.0, 1.0);
+            let edge_env = fade_in.min(fade_out);
+            let cadence = 0.55 + 0.45 * (two_pi * 4.2 * local_t).sin().abs();
+            (harmonic * edge_env * cadence * max_amp)
+                .round()
+                .clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+        } else {
+            active_seg = None;
+            0_i16
+        };
+
+        writer
+            .write_sample(sample)
+            .and_then(|()| writer.write_sample(sample))
+            .map_err(|e| RenderError::Probe(format!("failed to write offline synth WAV: {e}")))?;
+    }
+    writer
+        .finalize()
+        .map_err(|e| RenderError::Probe(format!("failed to finalize offline synth WAV: {e}")))?;
+
+    Ok((
+        "offline-synth".to_string(),
+        format_vtt_from_segments(&segments),
+        Vec::new(),
     ))
 }
 
@@ -532,5 +692,78 @@ mod tests {
         assert!((segs[0].start_sec - 0.12).abs() < 1e-4);
         assert_eq!(segs[0].text, "你好世界");
         assert!((segs[1].end_sec - 5.1).abs() < 1e-4);
+    }
+
+    #[test]
+    fn offline_synth_tts_generates_multi_clause_wav_and_pauses() {
+        let tmp = TempDir::new().unwrap();
+        let wav_path = tmp.path().join("synth_multi.wav");
+        let opts = VoiceSynthOptions::new(
+            "早上抵达东京山手线，午后听着海岸线涨潮，接着赶往火箭发射场，最后在人群与鼓点里收尾。",
+            &wav_path,
+        );
+        let (backend, vtt, words) = run_offline_synth_tts(&opts).unwrap();
+        assert_eq!(backend, "offline-synth");
+        assert!(words.is_empty());
+
+        let segs = parse_vtt_segments(&vtt);
+        assert_eq!(segs.len(), 4, "expected 4 clauses, got {segs:?}");
+        for pair in segs.windows(2) {
+            assert!(
+                pair[1].start_sec - pair[0].end_sec >= 0.27,
+                "expected inter-clause pause >= 0.27s: {pair:?}"
+            );
+        }
+
+        let reader = hound::WavReader::open(&wav_path).unwrap();
+        let spec = reader.spec();
+        assert_eq!(spec.sample_rate, 48_000);
+        assert_eq!(spec.channels, 2);
+        assert_eq!(spec.bits_per_sample, 16);
+        let samples: Vec<i16> = reader.into_samples::<i16>().map(|s| s.unwrap()).collect();
+        let frame_count = samples.len() / 2;
+        let dur_sec = frame_count as f64 / f64::from(spec.sample_rate);
+        assert!(
+            (9.0..=13.0).contains(&dur_sec),
+            "expected realistic duration 9..13s, got {dur_sec:.2}s"
+        );
+
+        let mid_first = (((segs[0].start_sec + segs[0].end_sec) * 0.5) * 48_000.0) as usize;
+        let clause_peak = samples[mid_first.saturating_sub(480) * 2..=(mid_first + 480) * 2]
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            clause_peak > 1000,
+            "expected audible speech energy, got {clause_peak}"
+        );
+
+        let mid_pause = (((segs[0].end_sec + segs[1].start_sec) * 0.5) * 48_000.0) as usize;
+        let pause_peak = samples[mid_pause.saturating_sub(240) * 2..=(mid_pause + 240) * 2]
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(1);
+        assert_eq!(
+            pause_peak, 0,
+            "expected clean silence in inter-clause pause"
+        );
+    }
+
+    #[test]
+    fn offline_synth_tts_keeps_short_sentence_concise() {
+        let tmp = TempDir::new().unwrap();
+        let wav_path = tmp.path().join("synth_short.wav");
+        let opts = VoiceSynthOptions::new("短句测试一下尾音收束。", &wav_path);
+        let (_backend, vtt, _words) = run_offline_synth_tts(&opts).unwrap();
+        let segs = parse_vtt_segments(&vtt);
+        assert_eq!(segs.len(), 1);
+        let reader = hound::WavReader::open(&wav_path).unwrap();
+        let dur_sec = (reader.duration() as f64) / f64::from(reader.spec().sample_rate);
+        assert!(
+            dur_sec < 4.0,
+            "expected short sentence < 4.0s, got {dur_sec:.2}s"
+        );
     }
 }

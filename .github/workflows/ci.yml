@@ -29,7 +29,8 @@ jobs:
             patchelf \
             mesa-vulkan-drivers \
             libvulkan1 \
-            fonts-dejavu-core
+            fonts-dejavu-core \
+            fonts-wqy-zenhei
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -46,4 +47,6 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test workspace
-        run: cargo test --workspace
+        run: |
+          cargo test --workspace --exclude kumocut-ui
+          cargo test -p kumocut-ui -- --test-threads=1
