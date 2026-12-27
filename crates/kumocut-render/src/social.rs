@@ -1087,7 +1087,7 @@ pub fn probe_media_visual_profile(media: &Path) -> Result<VisualProfileReport, R
     } else {
         "dynamic_motion"
     };
-    let recommended_fit = if h > w || bars.has_pillarbox {
+    let recommended_fit = if bars.has_pillarbox {
         "blur_fill"
     } else {
         "cover"
@@ -1100,7 +1100,7 @@ pub fn probe_media_visual_profile(media: &Path) -> Result<VisualProfileReport, R
         "cinematic_warm"
     };
 
-    let baked_rep = detect_media_baked_text(media, 3).ok();
+    let baked_rep = detect_media_baked_text(media, 6).ok();
     let has_baked_text = baked_rep.as_ref().is_some_and(|b| b.likely_has_baked_text);
     let baked_text_zone = baked_rep
         .as_ref()
@@ -6731,8 +6731,13 @@ fn recenter_portrait_cover_clip(clip: &mut kumocut_timeline::VideoClip, can_ar: 
     let Ok(info) = probe_media(sp) else {
         return false;
     };
-    let Ok(traj) = crate::reframe::probe_subject_trajectory(sp, clip.in_sec, clip.out_sec, 4.0)
-    else {
+    let Ok((traj, used_neural)) = crate::reframe::probe_subject_trajectory_with_flag(
+        sp,
+        clip.in_sec,
+        clip.out_sec,
+        4.0,
+        crate::reframe::ReframeMode::Auto,
+    ) else {
         return false;
     };
     if traj.samples.is_empty() {
@@ -6743,13 +6748,14 @@ fn recenter_portrait_cover_clip(clip: &mut kumocut_timeline::VideoClip, can_ar: 
         (info.width.unwrap_or(16).max(1) as f64) / (info.height.unwrap_or(9).max(1) as f64);
     let vis_frac = (can_ar / src_ar).clamp(0.10, 1.0);
     let half_pan = ((1.0 - vis_frac) * 0.5).max(0.18);
+    let max_cx = if used_neural { 0.88 } else { 0.78 };
 
     let exact_vals: Vec<(f64, f64)> = traj
         .samples
         .iter()
         .map(|s| {
             let fx = (s.crop_x as f64 + 1.0) * 0.5;
-            let exact_cx = ((fx - 0.5) / half_pan).clamp(-0.88, 0.88);
+            let exact_cx = ((fx - 0.5) / half_pan).clamp(-max_cx, max_cx);
             (s.time_sec, r3(exact_cx))
         })
         .collect();
@@ -7948,6 +7954,289 @@ pub fn clean_blank_frames(
         clips_relocated,
         clips_removed,
         before_score_0_100: before.blank_frame_score_0_100,
+        after_score_0_100,
+        items,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeechCutCleanItem {
+    pub clip_id: String,
+    pub boundary: String,
+    pub old_sec: f64,
+    pub new_sec: f64,
+    pub shift_sec: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeechCutCleanReport {
+    pub clips_scanned: usize,
+    pub heads_cleaned: usize,
+    pub tails_cleaned: usize,
+    pub outro_cleaned: usize,
+    pub before_score_0_100: u32,
+    pub after_score_0_100: u32,
+    pub items: Vec<SpeechCutCleanItem>,
+}
+
+/// Idempotently snaps mid-word dialogue clip heads, tails, and abrupt outros to clean
+/// speech-band silence valleys while keeping `LiveDialogue` subtitles lip-synced.
+pub fn clean_speech_cuts(
+    project: &mut TimelineProject,
+) -> Result<SpeechCutCleanReport, RenderError> {
+    let r2 = |v: f64| (v * 100.0).round() / 100.0;
+    let before = crate::audit::audit_speech_cuts(project)?;
+    if before.issues.is_empty() {
+        return Ok(SpeechCutCleanReport {
+            clips_scanned: before.clips_checked,
+            heads_cleaned: 0,
+            tails_cleaned: 0,
+            outro_cleaned: 0,
+            before_score_0_100: before.speech_cut_score_0_100,
+            after_score_0_100: before.speech_cut_score_0_100,
+            items: Vec::new(),
+        });
+    }
+
+    let find_valley = |env: &[f64],
+                       env_start: f64,
+                       target_t: f64,
+                       lo_t: f64,
+                       hi_t: f64,
+                       active_db: f64,
+                       boundary_db: f64,
+                       prefer_backward: bool|
+     -> Option<f64> {
+        if hi_t <= lo_t + 0.04 || env.len() < 5 {
+            return None;
+        }
+        let quiet_thr = (active_db - 18.0).max(-40.0);
+        let lo_i = (((lo_t - env_start) / 0.025).floor().max(0.0) as usize).min(env.len() - 1);
+        let hi_i = (((hi_t - env_start) / 0.025).ceil().max(0.0) as usize).min(env.len() - 1);
+        if hi_i <= lo_i + 2 {
+            return None;
+        }
+
+        let mut runs: Vec<f64> = Vec::new();
+        let mut cur_start: Option<usize> = None;
+        for (i, &db) in env.iter().enumerate().take(hi_i + 1).skip(lo_i) {
+            if db <= quiet_thr {
+                if cur_start.is_none() {
+                    cur_start = Some(i);
+                }
+            } else if let Some(rs) = cur_start.take()
+                && i - rs >= 3
+            {
+                let mid = (rs + i - 1) as f64 * 0.5;
+                runs.push(env_start + mid * 0.025);
+            }
+        }
+        if let Some(rs) = cur_start
+            && hi_i + 1 - rs >= 3
+        {
+            let mid = (rs + hi_i) as f64 * 0.5;
+            runs.push(env_start + mid * 0.025);
+        }
+
+        if prefer_backward {
+            let bwd = runs
+                .iter()
+                .copied()
+                .filter(|&t| t <= target_t - 0.05)
+                .min_by(|a, b| (target_t - a).abs().total_cmp(&(target_t - b).abs()));
+            if bwd.is_some() {
+                return bwd;
+            }
+        }
+        if let Some(best_run) = runs
+            .iter()
+            .copied()
+            .min_by(|a, b| (a - target_t).abs().total_cmp(&(b - target_t).abs()))
+        {
+            return Some(best_run);
+        }
+
+        let fallback_thr = (active_db - 12.0).min(boundary_db - 5.0);
+        let mut best_smooth: Option<(f64, f64)> = None;
+        for i in (lo_i + 1)..hi_i {
+            let sm = (env[i - 1] + env[i] + env[i + 1]) / 3.0;
+            if sm <= fallback_thr {
+                let t = env_start + i as f64 * 0.025;
+                if best_smooth.is_none_or(|(_, bs)| sm < bs) {
+                    best_smooth = Some((t, sm));
+                }
+            }
+        }
+        best_smooth.map(|(t, _)| t)
+    };
+
+    let mut heads_cleaned = 0_usize;
+    let mut tails_cleaned = 0_usize;
+    let mut outro_cleaned = 0_usize;
+    let mut items = Vec::new();
+    let mut span_cache: HashMap<String, Option<(f64, f64)>> = HashMap::new();
+
+    for issue in &before.issues {
+        let Some(idx) = project
+            .video_track
+            .iter()
+            .position(|c| c.id == issue.clip_id)
+        else {
+            continue;
+        };
+        let insp = project.inspect().video_clips;
+        let (ts, te) = insp
+            .get(idx)
+            .map(|c| (c.timeline_start_sec, c.timeline_end_sec))
+            .unwrap_or((0.0, 0.0));
+        let src = project.video_track[idx].source.clone();
+        let old_in = project.video_track[idx].in_sec;
+        let old_out = project.video_track[idx].out_sec;
+        let speed = project.video_track[idx].effective_speed().max(0.1);
+        let sp = Path::new(&src);
+        let Ok(info) = probe_media(sp) else {
+            continue;
+        };
+        let active_span = *span_cache.entry(src.clone()).or_insert_with(|| {
+            crate::highlight::detect_active_non_blank_span(sp)
+                .ok()
+                .flatten()
+        });
+        let (mut safe_min_in, mut safe_max_out) = active_span.unwrap_or((0.0, info.duration_sec));
+        safe_max_out = safe_max_out.min(info.duration_sec);
+        for (k, sib) in project.video_track.iter().enumerate() {
+            if k == idx || sib.source != src {
+                continue;
+            }
+            if sib.out_sec <= old_in + 0.01 {
+                safe_min_in = safe_min_in.max((sib.out_sec + 0.15).min(old_in));
+            }
+            if sib.in_sec >= old_out - 0.01 {
+                safe_max_out = safe_max_out.min((sib.in_sec - 0.15).max(old_out));
+            }
+        }
+        let active_db = crate::audit::clip_speech_ceiling_db(sp, old_in, old_out).unwrap_or(-20.0);
+
+        match issue.code.as_str() {
+            "truncated_speech_head" => {
+                let lo_t = (old_in - 1.00).max(safe_min_in);
+                let hi_t = (old_in + 0.90).min(old_out - 1.2).max(lo_t);
+                let env_s = lo_t;
+                let Some(env) = crate::audit::probe_speech_band_envelope(sp, env_s, hi_t - env_s)
+                else {
+                    continue;
+                };
+                if let Some(cand) = find_valley(
+                    &env,
+                    env_s,
+                    old_in,
+                    lo_t,
+                    hi_t,
+                    active_db,
+                    issue.boundary_db,
+                    false,
+                ) {
+                    let new_in = r2(cand.clamp(safe_min_in, (old_out - 1.2).max(safe_min_in)));
+                    if (new_in - old_in).abs() >= 0.04 && old_out - new_in >= 1.2 {
+                        let shift_tl = (new_in - old_in) / speed;
+                        project.video_track[idx].in_sec = new_in;
+                        let mut kept_subs = Vec::with_capacity(project.subtitle_track.len());
+                        for mut sub in std::mem::take(&mut project.subtitle_track) {
+                            let mid = (sub.start_sec + sub.end_sec) * 0.5;
+                            if sub.source == kumocut_timeline::SubtitleSource::LiveDialogue
+                                && mid >= ts - 0.02
+                            {
+                                sub.start_sec = r2((sub.start_sec - shift_tl).max(0.0));
+                                sub.end_sec = r2(sub.end_sec - shift_tl);
+                                if sub.end_sec <= sub.start_sec + 0.12 {
+                                    continue;
+                                }
+                            }
+                            kept_subs.push(sub);
+                        }
+                        project.subtitle_track = kept_subs;
+                        heads_cleaned += 1;
+                        items.push(SpeechCutCleanItem {
+                            clip_id: issue.clip_id.clone(),
+                            boundary: "head".to_string(),
+                            old_sec: r2(old_in),
+                            new_sec: new_in,
+                            shift_sec: r2(new_in - old_in),
+                        });
+                    }
+                }
+            }
+            "truncated_speech_tail" | "abrupt_speech_outro" => {
+                let is_outro = issue.code == "abrupt_speech_outro";
+                let lo_t = (old_out - if is_outro { 1.50 } else { 0.90 }).max(old_in + 1.2);
+                let hi_t = (old_out + 0.75).min(safe_max_out).max(lo_t);
+                let env_s = lo_t;
+                let Some(env) = crate::audit::probe_speech_band_envelope(sp, env_s, hi_t - env_s)
+                else {
+                    continue;
+                };
+                if let Some(cand) = find_valley(
+                    &env,
+                    env_s,
+                    old_out,
+                    lo_t,
+                    hi_t,
+                    active_db,
+                    issue.boundary_db,
+                    is_outro,
+                ) {
+                    let new_out = r2(cand.clamp((old_in + 1.2).min(safe_max_out), safe_max_out));
+                    if (new_out - old_out).abs() >= 0.04 && new_out - old_in >= 1.2 {
+                        let shift_tl = (new_out - old_out) / speed;
+                        let new_te = te + shift_tl;
+                        project.video_track[idx].out_sec = new_out;
+                        let mut kept_subs = Vec::with_capacity(project.subtitle_track.len());
+                        for mut sub in std::mem::take(&mut project.subtitle_track) {
+                            let mid = (sub.start_sec + sub.end_sec) * 0.5;
+                            if sub.source == kumocut_timeline::SubtitleSource::LiveDialogue {
+                                if mid > te + 0.02 {
+                                    sub.start_sec = r2((sub.start_sec + shift_tl).max(0.0));
+                                    sub.end_sec = r2(sub.end_sec + shift_tl);
+                                } else if mid >= ts - 0.02 && sub.end_sec > new_te {
+                                    sub.end_sec = r2(new_te.max(sub.start_sec + 0.12));
+                                    if sub.start_sec >= new_te - 0.12 {
+                                        continue;
+                                    }
+                                }
+                            }
+                            kept_subs.push(sub);
+                        }
+                        project.subtitle_track = kept_subs;
+                        if is_outro {
+                            outro_cleaned += 1;
+                        } else {
+                            tails_cleaned += 1;
+                        }
+                        items.push(SpeechCutCleanItem {
+                            clip_id: issue.clip_id.clone(),
+                            boundary: if is_outro { "outro" } else { "tail" }.to_string(),
+                            old_sec: r2(old_out),
+                            new_sec: new_out,
+                            shift_sec: r2(new_out - old_out),
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if heads_cleaned + tails_cleaned + outro_cleaned > 0 {
+        crate::grade::clamp_tracks_to_timeline_duration(project);
+    }
+
+    let after_score_0_100 = crate::audit::audit_speech_cuts(project)?.speech_cut_score_0_100;
+    Ok(SpeechCutCleanReport {
+        clips_scanned: before.clips_checked,
+        heads_cleaned,
+        tails_cleaned,
+        outro_cleaned,
+        before_score_0_100: before.speech_cut_score_0_100,
         after_score_0_100,
         items,
     })

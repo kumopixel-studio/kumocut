@@ -1550,6 +1550,21 @@ pub fn director_auto_edit(
         project
             .video_track
             .sort_by(|a, b| a.in_sec.total_cmp(&b.in_sec));
+    } else if matches!(opts.genre, DirectorGenre::HypeMontage | DirectorGenre::Tvc)
+        && probed.len() == 1
+        && vo_segments.is_empty()
+        && project.video_track.len() >= 3
+    {
+        let mut windows: Vec<(f64, f64)> = project
+            .video_track
+            .iter()
+            .map(|c| (c.in_sec, c.out_sec))
+            .collect();
+        windows.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (clip, (in_s, out_s)) in project.video_track.iter_mut().zip(windows) {
+            clip.in_sec = in_s;
+            clip.out_sec = out_s;
+        }
     }
 
     if chronological_montage && project.video_track.len() >= 2 {
@@ -3132,6 +3147,43 @@ pub fn director_master_finish(
             } else {
                 project.video_track = saved_track;
                 project.subtitle_track = saved_subs;
+            }
+        }
+    }
+
+    // 3.305. Snap mid-word dialogue heads, tails, and abrupt outros to clean silence valleys (gate-monotonic)
+    if !project.video_track.is_empty() {
+        let saved_track = project.video_track.clone();
+        let saved_subs = project.subtitle_track.clone();
+        let saved_bgm = project.bgm_track.clone();
+        let saved_fx = project.effects.clone();
+        let saved_tr = project.transitions.clone();
+        let saved_markers = project.markers.clone();
+        let pre_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+            .map(|g| g.score_0_100)
+            .unwrap_or(100);
+        if let Ok(sc) = crate::social::clean_speech_cuts(project)
+            && (sc.heads_cleaned + sc.tails_cleaned + sc.outro_cleaned) > 0
+        {
+            let post_gate = crate::grade::evaluate_quality_gate(project, None, 0)
+                .map(|g| g.score_0_100)
+                .unwrap_or(pre_gate);
+            if post_gate >= pre_gate {
+                steps_applied.push(format!(
+                    "cleaned speech cuts (heads={}, tails={}, outro={}, {}->{})",
+                    sc.heads_cleaned,
+                    sc.tails_cleaned,
+                    sc.outro_cleaned,
+                    sc.before_score_0_100,
+                    sc.after_score_0_100
+                ));
+            } else {
+                project.video_track = saved_track;
+                project.subtitle_track = saved_subs;
+                project.bgm_track = saved_bgm;
+                project.effects = saved_fx;
+                project.transitions = saved_tr;
+                project.markers = saved_markers;
             }
         }
     }

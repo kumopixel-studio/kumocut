@@ -12456,3 +12456,153 @@ fn v2164_active_span_tail_closing_energy_color_and_punch_in() {
         bproj.bgm_track[0]
     );
 }
+
+#[test]
+fn v2166_speech_cuts_audit_clean_non_face_saliency_and_mixed_baked() {
+    use kumocut_render::{audit_speech_cuts, clean_speech_cuts, probe_media_visual_profile};
+    use kumocut_timeline::{AudioBedKind, AudioBedParams};
+
+    let dir = TempDir::new().unwrap();
+
+    // 1. Speech-band burst clip:
+    // 0.0..0.5 sil, 0.5..1.8 burst, 1.8..2.4 sil, 2.4..3.8 burst, 3.8..4.5 sil, 4.5..5.6 burst, 5.6..6.0 sil
+    let burst_mp4 = dir.path().join("speech_bursts.mp4");
+    let af = "volume='if(between(t,0.5,1.8)+between(t,2.4,3.8)+between(t,4.5,5.6),0.55,0.001)':eval=frame";
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=0x283440:size=320x180:rate=24:duration=6.0",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=700:sample_rate=48000:duration=6.0",
+                "-af",
+                af,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-shortest",
+                "-y",
+            ])
+            .arg(&burst_mp4)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let mut proj = TimelineProject::new_with_preset("v2166_speech", ProjectPreset::Landscape16x9);
+    proj.add_video_clip(
+        burst_mp4.to_string_lossy().to_string(),
+        1.1,
+        5.0,
+        1.0,
+        false,
+        FitMode::Cover,
+    )
+    .unwrap();
+
+    let bad = audit_speech_cuts(&proj).unwrap();
+    assert_eq!(bad.truncated_heads, 1, "{bad:?}");
+    assert!(bad.abrupt_outro, "{bad:?}");
+    assert_eq!(bad.speech_cut_score_0_100, 65, "{bad:?}");
+
+    let c1 = clean_speech_cuts(&mut proj).unwrap();
+    assert_eq!(c1.after_score_0_100, 100, "{c1:?}");
+    assert_eq!(c1.heads_cleaned, 1, "{c1:?}");
+    assert_eq!(c1.outro_cleaned, 1, "{c1:?}");
+
+    let c2 = clean_speech_cuts(&mut proj).unwrap();
+    assert_eq!(
+        c2.heads_cleaned + c2.tails_cleaned + c2.outro_cleaned,
+        0,
+        "{c2:?}"
+    );
+    assert_eq!(c2.after_score_0_100, 100, "{c2:?}");
+
+    // 2. Muted clip and VO-covered B-roll pass cleanly at 100/100
+    let mut muted_proj =
+        TimelineProject::new_with_preset("v2166_muted", ProjectPreset::Landscape16x9);
+    muted_proj
+        .add_video_clip(
+            burst_mp4.to_string_lossy().to_string(),
+            1.1,
+            5.0,
+            0.0,
+            true,
+            FitMode::Cover,
+        )
+        .unwrap();
+    let mr = audit_speech_cuts(&muted_proj).unwrap();
+    assert_eq!(mr.clips_checked, 0, "{mr:?}");
+    assert_eq!(mr.speech_cut_score_0_100, 100, "{mr:?}");
+
+    let mut vo_proj = TimelineProject::new_with_preset("v2166_vo", ProjectPreset::Landscape16x9);
+    vo_proj
+        .add_video_clip(
+            burst_mp4.to_string_lossy().to_string(),
+            1.1,
+            5.0,
+            1.0,
+            false,
+            FitMode::Cover,
+        )
+        .unwrap();
+    vo_proj
+        .add_audio_bed(AudioBedParams {
+            source: burst_mp4.to_string_lossy().to_string(),
+            kind: AudioBedKind::Voiceover,
+            source_in_sec: 0.0,
+            start_sec: 0.0,
+            end_sec: Some(3.9),
+            volume_db: 0.0,
+            loop_audio: false,
+            fade_in_sec: 0.0,
+            fade_out_sec: 0.0,
+            voice_polish: false,
+            voice_preset: kumocut_timeline::VoicePolishPreset::Standard,
+        })
+        .unwrap();
+    let vr = audit_speech_cuts(&vo_proj).unwrap();
+    assert!(vr.issues.is_empty(), "{vr:?}");
+    assert_eq!(vr.speech_cut_score_0_100, 100, "{vr:?}");
+
+    // 3. Native 9:16 portrait clip recommends "cover" (not "blur_fill")
+    let port_mp4 = dir.path().join("portrait_clean.mp4");
+    assert!(
+        Command::new("ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=size=360x640:rate=24:duration=2.0",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "ultrafast",
+                "-pix_fmt",
+                "yuv420p",
+                "-y",
+            ])
+            .arg(&port_mp4)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let vp = probe_media_visual_profile(&port_mp4).unwrap();
+    assert_eq!(vp.aspect_label, "9:16", "{vp:?}");
+    assert_eq!(vp.recommended_fit, "cover", "{vp:?}");
+}

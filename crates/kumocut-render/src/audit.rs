@@ -3718,7 +3718,7 @@ pub fn audit_subtitle_hygiene(
     project: &TimelineProject,
 ) -> Result<SubtitleHygieneReport, RenderError> {
     let insp = project.inspect().video_clips;
-    let mut src_cache: std::collections::HashMap<String, (bool, bool)> =
+    let mut src_cache: std::collections::HashMap<String, (bool, bool, bool)> =
         std::collections::HashMap::new();
     let mut asr_noise_count = 0_usize;
     let mut double_subtitle_count = 0_usize;
@@ -3752,14 +3752,19 @@ pub fn audit_subtitle_hygiene(
             }) && let Some(clip) = project.video_track.get(ci)
             {
                 let path = Path::new(&clip.source);
-                let (is_portrait, exists) =
+                let (is_portrait, exists, natively_subtitled) =
                     *src_cache.entry(clip.source.clone()).or_insert_with(|| {
                         let ok = path.exists() && !crate::render::is_still_image_path(&clip.source);
                         let port = ok
                             && crate::probe::probe_media(path)
                                 .map(|i| i.height > i.width)
                                 .unwrap_or(false);
-                        (port, ok)
+                        let native_sub = ok
+                            && crate::social::detect_media_baked_text(path, 8).is_ok_and(|det| {
+                                det.dominant_zone.as_deref() == Some("lower_center")
+                                    && det.hit_count >= 2
+                            });
+                        (port, ok, native_sub)
                     });
                 if exists {
                     let speed = clip.effective_speed().max(0.1);
@@ -3804,6 +3809,19 @@ pub fn audit_subtitle_hygiene(
                             time_sec: round2(sub.start_sec),
                             message: format!(
                                 "Subtitle '{}' collides with burned-in lower_center caption (score={score:.2})",
+                                sub.id
+                            ),
+                        });
+                    } else if natively_subtitled
+                        && sub.source == kumocut_timeline::SubtitleSource::LiveDialogue
+                    {
+                        double_subtitle_count += 1;
+                        issues.push(SubtitleHygieneIssue {
+                            subtitle_id: sub.id.clone(),
+                            code: "double_subtitle_collision".to_string(),
+                            time_sec: round2(sub.start_sec),
+                            message: format!(
+                                "Subtitle '{}' is an orphan LiveDialogue ASR caption on a natively burned-in-subtitled source",
                                 sub.id
                             ),
                         });
@@ -4025,6 +4043,265 @@ pub fn audit_blank_frames(project: &TimelineProject) -> Result<BlankFrameAuditRe
         blank_leader_clips,
         blank_tail_clips,
         blank_frame_score_0_100,
+        issues,
+        suggestions,
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeechCutIssue {
+    pub clip_id: String,
+    pub code: String,
+    pub time_sec: f64,
+    pub source_sec: f64,
+    pub boundary_db: f64,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpeechCutAuditReport {
+    pub clips_checked: usize,
+    pub truncated_heads: usize,
+    pub truncated_tails: usize,
+    pub abrupt_outro: bool,
+    pub speech_cut_score_0_100: u32,
+    pub issues: Vec<SpeechCutIssue>,
+    pub suggestions: Vec<String>,
+}
+
+/// Extracts a speech-band (`220–3200 Hz`, mono `8 kHz`) 25ms RMS dBFS envelope via FFmpeg.
+pub(crate) fn probe_speech_band_envelope(
+    path: &Path,
+    start_sec: f64,
+    dur_sec: f64,
+) -> Option<Vec<f64>> {
+    if dur_sec < 0.05 {
+        return None;
+    }
+    let out = run_command(
+        "ffmpeg",
+        &[
+            "-v".to_string(),
+            "error".to_string(),
+            "-ss".to_string(),
+            format!("{:.3}", start_sec.max(0.0)),
+            "-t".to_string(),
+            format!("{dur_sec:.3}"),
+            "-i".to_string(),
+            path.to_string_lossy().to_string(),
+            "-vn".to_string(),
+            "-af".to_string(),
+            "highpass=f=220,lowpass=f=3200".to_string(),
+            "-ar".to_string(),
+            "8000".to_string(),
+            "-ac".to_string(),
+            "1".to_string(),
+            "-f".to_string(),
+            "s16le".to_string(),
+            "-".to_string(),
+        ],
+    )
+    .ok()?;
+    let frame_bytes = 200_usize * 2_usize; // 25ms @ 8kHz s16le mono
+    if out.stdout.len() < frame_bytes {
+        return None;
+    }
+    let mut env = Vec::with_capacity(out.stdout.len() / frame_bytes);
+    for frame in out.stdout.chunks_exact(frame_bytes) {
+        let (pairs, _) = frame.as_chunks::<2>();
+        let sum_sq: f64 = pairs
+            .iter()
+            .map(|b| {
+                let s = i16::from_le_bytes(*b) as f64 / 32768.0;
+                s * s
+            })
+            .sum();
+        let rms = (sum_sq / pairs.len() as f64).sqrt();
+        let db = 20.0 * rms.max(1e-6).log10();
+        env.push(db);
+    }
+    Some(env)
+}
+
+/// Estimates the 85th-percentile speech-band ceiling (dBFS) across up to `6.0s` inside `[in_sec..out_sec]`.
+pub(crate) fn clip_speech_ceiling_db(path: &Path, in_sec: f64, out_sec: f64) -> Option<f64> {
+    let dur = (out_sec - in_sec).max(0.0);
+    if dur < 0.25 {
+        return None;
+    }
+    let probe_dur = dur.min(6.0);
+    let probe_start = in_sec + (dur - probe_dur) * 0.5;
+    let mut env = probe_speech_band_envelope(path, probe_start, probe_dur)?;
+    if env.is_empty() {
+        return None;
+    }
+    env.sort_by(|a, b| a.total_cmp(b));
+    let idx = ((env.len() - 1) * 85) / 100;
+    Some(env[idx])
+}
+
+/// Pure read-only speech-boundary audit: detects mid-word dialogue heads, tails, and abrupt outros
+/// where speech-band (`220–3200 Hz`) energy stays continuously high across a hard cut boundary.
+pub fn audit_speech_cuts(project: &TimelineProject) -> Result<SpeechCutAuditReport, RenderError> {
+    let insp = project.inspect().video_clips;
+    let last_idx = project.video_track.len().saturating_sub(1);
+    let vo_ranges: Vec<(f64, f64)> = project
+        .audio_beds
+        .iter()
+        .filter(|b| b.kind == AudioBedKind::Voiceover)
+        .map(|b| {
+            (
+                b.start_sec,
+                b.end_sec.unwrap_or(project.total_duration_sec()),
+            )
+        })
+        .collect();
+    let covered_by_vo = |ts: f64, te: f64| -> bool {
+        let mid = (ts + te) * 0.5;
+        vo_ranges.iter().any(|&(vs, ve)| mid >= vs && mid <= ve)
+    };
+
+    let mut clips_checked = 0_usize;
+    let mut truncated_heads = 0_usize;
+    let mut truncated_tails = 0_usize;
+    let mut abrupt_outro = false;
+    let mut issues = Vec::new();
+    let mut suggestions = Vec::new();
+
+    for (idx, clip) in project.video_track.iter().enumerate() {
+        let path = Path::new(&clip.source);
+        if clip.mute
+            || clip.volume < 0.55
+            || crate::render::is_still_image_path(&clip.source)
+            || !path.exists()
+        {
+            continue;
+        }
+        let (ts, te) = insp
+            .get(idx)
+            .map(|c| (c.timeline_start_sec, c.timeline_end_sec))
+            .unwrap_or((0.0, 0.0));
+        if covered_by_vo(ts, te) {
+            continue;
+        }
+        let Ok(info) = probe_media(path) else {
+            continue;
+        };
+        if !info.has_audio || info.duration_sec <= 0.5 {
+            continue;
+        }
+        clips_checked += 1;
+        let active_db = clip_speech_ceiling_db(path, clip.in_sec, clip.out_sec).unwrap_or(-90.0);
+        if active_db < -34.0 {
+            continue;
+        }
+        let hot_thr = (active_db - 10.0).max(-28.0);
+        let valley_thr = (active_db - 18.0).max(-42.0);
+
+        let check_cut = |cut_t: f64| -> Option<f64> {
+            let win_s = (cut_t - 0.50).max(0.0);
+            let win_e = (cut_t + 0.50).min(info.duration_sec);
+            let env = probe_speech_band_envelope(path, win_s, win_e - win_s)?;
+            if env.len() < 12 {
+                return None;
+            }
+            let c = (((cut_t - win_s) / 0.025).round() as usize).clamp(2, env.len() - 3);
+            let pre_lo = c.saturating_sub(5);
+            let pre_hi = c.saturating_sub(1);
+            let post_lo = (c + 1).min(env.len() - 1);
+            let post_hi = (c + 5).min(env.len() - 1);
+            let v_lo = c.saturating_sub(4);
+            let v_hi = (c + 4).min(env.len() - 1);
+
+            let pre_db = env[pre_lo..=pre_hi]
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let post_db = env[post_lo..=post_hi]
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let min_valley = env[v_lo..=v_hi]
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            if pre_db > hot_thr && post_db > hot_thr && min_valley > valley_thr {
+                Some(min_valley)
+            } else {
+                None
+            }
+        };
+
+        if clip.in_sec > 0.20
+            && clip.audio_lead_sec <= 0.01
+            && let Some(b_db) = check_cut(clip.in_sec)
+        {
+            truncated_heads += 1;
+            issues.push(SpeechCutIssue {
+                clip_id: clip.id.clone(),
+                code: "truncated_speech_head".to_string(),
+                time_sec: round2(ts),
+                source_sec: round2(clip.in_sec),
+                boundary_db: round2(b_db),
+                message: format!(
+                    "Clip '{}' starts mid-word at {:.2}s (speech valley {:.1} dB > {:.1} dB)",
+                    clip.id, clip.in_sec, b_db, valley_thr
+                ),
+            });
+        }
+
+        if clip.out_sec < info.duration_sec - 0.20
+            && clip.audio_lag_sec <= 0.01
+            && let Some(b_db) = check_cut(clip.out_sec)
+        {
+            if idx == last_idx {
+                abrupt_outro = true;
+                issues.push(SpeechCutIssue {
+                    clip_id: clip.id.clone(),
+                    code: "abrupt_speech_outro".to_string(),
+                    time_sec: round2(te),
+                    source_sec: round2(clip.out_sec),
+                    boundary_db: round2(b_db),
+                    message: format!(
+                        "Final outro clip '{}' cuts mid-syllable at {:.2}s (speech valley {:.1} dB > {:.1} dB)",
+                        clip.id, clip.out_sec, b_db, valley_thr
+                    ),
+                });
+            } else {
+                truncated_tails += 1;
+                issues.push(SpeechCutIssue {
+                    clip_id: clip.id.clone(),
+                    code: "truncated_speech_tail".to_string(),
+                    time_sec: round2(te),
+                    source_sec: round2(clip.out_sec),
+                    boundary_db: round2(b_db),
+                    message: format!(
+                        "Clip '{}' ends mid-word at {:.2}s (speech valley {:.1} dB > {:.1} dB)",
+                        clip.id, clip.out_sec, b_db, valley_thr
+                    ),
+                });
+            }
+        }
+    }
+
+    let speech_cut_score_0_100 = 100u32.saturating_sub(
+        (truncated_heads as u32) * 15
+            + (truncated_tails as u32) * 15
+            + if abrupt_outro { 20 } else { 0 },
+    );
+    if speech_cut_score_0_100 < 100 {
+        suggestions.push(
+            "Run `timeline clean-speech-cuts` to snap mid-word dialogue heads, tails, and abrupt outros to clean silence valleys."
+                .to_string(),
+        );
+    }
+
+    Ok(SpeechCutAuditReport {
+        clips_checked,
+        truncated_heads,
+        truncated_tails,
+        abrupt_outro,
+        speech_cut_score_0_100,
         issues,
         suggestions,
     })

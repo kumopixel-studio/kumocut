@@ -74,6 +74,16 @@ pub fn probe_subject_trajectory(
     out_sec: f64,
     sample_fps: f64,
 ) -> Result<SubjectTrajectory, RenderError> {
+    probe_subject_trajectory_inner(path, in_sec, out_sec, sample_fps, true)
+}
+
+fn probe_subject_trajectory_inner(
+    path: &Path,
+    in_sec: f64,
+    out_sec: f64,
+    sample_fps: f64,
+    allow_skin_heuristic: bool,
+) -> Result<SubjectTrajectory, RenderError> {
     ensure_ffmpeg()?;
     if !path.exists() {
         return Err(RenderError::Probe(format!(
@@ -224,7 +234,7 @@ pub fn probe_subject_trajectory(
             }
         }
 
-        let (col_w, col_wy, total_w) = if skin_hits >= 18 {
+        let (col_w, col_wy, total_w) = if allow_skin_heuristic && skin_hits >= 18 {
             (&col_w_face, &col_wy_face, total_w_face)
         } else {
             (&col_w_sal, &col_wy_sal, total_w_sal)
@@ -389,21 +399,37 @@ pub fn probe_subject_trajectory_with_mode(
     sample_fps: f64,
     mode: ReframeMode,
 ) -> Result<SubjectTrajectory, RenderError> {
+    probe_subject_trajectory_with_flag(path, in_sec, out_sec, sample_fps, mode).map(|(t, _)| t)
+}
+
+pub(crate) fn probe_subject_trajectory_with_flag(
+    path: &Path,
+    in_sec: f64,
+    out_sec: f64,
+    sample_fps: f64,
+    mode: ReframeMode,
+) -> Result<(SubjectTrajectory, bool), RenderError> {
     let try_neural = matches!(mode, ReframeMode::Auto | ReframeMode::Neural)
         && default_face_model_path().exists();
-    if try_neural
-        && let Ok(frames) = detect_faces_in_clip(path, in_sec, out_sec, sample_fps, None)
-        && frames.iter().any(|fr| !fr.faces.is_empty())
+    let mut neural_confirmed_no_faces = false;
+    if try_neural && let Ok(frames) = detect_faces_in_clip(path, in_sec, out_sec, sample_fps, None)
     {
-        return Ok(trajectory_from_faces(
-            path, in_sec, out_sec, sample_fps, &frames,
-        ));
+        if frames.iter().any(|fr| !fr.faces.is_empty()) {
+            return Ok((
+                trajectory_from_faces(path, in_sec, out_sec, sample_fps, &frames),
+                true,
+            ));
+        }
+        neural_confirmed_no_faces = true;
     }
-    if mode == ReframeMode::Neural {
-        // Still fall back gracefully if no human faces appear (e.g. rockets / scenery B-roll).
-        return probe_subject_trajectory(path, in_sec, out_sec, sample_fps);
-    }
-    probe_subject_trajectory(path, in_sec, out_sec, sample_fps)
+    let traj = probe_subject_trajectory_inner(
+        path,
+        in_sec,
+        out_sec,
+        sample_fps,
+        !neural_confirmed_no_faces,
+    )?;
+    Ok((traj, false))
 }
 
 fn face_eye_and_center(face: &DetectedFace) -> (f32, f32, f32) {
